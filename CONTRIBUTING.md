@@ -14,7 +14,8 @@ npm run check
 ```
 
 `npm run check` runs lint, typecheck, every test layer and the coverage gates. It must be green
-before you open a pull request.
+before you open a pull request. Continuous integration runs the same steps on Linux and
+macOS with Node.js 24 and 26.
 
 ## Ground rules
 
@@ -47,6 +48,9 @@ before you open a pull request.
 Tests must be deterministic: inject the clock and ids, wait for conditions instead of sleeping,
 and never depend on test order or on external network access. A flaky test is fixed or removed,
 never retried.
+
+Property tests draw a fresh seed on every local run and print it on failure. Set
+`FAST_CHECK_SEED` to an integer to replay a run; continuous integration pins it.
 
 Coverage gates are enforced by `npm run check`: 90% of lines and 85% of branches globally, with
 stricter per-folder gates for the security-critical modules (see `vitest.config.ts`).

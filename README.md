@@ -45,7 +45,7 @@ Requires Node.js 24 or newer.
 
 ```sh
 npm ci
-npm run check   # lint, typecheck, tests and coverage gates
+npm run check   # lint, typecheck, every test layer and the coverage gates
 ```
 
 | Script                     | What it does                                             |
@@ -58,6 +58,11 @@ npm run check   # lint, typecheck, tests and coverage gates
 | `npm run test:e2e`         | end-to-end tests                                         |
 | `npm run test:coverage`    | unit, property and integration tests with coverage gates |
 | `npm run check`            | everything above; must be green before a pull request    |
+
+Continuous integration runs the same steps on Linux and macOS with Node.js 24 and 26.
+
+Protocol facts the gateway relies on are recorded, with links to the specification, in
+[docs/protocol-notes.md](docs/protocol-notes.md).
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for how to contribute and [SECURITY.md](SECURITY.md) for
 how to report a vulnerability.
