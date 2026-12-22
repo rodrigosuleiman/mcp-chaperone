@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
@@ -59,5 +59,24 @@ describe("compiled binary", () => {
 
   it("exits 64 when called without arguments", () => {
     expect(runBin([])).toEqual({ status: 64, stdout: "", stderr: USAGE_ERROR_TEXT });
+  });
+
+  it("exits 0 without a stack trace when the reader closes the pipe first", async () => {
+    const child = spawn(process.execPath, [BIN, "--help"], {
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 10_000,
+    });
+    // Close the read end before the child has had time to start writing.
+    child.stdout.destroy();
+    let stderr = "";
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => (stderr += chunk));
+
+    const status = await new Promise<number | null>((resolve, reject) => {
+      child.on("error", reject);
+      child.on("close", resolve);
+    });
+
+    expect({ status, stderr }).toEqual({ status: 0, stderr: "" });
   });
 });

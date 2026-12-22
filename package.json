@@ -1,6 +1,7 @@
 {
   "name": "mcp-chaperone",
   "version": "0.0.0",
+  "private": true,
   "description": "Security gateway for MCP tool calls: declarative allow/deny policy, human approval for risky actions, and a tamper-evident audit trail.",
   "keywords": [
     "mcp",
@@ -42,7 +43,7 @@
     "test:integration": "npm run build && vitest run --project integration",
     "test:e2e": "npm run build && vitest run --project e2e --passWithNoTests",
     "test:coverage": "npm run build && vitest run --project unit --project property --project integration --coverage",
-    "check": "npm run lint && npm run typecheck && npm run test:coverage && npm run test:e2e"
+    "check": "npm run lint && npm run typecheck && npm test && npm run test:integration && npm run test:e2e && npm run test:coverage"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",

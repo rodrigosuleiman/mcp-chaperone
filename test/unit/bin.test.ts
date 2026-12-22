@@ -46,6 +46,21 @@ describe("bin", () => {
     });
   });
 
+  it("watches stdout and stderr for a closed pipe before writing anything", async () => {
+    const stdoutOn = vi.spyOn(process.stdout, "on").mockReturnThis();
+    const stderrOn = vi.spyOn(process.stderr, "on").mockReturnThis();
+    const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never);
+
+    await runBin(["--version"]);
+
+    for (const on of [stdoutOn, stderrOn]) {
+      expect(on).toHaveBeenCalledExactlyOnceWith("error", expect.any(Function));
+      const listener = on.mock.calls[0]?.[1] as (error: Error) => void;
+      listener(Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
+    }
+    expect(exit.mock.calls).toEqual([[0], [0]]);
+  });
+
   it("writes the help text to stdout", async () => {
     expect(await runBin(["--help"])).toEqual({ exitCode: 0, stdout: HELP_TEXT, stderr: "" });
   });
