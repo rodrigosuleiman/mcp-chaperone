@@ -1,0 +1,60 @@
+{
+  "name": "mcp-chaperone",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Security gateway for MCP tool calls: declarative allow/deny policy, human approval for risky actions, and a tamper-evident audit trail.",
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "security",
+    "gateway",
+    "proxy",
+    "policy",
+    "approval",
+    "audit"
+  ],
+  "license": "Apache-2.0",
+  "author": "Rodrigo Suleiman",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rodrigosuleiman/mcp-chaperone.git"
+  },
+  "bugs": {
+    "url": "https://github.com/rodrigosuleiman/mcp-chaperone/issues"
+  },
+  "homepage": "https://github.com/rodrigosuleiman/mcp-chaperone#readme",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "chaperone": "dist/cli/bin.js",
+    "mcp-chaperone": "dist/cli/bin.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "node scripts/clean.js && tsc -p tsconfig.build.json",
+    "lint": "eslint . && prettier --check .",
+    "format": "prettier --write .",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run --project unit --project property",
+    "test:integration": "npm run build && vitest run --project integration",
+    "test:e2e": "npm run build && vitest run --project e2e --passWithNoTests",
+    "test:coverage": "npm run build && vitest run --project unit --project property --project integration --coverage",
+    "check": "npm run lint && npm run typecheck && npm test && npm run test:integration && npm run test:e2e && npm run test:coverage"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@types/node": "24.19.5",
+    "@vitest/coverage-v8": "5.1.2",
+    "eslint": "10.17.0",
+    "eslint-config-prettier": "10.2.0",
+    "fast-check": "5.0.1",
+    "prettier": "3.10.3",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.77.0",
+    "vitest": "5.1.2"
+  }
+}
