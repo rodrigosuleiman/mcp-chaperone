@@ -1,0 +1,12 @@
+# Architecture decision records
+
+Non-trivial architecture decisions are recorded here, one page each, so that the reasoning
+survives longer than the discussion that produced it.
+
+- Copy [0000-template.md](0000-template.md) to `NNNN-short-title.md`, using the next free number.
+- An accepted ADR is not edited to change its decision. Write a new ADR that supersedes it and
+  update the status of the old one.
+
+| No. | Title | Status |
+| --- | ----- | ------ |
+| —   | —     | —      |
