@@ -15,6 +15,7 @@ import {
   SCRIPT_ENV,
   SCRIPT_ERROR_EXIT_CODE,
   SCRIPT_FILE_ENV,
+  SPAWNED_METHOD,
   STAYING_ALIVE_TEXT,
 } from "../../fixtures/fake-upstream.js";
 import type { Harness } from "../../fixtures/harness.js";
@@ -571,6 +572,46 @@ describe("fake upstream: script loading", () => {
     expect(await upstream.expect(hasId(1))).toEqual({ jsonrpc: "2.0", id: 1, result: "from file" });
   });
 
+  it("starts a process of its own that shares its output and outlives its stdin", async () => {
+    const upstream = await start({
+      rules: [
+        {
+          method: "launch",
+          do: [
+            {
+              type: "spawn",
+              script: {
+                onStdinEnd: "stay",
+                onStart: [
+                  { type: "stderr", text: "child on stderr" },
+                  { type: "send", message: { jsonrpc: "2.0", method: "notifications/child" } },
+                ],
+              },
+            },
+            { type: "result", result: { launched: true } },
+          ],
+        },
+      ],
+    });
+
+    await upstream.send({ jsonrpc: "2.0", id: 1, method: "launch" });
+    const spawned = (await upstream.expect(hasMethod(SPAWNED_METHOD))) as {
+      params: { pid: number };
+    };
+    const childPid = spawned.params.pid;
+    try {
+      await upstream.expect(hasId(1));
+      await upstream.expect(hasMethod("notifications/child"));
+      await upstream.expectStderr((text) => text === "child on stderr");
+      await upstream.expectStderr((text) => text === STAYING_ALIVE_TEXT);
+
+      expect(childPid).not.toBe(upstream.pid);
+      expect(() => process.kill(childPid, 0)).not.toThrow();
+    } finally {
+      process.kill(childPid, "SIGKILL");
+    }
+  });
+
   it.each([
     ["no script at all", {}, `no script: set ${SCRIPT_ENV} or ${SCRIPT_FILE_ENV}`],
     [
@@ -637,6 +678,21 @@ describe("fake upstream: script loading", () => {
 
   it.each<[string, unknown, string]>([
     ["a script that is not an object", [], "script: must be an object"],
+    [
+      "a spawn step without a script",
+      { onStart: [{ type: "spawn" }] },
+      "script.onStart[0].script: invalid script: script: must be an object",
+    ],
+    [
+      "a spawn step with an invalid script",
+      { rules: [{ do: [{ type: "spawn", script: { rules: [{ do: [{ type: "explode" }] }] } }] }] },
+      "script.rules[0].do[0].script: invalid script: script.rules[0].do[0].type: unknown action type",
+    ],
+    [
+      "a spawn step with an unknown key",
+      { onStart: [{ type: "spawn", script: {}, detached: true }] },
+      "script.onStart[0].detached: unknown key",
+    ],
     ["a null script", null, "script: must be an object"],
     ["an unknown top-level key", { rule: [] }, "script.rule: unknown key"],
     ["rules that are not a list", { rules: {} }, "script.rules: must be an array"],

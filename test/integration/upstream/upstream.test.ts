@@ -20,11 +20,15 @@ import {
   fakeUpstreamCommand,
   HUGE_LINE_METHOD,
   IGNORING_SIGTERM_TEXT,
+  SPAWNED_METHOD,
+  STAYING_ALIVE_TEXT,
 } from "../../fixtures/fake-upstream.js";
 
 const WAIT_MS = 5000;
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "upstream-test-")));
 const running: Upstream[] = [];
+/** Processes started by a fake upstream during a test, killed afterwards in case the test failed. */
+const descendants: number[] = [];
 
 /** Collects what the upstream produced and lets a test wait for it by condition. */
 class Recorder {
@@ -44,6 +48,7 @@ class Recorder {
       return true;
     },
     once: () => undefined,
+    removeListener: () => undefined,
   };
 
   /** Messages received so far, as parsed JSON values. */
@@ -153,6 +158,39 @@ function isAlive(pid: number): boolean {
   }
 }
 
+/** Resolves once no process with this pid exists any more. A killed process takes a moment to be reaped. */
+async function gone(pid: number): Promise<void> {
+  const deadline = Date.now() + WAIT_MS;
+  while (isAlive(pid)) {
+    if (Date.now() > deadline) {
+      throw new Error(`process ${String(pid)} is still alive`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+/** A process started by the upstream that stays alive without stdin and ignores SIGTERM. */
+const STUBBORN_CHILD: FakeUpstreamScript = { onStdinEnd: "stay", ignoreSigterm: true };
+
+/** Waits until the upstream has started its stubborn child and that child is ready. Returns its pid. */
+async function stubbornChild(recorder: Recorder): Promise<number> {
+  const spawned = await recorder.until(
+    () =>
+      recorder
+        .messages()
+        .find(
+          (message): message is { params: { pid: number } } =>
+            (message as { method?: unknown }).method === SPAWNED_METHOD,
+        ),
+    "the pid of the process started by the upstream",
+  );
+  const { pid } = spawned.params;
+  descendants.push(pid);
+  // It reports staying alive only after it has installed its SIGTERM handler.
+  await recorder.stderrLine(STAYING_ALIVE_TEXT);
+  return pid;
+}
+
 function pidOf(upstream: Upstream): number {
   const { pid } = upstream;
   if (pid === undefined) {
@@ -165,6 +203,13 @@ afterEach(async () => {
   for (const upstream of running.splice(0)) {
     upstream.kill();
     await upstream.exited;
+  }
+  for (const pid of descendants.splice(0)) {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // Already gone, as it should be.
+    }
   }
 });
 
@@ -231,6 +276,21 @@ describe("upstream: starting", () => {
     expect(failedToStart(exit)).toBe(true);
     expect(exitCodeFor(exit)).toBe(3);
     expect(recorder.messages()).toEqual([]);
+  });
+
+  it("reports a clean exit without any output as a failure to start too", async () => {
+    const { upstream, recorder } = await start({
+      onStart: [
+        { type: "stderr", text: "usage: server [options]" },
+        { type: "exit", code: 0 },
+      ],
+    });
+
+    const exit = await upstream.exited;
+
+    expect(exit).toMatchObject({ code: 0, signal: null, producedOutput: false });
+    expect(failedToStart(exit)).toBe(true);
+    expect(recorder.stderr).toEqual([`${UPSTREAM_STDERR_PREFIX}usage: server [options]\n`]);
   });
 
   it("does not report an upstream that answered before exiting as a failure to start", async () => {
@@ -704,5 +764,95 @@ describe("upstream: ending", () => {
     expect(recorder.messages()).toEqual([{ jsonrpc: "2.0", id: 1, result: { last: true } }]);
     expect(recorder.frames.at(-1)).toEqual({ type: "end", discardedBytes: 0 });
     expect(recorder.stderr).toEqual([`${UPSTREAM_STDERR_PREFIX}goodbye\n`]);
+  });
+});
+
+describe("upstream: processes started by the upstream", () => {
+  const LAUNCHER: FakeUpstreamScript = {
+    onStart: [{ type: "spawn", script: STUBBORN_CHILD }],
+  };
+
+  it("UP-16 leaves no descendant behind when the upstream exits on its closed stdin", async () => {
+    const { upstream, recorder } = await start(LAUNCHER);
+    const pid = pidOf(upstream);
+    const childPid = await stubbornChild(recorder);
+    expect(isAlive(childPid)).toBe(true);
+
+    const exit = await upstream.stop();
+
+    // The upstream itself left at once; what it had started was killed with it.
+    expect(exit).toMatchObject({ code: 0, signal: null, stopRequested: true, escalation: "none" });
+    await gone(childPid);
+    expect(isAlive(pid)).toBe(false);
+  });
+
+  it("UP-16 kills the whole process group when the upstream ignores every request to stop", async () => {
+    const { upstream, recorder } = await start(
+      { ...LAUNCHER, onStdinEnd: "stay", ignoreSigterm: true },
+      { options: { shutdownGraceMs: 300 } },
+    );
+    const pid = pidOf(upstream);
+    const childPid = await stubbornChild(recorder);
+
+    const exit = await upstream.stop();
+
+    expect(exit).toMatchObject({ code: null, signal: "SIGKILL", escalation: "SIGKILL" });
+    // SIGTERM reached both processes, and both ignored it.
+    expect(
+      recorder.stderr.filter((line) => line.includes(IGNORING_SIGTERM_TEXT)).length,
+    ).toBeGreaterThanOrEqual(2);
+    await gone(childPid);
+    expect(isAlive(pid)).toBe(false);
+  });
+
+  it("UP-16 leaves no descendant behind when the upstream exits by itself", async () => {
+    const { upstream, recorder } = await start({
+      ...LAUNCHER,
+      rules: [{ method: "quit", do: [{ type: "exit", code: 7 }] }],
+    });
+    const childPid = await stubbornChild(recorder);
+
+    await upstream.send(request(1, "quit"));
+    const exit = await upstream.exited;
+
+    expect(exit).toMatchObject({ code: 7, stopRequested: false });
+    await gone(childPid);
+  });
+
+  it("UP-16 leaves no descendant behind when the gateway process exits", async () => {
+    let exitHook: () => void = () => undefined;
+    const { upstream, recorder } = await start(
+      { ...LAUNCHER, onStdinEnd: "stay", ignoreSigterm: true },
+      {
+        options: {
+          onProcessExit: (hook) => {
+            exitHook = hook;
+            return () => undefined;
+          },
+        },
+      },
+    );
+    const pid = pidOf(upstream);
+    const childPid = await stubbornChild(recorder);
+
+    exitHook();
+    const exit = await upstream.exited;
+
+    expect(exit.signal).toBe("SIGKILL");
+    await gone(childPid);
+    expect(isAlive(pid)).toBe(false);
+  });
+
+  it("runs the upstream in a process group of its own, apart from the gateway's", async () => {
+    const { upstream, recorder } = await start(LAUNCHER);
+    const childPid = await stubbornChild(recorder);
+
+    // Signal 0 only checks that the group exists: its id is the upstream's pid.
+    expect(() => process.kill(-pidOf(upstream), 0)).not.toThrow();
+    await upstream.stop();
+    await gone(childPid);
+    expect(() => process.kill(-pidOf(upstream), 0)).toThrow();
+    // This process, which plays the gateway, was never part of that group.
+    expect(isAlive(process.pid)).toBe(true);
   });
 });

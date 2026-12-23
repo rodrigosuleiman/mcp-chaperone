@@ -8,4 +8,10 @@ export {
   UpstreamClosedError,
   UpstreamStartError,
 } from "./upstream.js";
-export type { SpawnFunction, StderrSink, UpstreamExit, UpstreamOptions } from "./upstream.js";
+export type {
+  GroupSignaler,
+  SpawnFunction,
+  StderrSink,
+  UpstreamExit,
+  UpstreamOptions,
+} from "./upstream.js";

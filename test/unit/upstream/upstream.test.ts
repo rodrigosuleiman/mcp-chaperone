@@ -114,6 +114,8 @@ function setup(overrides: Partial<UpstreamOptions> = {}): Setup {
       },
       stderr: sink,
       spawn,
+      // Most tests are about the upstream process alone; the group has tests of its own.
+      processGroup: false,
       onProcessExit: (hook) => {
         state.hook = hook;
         return () => {
@@ -209,6 +211,7 @@ describe("startUpstream: starting the process", () => {
     expect(state.spawn).toHaveBeenCalledExactlyOnceWith("server", ["-y", "some server", "$(id)"], {
       cwd: "/srv/app",
       env: { PATH: "/usr/bin" },
+      detached: false,
       shell: false,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
@@ -761,6 +764,56 @@ describe("Upstream: stderr", () => {
     await settle();
   });
 
+  it.each(["close", "error"] as const)(
+    "stops waiting for drain when the sink reports %s, and keeps the upstream's stderr flowing",
+    async (event) => {
+      const state = setup();
+      const upstream = await started(state);
+      state.sink.ready = false;
+      state.child.stderr.write("one\n");
+      await settle();
+      expect(state.child.stderr.isPaused()).toBe(true);
+
+      state.sink.emit(event);
+      await settle();
+
+      // The upstream can keep writing: its stderr is read and dropped instead of filling the pipe.
+      expect(state.child.stderr.isPaused()).toBe(false);
+      for (const name of ["drain", "close", "error"]) {
+        expect(state.sink.listenerCount(name)).toBe(0);
+      }
+      state.sink.ready = true;
+      state.child.stderr.write("two\n");
+      state.child.stdout.write(line({ still: "working" }));
+      state.child.ends(0);
+      const exit = await upstream.exited;
+
+      expect(state.sink.lines).toEqual(["[upstream] one\n"]);
+      expect(messages(state.frames)).toEqual([{ still: "working" }]);
+      expect(exit.failure).toBeUndefined();
+    },
+  );
+
+  it("stops listening for the sink closing once it has drained", async () => {
+    const state = setup();
+    await started(state);
+    state.sink.ready = false;
+    state.child.stderr.write("one\n");
+    await settle();
+    expect(state.sink.listenerCount("close")).toBe(1);
+    expect(state.sink.listenerCount("error")).toBe(1);
+
+    state.sink.ready = true;
+    state.sink.emit("drain");
+    await settle();
+
+    for (const name of ["drain", "close", "error"]) {
+      expect(state.sink.listenerCount(name)).toBe(0);
+    }
+    state.child.ends(0);
+    await settle();
+  });
+
   it("gives up relaying when the sink throws, without disturbing the protocol stream", async () => {
     const state = setup();
     const upstream = await started(state);
@@ -998,6 +1051,168 @@ describe("Upstream: stopping", () => {
     await upstream.exited;
     upstream.kill();
     expect(state.child.signals).toEqual(["SIGKILL"]);
+  });
+});
+
+describe("Upstream: process group", () => {
+  interface GroupSetup extends Setup {
+    readonly groupSignals: [number, NodeJS.Signals][];
+    /** Whether the group still has members, which is what makes signalling it succeed. */
+    groupAlive: boolean;
+  }
+
+  function groupSetup(overrides: Partial<UpstreamOptions> = {}): GroupSetup {
+    const groupSignals: [number, NodeJS.Signals][] = [];
+    const state: GroupSetup = Object.assign(
+      setup({
+        processGroup: true,
+        signalGroup: (processGroupId, signal) => {
+          groupSignals.push([processGroupId, signal]);
+          return state.groupAlive;
+        },
+        ...overrides,
+      }),
+      { groupSignals, groupAlive: true },
+    );
+    return state;
+  }
+
+  it("starts the upstream detached, as the leader of a group of its own", async () => {
+    const state = groupSetup();
+
+    await started(state);
+
+    expect(state.spawn.mock.calls[0]?.[2].detached).toBe(true);
+    state.child.ends(0);
+    await settle();
+  });
+
+  it("uses a process group by default wherever the platform has them", async () => {
+    const state = groupSetup();
+    const options: UpstreamOptions = { ...state.options };
+    delete (options as { processGroup?: unknown }).processGroup;
+
+    const starting = startUpstream(options);
+    state.child.started();
+    await starting;
+
+    expect(state.spawn.mock.calls[0]?.[2].detached).toBe(process.platform !== "win32");
+    state.child.ends(0);
+    await settle();
+  });
+
+  it("sends each stage of a stop to the whole group, not to the upstream alone", async () => {
+    const state = groupSetup();
+    const upstream = await started(state);
+
+    const stopping = upstream.stop();
+    vi.advanceTimersByTime(GRACE_MS);
+    vi.advanceTimersByTime(GRACE_MS);
+
+    expect(state.groupSignals).toEqual([
+      [4242, "SIGTERM"],
+      [4242, "SIGKILL"],
+    ]);
+    expect(state.child.signals).toEqual([]);
+    state.child.ends(null, "SIGKILL");
+    await stopping;
+  });
+
+  it("kills the whole group on kill(), when the gateway exits and when the consumer fails", async () => {
+    const byKill = groupSetup();
+    const first = await started(byKill);
+    first.kill();
+
+    const byHook = groupSetup();
+    await started(byHook);
+    byHook.hook?.();
+
+    const byFailure = groupSetup({
+      onFrame: () => {
+        throw new Error("consumer bug");
+      },
+    });
+    await started(byFailure);
+    byFailure.child.stdout.write(line({ n: 1 }));
+    await settle();
+
+    for (const state of [byKill, byHook, byFailure]) {
+      expect(state.groupSignals).toEqual([[4242, "SIGKILL"]]);
+      expect(state.child.signals).toEqual([]);
+      state.child.ends(null, "SIGKILL");
+    }
+    await settle();
+  });
+
+  it("kills what is left of the group as soon as the upstream itself has ended", async () => {
+    const state = groupSetup();
+    const upstream = await started(state);
+
+    state.child.ends(0, null, true);
+
+    // Sent on exit, before the pipes close: leftovers are what would keep them open.
+    expect(state.groupSignals).toEqual([[4242, "SIGKILL"]]);
+    expect(state.child.signals).toEqual([]);
+    state.child.closes();
+    await upstream.exited;
+    upstream.kill();
+    expect(state.groupSignals).toHaveLength(1);
+  });
+
+  it("falls back to signalling the upstream alone when its group cannot be signalled", async () => {
+    const state = groupSetup();
+    state.groupAlive = false;
+    const upstream = await started(state);
+
+    const stopping = upstream.stop();
+    vi.advanceTimersByTime(GRACE_MS);
+
+    expect(state.groupSignals).toEqual([[4242, "SIGTERM"]]);
+    expect(state.child.signals).toEqual(["SIGTERM"]);
+    state.child.ends(null, "SIGTERM");
+    await stopping;
+  });
+
+  it("signals the upstream alone when it has no pid", async () => {
+    const state = groupSetup();
+    state.child.pid = undefined;
+    const upstream = await started(state);
+
+    upstream.kill();
+    state.child.ends(null, "SIGKILL");
+    await upstream.exited;
+
+    expect(state.groupSignals).toEqual([]);
+    expect(state.child.signals).toEqual(["SIGKILL"]);
+  });
+
+  it("never signals a group when the upstream does not have one", async () => {
+    const state = groupSetup({ processGroup: false });
+    const upstream = await started(state);
+
+    const stopping = upstream.stop();
+    vi.advanceTimersByTime(GRACE_MS);
+    state.child.ends(null, "SIGTERM");
+    await stopping;
+
+    expect(state.groupSignals).toEqual([]);
+    expect(state.child.signals).toEqual(["SIGTERM"]);
+  });
+
+  it("kills the group of a process that starts only after the start timeout", async () => {
+    const state = groupSetup({ startTimeoutMs: 500 });
+    state.child.pid = undefined;
+    const starting = startUpstream(state.options);
+    vi.advanceTimersByTime(500);
+    await expect(starting).rejects.toBeInstanceOf(UpstreamStartError);
+    // Not started yet: there is no group to signal.
+    expect(state.groupSignals).toEqual([]);
+    expect(state.child.signals).toEqual(["SIGKILL"]);
+
+    state.child.pid = 4242;
+    state.child.started();
+
+    expect(state.groupSignals).toEqual([[4242, "SIGKILL"]]);
   });
 });
 

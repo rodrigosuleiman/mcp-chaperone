@@ -29,7 +29,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   through a shell) with an environment stripped of the gateway's own `CHAPERONE_` variables;
   its stdout is read with the bounded framing layer and backpressure, its stderr is relayed
   line by line with an `[upstream]` prefix and control characters escaped, and it is ended in
-  stages (close stdin, `SIGTERM`, `SIGKILL`) so that it cannot outlive the gateway.
+  stages (close stdin, `SIGTERM`, `SIGKILL`) so that it cannot outlive the gateway. On POSIX
+  systems it runs in a process group of its own and the signals go to the whole group, so
+  that a server launched through a wrapper such as `npx` is ended too.
 
 ### Fixed
 

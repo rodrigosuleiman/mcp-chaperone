@@ -9,8 +9,16 @@ import { StderrRelay } from "./stderr.js";
 export interface StderrSink {
   /** Returns `false` when the caller should wait for `drain` before writing more. */
   write(text: string): boolean;
-  once(event: "drain", listener: () => void): unknown;
+  once(event: "drain" | "close" | "error", listener: () => void): unknown;
+  removeListener(event: "drain" | "close" | "error", listener: () => void): unknown;
 }
+
+/**
+ * Sends a signal to every process of a process group. Returns `false` when
+ * the signal could not be delivered, for instance because the group no
+ * longer has any member.
+ */
+export type GroupSignaler = (processGroupId: number, signal: NodeJS.Signals) => boolean;
 
 /** Starts a process. `child_process.spawn` satisfies it; tests may supply their own. */
 export type SpawnFunction = (
@@ -19,6 +27,7 @@ export type SpawnFunction = (
   options: {
     readonly cwd?: string;
     readonly env: Record<string, string>;
+    readonly detached: boolean;
     readonly shell: false;
     readonly stdio: ["pipe", "pipe", "pipe"];
     readonly windowsHide: true;
@@ -56,6 +65,15 @@ export interface UpstreamOptions {
   readonly onFrame: (event: FrameEvent) => void | Promise<void>;
   /** Receives the upstream's stderr, line by line, each line prefixed. */
   readonly stderr: StderrSink;
+  /**
+   * Whether the upstream runs in a process group of its own, so that signals
+   * reach the processes it starts as well (a server launched through a
+   * wrapper such as `npx` is a grandchild of the gateway). Default: `true`,
+   * except on Windows, which has no process groups.
+   */
+  readonly processGroup?: boolean;
+  /** Replaces `process.kill(-processGroupId, signal)`. For tests. */
+  readonly signalGroup?: GroupSignaler;
   /** Replaces `child_process.spawn`. For tests. */
   readonly spawn?: SpawnFunction;
   /**
@@ -113,11 +131,49 @@ export function exitCodeFor(exit: Pick<UpstreamExit, "code">): number {
  * Whether the upstream ended by itself without ever writing to stdout: it
  * never got as far as speaking the protocol, which is reported as a startup
  * failure rather than as a server that went away.
+ *
+ * The exit code plays no part. A program that prints its version or usage to
+ * stderr and exits with code 0 did not start a server either, so a clean exit
+ * without output counts as a failure to start as well.
  */
 export function failedToStart(
   exit: Pick<UpstreamExit, "stopRequested" | "producedOutput">,
 ): boolean {
   return !exit.stopRequested && !exit.producedOutput;
+}
+
+function defaultSignalGroup(processGroupId: number, signal: NodeJS.Signals): boolean {
+  try {
+    process.kill(-processGroupId, signal);
+    return true;
+  } catch {
+    // No such group any more, or not ours to signal.
+    return false;
+  }
+}
+
+function usesProcessGroup(options: UpstreamOptions): boolean {
+  return options.processGroup ?? process.platform !== "win32";
+}
+
+/**
+ * Signals the upstream: its whole process group when it has one, so that
+ * processes it started get the signal too, and the process alone otherwise.
+ */
+function signalUpstream(
+  options: UpstreamOptions,
+  child: ChildProcessWithoutNullStreams,
+  signal: NodeJS.Signals,
+): void {
+  const { pid } = child;
+  if (
+    usesProcessGroup(options) &&
+    pid !== undefined &&
+    (options.signalGroup ?? defaultSignalGroup)(pid, signal)
+  ) {
+    return;
+  }
+  child.kill(signal);
 }
 
 function defaultOnProcessExit(hook: () => void): () => void {
@@ -162,6 +218,8 @@ function ignore(): void {
  *
  * - The program is executed directly with an argument vector. No shell is
  *   involved, so nothing in the command or its arguments is interpreted.
+ * - It runs in a process group of its own (except on Windows), so that the
+ *   signals that end it also reach the processes it starts.
  * - Its environment is exactly `options.env`.
  * - Resolves once the operating system has started the program. Rejects with
  *   an {@link UpstreamStartError} when it cannot be started or does not start
@@ -188,6 +246,8 @@ export function startUpstream(options: UpstreamOptions): Promise<Upstream> {
     child = (options.spawn ?? nodeSpawn)(options.command, [...options.args], {
       ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
       env: { ...options.env },
+      // A detached process leads a process group of its own.
+      detached: usesProcessGroup(options),
       shell: false,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
@@ -216,8 +276,10 @@ export function startUpstream(options: UpstreamOptions): Promise<Upstream> {
       settle();
       child.on("error", ignore);
       // Should it start after all, it must not outlive this decision.
-      child.once("spawn", () => child.kill("SIGKILL"));
-      child.kill("SIGKILL");
+      child.once("spawn", () => {
+        signalUpstream(options, child, "SIGKILL");
+      });
+      signalUpstream(options, child, "SIGKILL");
       reject(
         new UpstreamStartError(
           `upstream command did not start within ${String(options.startTimeoutMs)} ms: ${options.command}`,
@@ -326,6 +388,9 @@ export class Upstream {
     child.once("exit", (code, signal) => {
       this.#status = { code, signal };
       clearTimeout(this.#stopTimer);
+      // Whatever the upstream started must not outlive it: with the upstream
+      // gone nothing supervises those processes any more.
+      this.#signalLeftovers(child);
       // The pipes normally close right away. They stay open when a process
       // the upstream started still holds them; that must not hold the gateway.
       this.#armCloseTimer();
@@ -367,10 +432,10 @@ export class Upstream {
         child.stdin.end();
         this.#stopTimer = setTimeout(() => {
           this.#escalation = "SIGTERM";
-          child.kill("SIGTERM");
+          signalUpstream(this.#options, child, "SIGTERM");
           this.#stopTimer = setTimeout(() => {
             this.#escalation = "SIGKILL";
-            child.kill("SIGKILL");
+            signalUpstream(this.#options, child, "SIGKILL");
           }, grace);
         }, grace);
       }
@@ -378,10 +443,22 @@ export class Upstream {
     return this.exited;
   }
 
-  /** Kills the upstream at once, without stages. Does nothing when it has already ended. */
+  /**
+   * Kills the upstream and the processes it started at once, without stages.
+   * Does nothing when it has already ended.
+   */
   kill(): void {
-    if (this.#status === undefined) {
-      this.#child?.kill("SIGKILL");
+    const child = this.#child;
+    if (this.#status === undefined && child !== undefined) {
+      signalUpstream(this.#options, child, "SIGKILL");
+    }
+  }
+
+  /** Kills what is left of the upstream's process group after the upstream itself has ended. */
+  #signalLeftovers(child: ChildProcessWithoutNullStreams): void {
+    const { pid } = child;
+    if (usesProcessGroup(this.#options) && pid !== undefined) {
+      (this.#options.signalGroup ?? defaultSignalGroup)(pid, "SIGKILL");
     }
   }
 
@@ -472,14 +549,30 @@ export class Upstream {
       return;
     }
     const stderr = this.#child?.stderr;
-    if (!ready && !this.#stderrWaiting && stderr !== undefined) {
-      this.#stderrWaiting = true;
-      stderr.pause();
-      sink.once("drain", () => {
-        this.#stderrWaiting = false;
-        stderr.resume();
-      });
+    if (ready || this.#stderrWaiting || stderr === undefined) {
+      return;
     }
+    this.#stderrWaiting = true;
+    stderr.pause();
+    const settle = (): void => {
+      sink.removeListener("drain", onDrain);
+      sink.removeListener("close", onGone);
+      sink.removeListener("error", onGone);
+      this.#stderrWaiting = false;
+      stderr.resume();
+    };
+    const onDrain = (): void => {
+      settle();
+    };
+    const onGone = (): void => {
+      // The sink will never drain. Keep reading the upstream's stderr, and
+      // drop it, so that the upstream cannot block on a pipe nobody empties.
+      this.#stderrOpen = false;
+      settle();
+    };
+    sink.once("drain", onDrain);
+    sink.once("close", onGone);
+    sink.once("error", onGone);
   }
 
   #armCloseTimer(): void {

@@ -5,8 +5,8 @@
  * newline-delimited JSON-RPC on stdio and does exactly what its script says:
  * answer a method with a fixed result, echo the exact bytes it received, stay
  * silent, answer late, send messages nobody asked for, write to stderr, emit
- * an oversized or malformed line, report its own environment, exit or refuse
- * to exit. It records every line it receives, so a test can prove what did
+ * an oversized or malformed line, report its own environment, start a process
+ * of its own, exit or refuse to exit. It records every line it receives, so a test can prove what did
  * and what did not reach it.
  *
  * The script is a JSON document passed in the `FAKE_UPSTREAM_SCRIPT`
@@ -16,6 +16,7 @@
  * the framing or classification under test could not contradict it. It uses
  * only erasable TypeScript syntax, so Node.js runs it without a build step.
  */
+import { spawn } from "node:child_process";
 import { appendFileSync, readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -25,6 +26,8 @@ export const SCRIPT_ENV = "FAKE_UPSTREAM_SCRIPT";
 export const SCRIPT_FILE_ENV = "FAKE_UPSTREAM_SCRIPT_FILE";
 /** Exit code used when the script is missing or invalid. */
 export const SCRIPT_ERROR_EXIT_CODE = 2;
+/** Method of the notification written by the `spawn` action, with `params.pid` of the new process. */
+export const SPAWNED_METHOD = "notifications/fake/spawned";
 /** Method of the notification written by the `huge` action. */
 export const HUGE_LINE_METHOD = "notifications/fake/padding";
 
@@ -68,6 +71,14 @@ export type FakeUpstreamAction =
   | { readonly type: "huge"; readonly bytes: number; readonly newline?: boolean }
   /** Write text to stderr, followed by a line feed. */
   | { readonly type: "stderr"; readonly text: string }
+  /**
+   * Start another fake upstream with its own `script`, as a server launched
+   * through a wrapper would. It shares this process's stdout and stderr and
+   * its process group, has no stdin, and is left running when this process
+   * ends. Its pid is announced in a `notifications/fake/spawned` notification
+   * once it has started.
+   */
+  | { readonly type: "spawn"; readonly script: FakeUpstreamScript }
   /** Flush what was written so far and exit with this code. */
   | { readonly type: "exit"; readonly code: number }
   /** Send a signal to this process. */
@@ -239,6 +250,16 @@ function parseAction(value: unknown, path: string, atStart: boolean): FakeUpstre
     case "stderr": {
       const object = asObject(value, path, ["type", "text"]);
       return { type, text: asString(object["text"], `${path}.text`) };
+    }
+    case "spawn": {
+      const object = asObject(value, path, ["type", "script"]);
+      let script: FakeUpstreamScript;
+      try {
+        script = parseScript(object["script"]);
+      } catch (error) {
+        return fail(`${path}.script`, (error as Error).message);
+      }
+      return { type, script };
     }
     case "exit": {
       const object = asObject(value, path, ["type", "code"]);
@@ -464,6 +485,22 @@ function run(script: FakeUpstreamScript): void {
         case "stderr":
           process.stderr.write(`${action.text}\n`);
           break;
+        case "spawn": {
+          const child = spawn(process.execPath, [FAKE_UPSTREAM_PATH], {
+            env: { ...process.env, [SCRIPT_ENV]: JSON.stringify(action.script) },
+            stdio: ["ignore", "inherit", "inherit"],
+          });
+          await new Promise<void>((resolve, reject) => {
+            child.once("spawn", resolve);
+            child.once("error", reject);
+          });
+          // The new process does not keep this one alive: this one still ends when its stdin closes.
+          child.unref();
+          await writeLine(
+            JSON.stringify({ jsonrpc: "2.0", method: SPAWNED_METHOD, params: { pid: child.pid } }),
+          );
+          break;
+        }
         case "exit":
           await terminate(action.code);
           break;
