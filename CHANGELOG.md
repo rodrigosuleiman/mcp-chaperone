@@ -24,6 +24,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   disguised spellings of `tools/call`.
 - Test fixtures: a scriptable fake MCP server and a harness that drives a program over stdio,
   as a child process or in-process.
+- Upstream supervision: the MCP server is started directly from an argument vector (never
+  through a shell) with an environment stripped of the gateway's own `CHAPERONE_` variables;
+  its stdout is read with the bounded framing layer and backpressure, its stderr is relayed
+  line by line with an `[upstream]` prefix and control characters escaped, and it is ended in
+  stages (close stdin, `SIGTERM`, `SIGKILL`) so that it cannot outlive the gateway.
 
 ### Fixed
 
