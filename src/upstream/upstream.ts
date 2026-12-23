@@ -41,10 +41,16 @@ export interface UpstreamOptions {
   /** Longest line accepted from the upstream's stdout. Longer ones are dropped unbuffered. */
   readonly maxMessageBytes: number;
   /**
-   * Called for everything read from the upstream's stdout, in order. While a
-   * returned promise is pending no further output is read from the upstream,
-   * which is how a slow consumer applies backpressure to it. A handler that
-   * throws or rejects gets the upstream killed: it must never be left running
+   * Most messages that may be waiting to be written to the upstream's stdin.
+   * A send beyond it is refused. Default: the frame writer's own default.
+   */
+  readonly maxPendingWrites?: number;
+  /**
+   * Called for everything read from the upstream's stdout, one frame at a
+   * time, in order. While a returned promise is pending, no other frame is
+   * handed over and no further output is read from the upstream, which is how
+   * a slow consumer applies backpressure to it. A handler that throws or
+   * rejects gets the upstream killed: it must never be left running
    * unsupervised.
    */
   readonly onFrame: (event: FrameEvent) => void | Promise<void>;
@@ -167,6 +173,13 @@ export function startUpstream(options: UpstreamOptions): Promise<Upstream> {
   }
   requireDuration(options.startTimeoutMs, "startTimeoutMs");
   requireDuration(options.shutdownGraceMs, "shutdownGraceMs");
+  const { maxPendingWrites } = options;
+  if (
+    maxPendingWrites !== undefined &&
+    (!Number.isSafeInteger(maxPendingWrites) || maxPendingWrites < 1)
+  ) {
+    throw new RangeError("maxPendingWrites must be a positive integer");
+  }
   // Built before anything is started, so that an invalid limit starts nothing.
   const supervisor = new Upstream(options);
 
@@ -243,10 +256,13 @@ export class Upstream {
   #writer: FrameWriter | undefined;
   #removeExitHook: () => void = ignore;
 
-  /** Promises returned by `onFrame` for the chunk being read. */
-  #batch: Promise<void>[] = [];
-  /** Chunks whose `onFrame` promises are still pending. */
-  #busy = 0;
+  /** Frames read and not yet handed to `onFrame`. Never more than one chunk's worth. */
+  #queue: FrameEvent[] = [];
+  /** Index of the next frame of `#queue` to hand over. */
+  #next = 0;
+  /** Whether a promise returned by `onFrame` is pending. */
+  #handling = false;
+  #stdoutPaused = false;
   #producedOutput = false;
   #failure: Error | undefined;
 
@@ -260,6 +276,7 @@ export class Upstream {
   #status: { code: number | null; signal: NodeJS.Signals | null } | undefined;
   #closeTimer: NodeJS.Timeout | undefined;
   #closed = false;
+  #ended = false;
   #finalized = false;
 
   /** @internal Use {@link startUpstream}. */
@@ -268,7 +285,7 @@ export class Upstream {
     this.#reader = new FrameReader({
       maxMessageBytes: options.maxMessageBytes,
       onEvent: (event) => {
-        this.#dispatch(event);
+        this.#queue.push(event);
       },
     });
     this.#relay = new StderrRelay((line) => {
@@ -282,7 +299,12 @@ export class Upstream {
   /** @internal Takes over a process that has just been started. */
   attach(child: ChildProcessWithoutNullStreams): void {
     this.#child = child;
-    this.#writer = new FrameWriter(child.stdin);
+    this.#writer = new FrameWriter(
+      child.stdin,
+      this.#options.maxPendingWrites === undefined
+        ? {}
+        : { maxPending: this.#options.maxPendingWrites },
+    );
     this.#removeExitHook = (this.#options.onProcessExit ?? defaultOnProcessExit)(() => {
       this.kill();
     });
@@ -295,12 +317,7 @@ export class Upstream {
     child.stdout.on("data", (chunk: Uint8Array) => {
       this.#producedOutput = true;
       this.#reader.push(chunk);
-      this.#awaitBatch(() => {
-        child.stdout.resume();
-      });
-      if (this.#busy > 0) {
-        child.stdout.pause();
-      }
+      this.#pump();
     });
     child.stderr.on("data", (chunk: Uint8Array) => {
       this.#relay.push(chunk);
@@ -379,37 +396,61 @@ export class Upstream {
     return closed ? undefined : this.#writer;
   }
 
-  #dispatch(event: FrameEvent): void {
-    if (this.#failure !== undefined) {
-      return;
-    }
-    try {
-      const outcome = this.#options.onFrame(event);
-      if (outcome instanceof Promise) {
-        this.#batch.push(outcome);
-      }
-    } catch (error) {
-      this.#fail(error);
-    }
+  /** Whether frames are still waiting for, or being handled by, `onFrame`. */
+  #busy(): boolean {
+    return this.#handling || this.#next < this.#queue.length;
   }
 
-  /** Waits for the promises `onFrame` returned since the last call, then calls `then`. */
-  #awaitBatch(then: () => void): void {
-    const batch = this.#batch;
-    if (batch.length === 0) {
+  /**
+   * Hands the queued frames to `onFrame`, strictly one at a time. Stops at a
+   * frame whose handler returns a promise, pausing the upstream's stdout, and
+   * picks up again when that promise settles.
+   */
+  #pump(): void {
+    if (this.#handling) {
       return;
     }
-    this.#batch = [];
-    this.#busy += 1;
-    void Promise.all(batch)
-      .catch((error: unknown) => {
+    for (
+      let event = this.#queue[this.#next];
+      event !== undefined;
+      event = this.#queue[this.#next]
+    ) {
+      this.#next += 1;
+      if (this.#failure !== undefined) {
+        // The consumer has failed and the upstream is being killed: nothing more is delivered.
+        continue;
+      }
+      let outcome: void | Promise<void>;
+      try {
+        outcome = this.#options.onFrame(event);
+      } catch (error) {
         this.#fail(error);
-      })
-      .then(() => {
-        this.#busy -= 1;
-        then();
-        this.#finalize();
-      });
+        continue;
+      }
+      if (outcome instanceof Promise) {
+        this.#handling = true;
+        if (!this.#stdoutPaused) {
+          this.#stdoutPaused = true;
+          this.#child?.stdout.pause();
+        }
+        void outcome
+          .catch((error: unknown) => {
+            this.#fail(error);
+          })
+          .then(() => {
+            this.#handling = false;
+            this.#pump();
+          });
+        return;
+      }
+    }
+    this.#queue = [];
+    this.#next = 0;
+    if (this.#stdoutPaused) {
+      this.#stdoutPaused = false;
+      this.#child?.stdout.resume();
+    }
+    this.#finalize();
   }
 
   #fail(error: unknown): void {
@@ -443,7 +484,7 @@ export class Upstream {
 
   #armCloseTimer(): void {
     this.#closeTimer = setTimeout(() => {
-      if (this.#busy > 0) {
+      if (this.#busy()) {
         // Output is still being delivered to a slow consumer: that is not a held pipe.
         this.#armCloseTimer();
         return;
@@ -458,26 +499,27 @@ export class Upstream {
   /** Reports the end of the process, once it has ended and its output has been delivered. */
   #finalize(): void {
     const status = this.#status;
-    if (this.#finalized || !this.#closed || this.#busy > 0 || status === undefined) {
+    if (this.#finalized || !this.#closed || this.#busy() || status === undefined) {
+      return;
+    }
+    if (!this.#ended) {
+      this.#ended = true;
+      clearTimeout(this.#closeTimer);
+      this.#removeExitHook();
+      this.#relay.end();
+      // Queues the final `end` frame; the pump comes back here once it has been handled.
+      this.#reader.end();
+      this.#pump();
       return;
     }
     this.#finalized = true;
-    clearTimeout(this.#closeTimer);
-    this.#removeExitHook();
-    this.#relay.end();
-    this.#reader.end();
-    const last = Promise.all(this.#batch).catch((error: unknown) => {
-      this.#failure ??= asError(error);
-    });
-    void last.then(() => {
-      this.#resolveExited({
-        code: status.code,
-        signal: status.signal,
-        stopRequested: this.#stopRequested,
-        escalation: this.#escalation,
-        producedOutput: this.#producedOutput,
-        failure: this.#failure,
-      });
+    this.#resolveExited({
+      code: status.code,
+      signal: status.signal,
+      stopRequested: this.#stopRequested,
+      escalation: this.#escalation,
+      producedOutput: this.#producedOutput,
+      failure: this.#failure,
     });
   }
 }

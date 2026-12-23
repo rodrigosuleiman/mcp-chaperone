@@ -182,6 +182,16 @@ describe("startUpstream: options", () => {
       "shutdownGraceMs must be a non-negative integer",
     ],
     ["a zero message limit", { maxMessageBytes: 0 }, "maxMessageBytes must be a positive integer"],
+    [
+      "a zero limit of pending writes",
+      { maxPendingWrites: 0 },
+      "maxPendingWrites must be a positive integer",
+    ],
+    [
+      "a fractional limit of pending writes",
+      { maxPendingWrites: 2.5 },
+      "maxPendingWrites must be a positive integer",
+    ],
   ])("rejects %s before starting anything", (_name, overrides, message) => {
     const state = setup(overrides);
 
@@ -458,7 +468,7 @@ describe("Upstream: output", () => {
     await settle();
   });
 
-  it("waits for every frame of a chunk before reading on", async () => {
+  it("hands over one frame at a time, even when a chunk holds several", async () => {
     const releases: (() => void)[] = [];
     const seen: unknown[] = [];
     const state = setup({
@@ -479,11 +489,13 @@ describe("Upstream: output", () => {
     await settle();
     state.child.stdout.write(line({ n: 4 }));
     await settle();
-    expect(seen).toEqual([{ n: 1 }, { n: 2 }, { n: 3 }]);
+    expect(seen).toEqual([{ n: 1 }]);
+    expect(state.child.stdout.isPaused()).toBe(true);
 
     releases[0]?.();
     await settle();
-    expect(seen).toHaveLength(3);
+    expect(seen).toEqual([{ n: 1 }, { n: 2 }, { n: 3 }]);
+    expect(state.child.stdout.isPaused()).toBe(true);
 
     releases[1]?.();
     await settle();
@@ -494,6 +506,72 @@ describe("Upstream: output", () => {
     await settle();
     releases[3]?.();
     await settle();
+  });
+
+  it("never has two frame handlers pending at once, for thousands of lines in one chunk", async () => {
+    let pending = 0;
+    let mostPending = 0;
+    let handled = 0;
+    const state = setup({
+      onFrame: async () => {
+        pending += 1;
+        mostPending = Math.max(mostPending, pending);
+        await Promise.resolve();
+        pending -= 1;
+        handled += 1;
+      },
+    });
+    const upstream = await started(state);
+
+    state.child.stdout.write(line({ n: 0 }).repeat(5000));
+    state.child.ends(0);
+    await upstream.exited;
+
+    expect(handled).toBe(5001);
+    expect(mostPending).toBe(1);
+  });
+
+  it("keeps the order when output still arrives while a frame is being handled", async () => {
+    let release: () => void = () => undefined;
+    const seen: unknown[] = [];
+    const state = setup({
+      onFrame: (event) => {
+        seen.push(event.type === "message" ? event.value : event.type);
+        return seen.length === 1
+          ? new Promise<void>((resolve) => {
+              release = resolve;
+            })
+          : undefined;
+      },
+    });
+    await started(state);
+    state.child.stdout.write(line({ n: 1 }));
+    await settle();
+
+    // A chunk the stream had already read before it was paused.
+    state.child.stdout.emit("data", Buffer.from(line({ n: 2 })));
+    expect(seen).toEqual([{ n: 1 }]);
+
+    release();
+    await settle();
+    expect(seen).toEqual([{ n: 1 }, { n: 2 }]);
+    state.child.ends(0);
+    await settle();
+  });
+
+  it("holds no frames once they have been handled", async () => {
+    const state = setup();
+    const upstream = await started(state);
+
+    for (let round = 0; round < 3; round += 1) {
+      state.child.stdout.write(line({ round }).repeat(100));
+      await settle();
+    }
+
+    expect(messages(state.frames)).toHaveLength(300);
+    state.child.ends(0);
+    await upstream.exited;
+    expect(state.frames.at(-1)).toEqual({ type: "end", discardedBytes: 0 });
   });
 
   it("reports the exit only after pending frames have been handled", async () => {
@@ -714,6 +792,49 @@ describe("Upstream: input", () => {
     expect(state.child.received).toBe(
       '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n{"jsonrpc":"2.0",  "id":2,"method":"x"}\n',
     );
+    state.child.ends(0);
+    await settle();
+  });
+
+  it("refuses a send once too many are waiting for the upstream to read", async () => {
+    const state = setup({ maxPendingWrites: 3 });
+    const upstream = await started(state);
+    // The upstream stops reading: its stdin fills up and writes start to wait.
+    state.child.stdin.pause();
+    const big = { pad: "x".repeat(state.child.stdin.writableHighWaterMark) };
+
+    const waiting = [upstream.send(big), upstream.send(big), upstream.send(big)];
+    const refused = upstream.send({ one: "too many" });
+    const refusedRaw = upstream.sendRaw(Buffer.from("{}"));
+
+    await expect(refused).rejects.toMatchObject({ name: "WriteQueueFullError", maxPending: 3 });
+    await expect(refusedRaw).rejects.toMatchObject({ name: "WriteQueueFullError" });
+
+    // Once the upstream reads again, the waiting sends complete and new ones are accepted.
+    state.child.stdin.resume();
+    await Promise.all(waiting);
+    await upstream.send({ accepted: true });
+    await settle();
+    expect(state.child.received.endsWith('{"accepted":true}\n')).toBe(true);
+    expect(state.child.received).not.toContain("too many");
+    state.child.ends(0);
+    await settle();
+  });
+
+  it("refuses a raw line that would not end in a bare line feed", async () => {
+    const state = setup();
+    const upstream = await started(state);
+
+    await expect(upstream.sendRaw(Buffer.from('{"a":1}\r'))).rejects.toThrow(
+      "a raw line must not end with a carriage return",
+    );
+    await expect(upstream.sendRaw(Buffer.from('{"a":1}\n{"b":2}'))).rejects.toThrow(
+      "a raw line must not contain a line feed",
+    );
+    await upstream.sendRaw(Buffer.from('{"ok":true}'));
+    await settle();
+
+    expect(state.child.received).toBe('{"ok":true}\n');
     state.child.ends(0);
     await settle();
   });
