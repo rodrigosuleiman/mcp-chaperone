@@ -146,7 +146,13 @@ describe("FrameReader", () => {
     const chunkCount = 4096; // 256 MiB in total
     const { reader, events } = collect(limit);
 
-    globalThis.gc?.();
+    // The unit project runs with --expose-gc, so the baseline is taken after a
+    // full collection instead of depending on what earlier tests left behind.
+    const collectGarbage = globalThis.gc;
+    if (collectGarbage === undefined) {
+      throw new Error("this test needs --expose-gc (set for the unit project in vitest.config.ts)");
+    }
+    collectGarbage();
     const before = process.memoryUsage().arrayBuffers;
     let peakBuffered = 0;
     let peakGrowth = 0;
