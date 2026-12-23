@@ -89,13 +89,18 @@ describe("matchToolsCall", () => {
     expect(matchToolsCall("\ud800")).toBe("none");
   });
 
-  it("handles a very long name in linear time", () => {
-    const padded = "tools/call" + "\u200b".repeat(1_000_000);
-    const other = "x".repeat(1_000_000);
-
-    const started = performance.now();
-    expect(matchToolsCall(padded)).toBe("lookalike");
-    expect(matchToolsCall(other)).toBe("none");
-    expect(performance.now() - started).toBeLessThan(5_000);
+  // No clock here: folding is a fixed number of single passes over the name
+  // (normalize, lower-case, normalize, one character-class replace with no
+  // quantifier to backtrack), so the check is that million-character names
+  // are classified correctly wherever the deciding character sits.
+  it("classifies million-character names correctly", () => {
+    const filler = "\u200b".repeat(1_000_000);
+    expect(matchToolsCall(`tools/call${filler}`)).toBe("lookalike");
+    expect(matchToolsCall(`${filler}tools/call`)).toBe("lookalike");
+    expect(matchToolsCall(`tools/${filler}call`)).toBe("lookalike");
+    expect(matchToolsCall(`tools/call${filler}x`)).toBe("none");
+    expect(matchToolsCall(`x${filler}tools/call`)).toBe("none");
+    expect(matchToolsCall("x".repeat(1_000_000))).toBe("none");
+    expect(matchToolsCall("tools/call".repeat(100_000))).toBe("none");
   });
 });

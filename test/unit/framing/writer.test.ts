@@ -3,7 +3,11 @@ import { PassThrough, Writable } from "node:stream";
 
 import { describe, expect, it } from "vitest";
 
-import { FrameWriter } from "../../../src/framing/index.js";
+import {
+  DEFAULT_MAX_PENDING_WRITES,
+  FrameWriter,
+  WriteQueueFullError,
+} from "../../../src/framing/index.js";
 import type { FrameSink } from "../../../src/framing/index.js";
 
 const decoder = new TextDecoder();
@@ -256,5 +260,100 @@ describe("FrameWriter", () => {
 
     await writer.write({ id: 1 });
     expect(sink.chunks).toEqual(['{"id":1}\n']);
+  });
+
+  it("FR-16 a raw line ending in a carriage return is refused, so output stays LF-delimited", async () => {
+    const sink = new ManualSink();
+    const writer = new FrameWriter(sink);
+    const encoder = new TextEncoder();
+    for (const line of ['{"id":1}\r', "\r", '{"id":1}\r\r']) {
+      await expect(writer.writeRaw(encoder.encode(line))).rejects.toThrow(
+        new RangeError("a raw line must not end with a carriage return"),
+      );
+    }
+    expect(sink.chunks).toEqual([]);
+    expect(writer.pending).toBe(0);
+
+    // A carriage return that is not at the end is content.
+    await writer.writeRaw(encoder.encode('{"id":\r1}'));
+    expect(sink.chunks).toEqual(['{"id":\r1}\n']);
+  });
+
+  it("FR-18 refuses writes beyond the pending limit without touching the sink", async () => {
+    const sink = new ManualSink();
+    const writer = new FrameWriter(sink, { maxPending: 3 });
+    sink.ready = false;
+
+    const accepted = [writer.write({ id: 1 }), writer.write({ id: 2 }), writer.write({ id: 3 })];
+    const states = accepted.map(track);
+    expect(writer.pending).toBe(3);
+
+    const refused = writer.write({ id: 4 });
+    await expect(refused).rejects.toBeInstanceOf(WriteQueueFullError);
+    await expect(refused).rejects.toThrow("write refused: 3 writes are already pending");
+    await expect(refused).rejects.toMatchObject({ name: "WriteQueueFullError", maxPending: 3 });
+    await expect(writer.writeRaw(Uint8Array.of(0x7b, 0x7d))).rejects.toBeInstanceOf(
+      WriteQueueFullError,
+    );
+    expect(writer.pending).toBe(3);
+    expect(sink.chunks).toEqual(['{"id":1}\n']);
+    expect(states.map((entry) => entry.state())).toEqual(["pending", "pending", "pending"]);
+
+    // One slot frees up when the first write settles; the queue is usable again.
+    sink.emit("drain");
+    await settle();
+    expect(writer.pending).toBe(2);
+    const late = writer.write({ id: 5 });
+    await expect(writer.write({ id: 6 })).rejects.toBeInstanceOf(WriteQueueFullError);
+
+    sink.ready = true;
+    sink.emit("drain");
+    await Promise.all([...accepted, late]);
+    expect(sink.chunks).toEqual(['{"id":1}\n', '{"id":2}\n', '{"id":3}\n', '{"id":5}\n']);
+    expect(writer.pending).toBe(0);
+  });
+
+  it("FR-18 a caller that never awaits cannot queue more than the limit", async () => {
+    const sink = new ManualSink();
+    const writer = new FrameWriter(sink);
+    sink.ready = false;
+
+    const outcomes = Array.from({ length: DEFAULT_MAX_PENDING_WRITES + 500 }, (_, index) =>
+      writer.write({ id: index }).then(
+        () => "written",
+        (error: unknown) => (error instanceof WriteQueueFullError ? "refused" : "failed"),
+      ),
+    );
+    expect(DEFAULT_MAX_PENDING_WRITES).toBe(1024);
+    expect(writer.pending).toBe(DEFAULT_MAX_PENDING_WRITES);
+
+    sink.ready = true;
+    sink.emit("drain");
+    const settled = await Promise.all(outcomes);
+    expect(settled.filter((outcome) => outcome === "written")).toHaveLength(
+      DEFAULT_MAX_PENDING_WRITES,
+    );
+    expect(settled.filter((outcome) => outcome === "refused")).toHaveLength(500);
+    expect(
+      settled.slice(DEFAULT_MAX_PENDING_WRITES).every((outcome) => outcome === "refused"),
+    ).toBe(true);
+    expect(sink.chunks).toHaveLength(DEFAULT_MAX_PENDING_WRITES);
+  });
+
+  it("a writer that awaits each write never hits the pending limit", async () => {
+    const sink = new ManualSink();
+    const writer = new FrameWriter(sink, { maxPending: 1 });
+    for (let index = 0; index < 10; index += 1) {
+      await writer.write({ id: index });
+    }
+    expect(sink.chunks).toHaveLength(10);
+  });
+
+  it("rejects a pending limit that is not a positive integer", () => {
+    for (const maxPending of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => new FrameWriter(new ManualSink(), { maxPending })).toThrow(
+        new RangeError("maxPending must be a positive integer"),
+      );
+    }
   });
 });
