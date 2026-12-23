@@ -22,6 +22,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - JSON-RPC classification: requests, notifications, responses, batches and invalid messages;
   request id keys that keep the number `1` and the string `"1"` apart; and detection of
   disguised spellings of `tools/call`.
+- Test fixtures: a scriptable fake MCP server and a harness that drives a program over stdio,
+  as a child process or in-process.
 
 ### Fixed
 
