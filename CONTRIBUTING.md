@@ -49,6 +49,15 @@ Tests must be deterministic: inject the clock and ids, wait for conditions inste
 and never depend on test order or on external network access. A flaky test is fixed or removed,
 never retried.
 
+Tests that need a server or a running program use the fixtures in `test/fixtures`:
+
+- `fake-upstream.ts` is a stand-in MCP server that follows a JSON script: fixed answers, an echo
+  of the exact bytes it received, silence, late answers, messages nobody asked for, stderr
+  output, oversized and malformed lines, exit codes and ignored signals. It records every line
+  it receives, so a test can prove what did not reach it.
+- `harness.ts` starts a program, as a child process or in-process on in-memory streams, and
+  lets a test send messages, wait for output by condition and close it.
+
 Property tests draw a fresh seed on every local run and print it on failure. Set
 `FAST_CHECK_SEED` to an integer to replay a run; continuous integration pins it.
 

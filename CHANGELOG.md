@@ -17,6 +17,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   property, integration and end-to-end tests, and coverage gates.
 - Protocol notes covering stdio framing, tool results, cancellation, progress, tasks, batches,
   version errors, SDK packages and timeouts for the `2025-11-25` and `2026-07-28` revisions.
+- Framing layer: a bounded reader for newline-delimited JSON that drops oversized lines without
+  buffering them, and a writer that keeps lines whole, ordered, LF-delimited and subject to
+  backpressure, with a bounded queue of pending writes.
+- JSON-RPC classification: requests, notifications, responses, batches and invalid messages;
+  request id keys that keep the number `1` and the string `"1"` apart; and detection of
+  disguised spellings of `tools/call`.
+- Test fixtures: a scriptable fake MCP server and a harness that drives a program over stdio,
+  as a child process or in-process.
 
 ### Fixed
 
