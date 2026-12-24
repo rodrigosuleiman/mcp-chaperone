@@ -7,9 +7,10 @@
 Security gateway for MCP tool calls: declarative allow/deny policy, human approval for risky
 actions, and a tamper-evident audit trail. Sits between any MCP client and server.
 
-> **Status: early development.** Nothing here is usable yet. The repository currently contains
-> the project scaffold and quality gates; the gateway itself is being built in small, reviewed
-> pull requests. Do not rely on it to protect anything.
+> **Status: early development.** Do not rely on it to protect anything yet. What exists today is
+> the transparent stdio proxy (`chaperone run`) and configuration loading. **Policy enforcement,
+> approvals and the audit trail are not implemented yet: tool calls are relayed without being
+> evaluated.** The gateway is being built in small, reviewed pull requests.
 
 ## What it will do
 
@@ -38,6 +39,47 @@ Design principles:
   **model**.
 - Not a replacement for least privilege in the target system (for example, a read-only database
   role). It is defense in depth.
+
+## Running the proxy
+
+```sh
+chaperone validate --config chaperone.config.yaml   # exit code 0, or 78 with the errors
+chaperone run --config chaperone.config.yaml        # or: ... run -- npx -y some-mcp-server
+```
+
+`run` is what goes into the MCP client configuration in place of the server command. It speaks
+the protocol on stdout and logs JSON lines on stderr. The configuration file can also be named
+by the `CHAPERONE_CONFIG` environment variable; without one, nothing starts.
+
+```yaml
+version: 1
+
+upstream:
+  name: postgres # identifies the upstream in the logs
+  command: npx # a command after `--` on the command line replaces command and args
+  args: ["-y", "some-postgres-mcp-server"]
+  env:
+    DATABASE_URL: ${APP_DATABASE_URL} # variables for the upstream only
+
+policy:
+  path: ./policy.yaml # relative to this file
+
+actor:
+  id: ${CHAPERONE_ACTOR}
+
+store:
+  driver: memory # or postgres, with url: ${CHAPERONE_DATABASE_URL}
+```
+
+- `${VAR}` and `${VAR:-default}` are replaced from the environment. A variable that is not set
+  and has no default is an error. Nothing is expanded twice and nothing is ever executed.
+- Validation is strict: an unknown key is an error, reported with file, line and column. Error
+  messages never repeat a value.
+- The upstream is started directly, never through a shell. It inherits the gateway's
+  environment without the variables whose name starts with `CHAPERONE_`, so the gateway's own
+  credentials do not reach it.
+- Exit codes: `0` ok, `1` error, `64` wrong usage, `78` configuration or policy error. When the
+  upstream exits by itself, `run` exits with the upstream's code.
 
 ## Development
 

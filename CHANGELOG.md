@@ -11,7 +11,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Project scaffold: strict TypeScript (ESM), ESLint, Prettier, Vitest with fast-check, and
   coverage gates that fail the build.
-- Placeholder `chaperone` executable that only answers `--version` and `--help`.
+- `chaperone` executable with `--version` and `--help`.
 - Contribution guide, security policy, ADR template and pull request template.
 - Continuous integration on Linux and macOS with Node.js 24 and 26: lint, typecheck, unit,
   property, integration and end-to-end tests, and coverage gates.
@@ -41,6 +41,24 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   get through. Forwarded requests are tracked in a bounded table, and every `tools/call` still
   unanswered when the upstream exits is answered with `-32603` (`upstream exited`).
 - ADR-0001: message-level proxy without the MCP SDK in the core.
+- Configuration file (`chaperone.config.yaml`), named by `--config` or `CHAPERONE_CONFIG`:
+  strict validation in which an unknown key is an error, defaults, `${VAR}` and
+  `${VAR:-default}` interpolation that is never recursive and never executes anything, and
+  errors that name the file, line, column and key without ever repeating a value. YAML tags
+  and recursive aliases are refused, and file size, depth and alias expansion are bounded.
+- `chaperone run`: the stdio gateway as a command. It starts the configured upstream, or the
+  command given after `--`, relays until either side goes away, writes nothing but protocol
+  messages to stdout and logs JSON lines to stderr. `SIGTERM`, `SIGINT` and `SIGHUP` end the
+  upstream in stages before the gateway exits. The exit code is the upstream's own, 1 when a
+  signal ended it or it never started speaking, and 78 when the configuration or the policy
+  file cannot be used. Tool calls are relayed without being evaluated: policy enforcement is
+  not implemented yet, and the gateway says so when it starts.
+- `chaperone validate`: checks the configuration and that the policy file is readable YAML,
+  without starting anything. Exit code 0 or 78.
+- The upstream supervisor gives up on a process that is still running after `SIGKILL` (a
+  signal that could not be delivered) and reports it, so that the gateway exits with an error
+  instead of waiting forever.
+- ADR-0008: one connection, one upstream; processes coordinate only through the database.
 
 ### Fixed
 

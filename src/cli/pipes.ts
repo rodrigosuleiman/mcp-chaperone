@@ -1,6 +1,7 @@
 /** The part of an output stream needed to watch for write errors. */
 export interface ErrorSource {
   on(event: "error", listener: (error: Error) => void): unknown;
+  removeListener(event: "error", listener: (error: Error) => void): unknown;
 }
 
 function isBrokenPipe(error: Error): boolean {
@@ -14,13 +15,19 @@ function isBrokenPipe(error: Error): boolean {
  * `EPIPE` error event. Left unhandled it becomes an uncaught exception with a
  * stack trace. There is nobody left to read the output, so the only useful
  * reaction is to stop. Any other stream error is rethrown, never swallowed.
+ *
+ * Returns a function that stops watching the stream.
  */
-export function exitOnBrokenPipe(stream: ErrorSource, exit: (code: number) => void): void {
-  stream.on("error", (error) => {
+export function exitOnBrokenPipe(stream: ErrorSource, exit: (code: number) => void): () => void {
+  const listener = (error: Error): void => {
     if (isBrokenPipe(error)) {
       exit(0);
       return;
     }
     throw error;
-  });
+  };
+  stream.on("error", listener);
+  return () => {
+    stream.removeListener("error", listener);
+  };
 }

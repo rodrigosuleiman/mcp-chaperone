@@ -1,0 +1,721 @@
+import { join } from "node:path";
+
+import { afterAll, describe, expect, it, vi } from "vitest";
+
+import { NO_CONFIG_TEXT } from "../../../src/cli/deps.js";
+import type { RunDeps } from "../../../src/cli/run.js";
+import { runCommand } from "../../../src/cli/run.js";
+import type { ProxyEvent, ProxyExit } from "../../../src/proxy/index.js";
+import type { UpstreamExit } from "../../../src/upstream/index.js";
+import { UpstreamStartError } from "../../../src/upstream/index.js";
+import {
+  CONFIG_TEXT,
+  fakeProcess,
+  fakeProxy,
+  INSTANCE,
+  NOW,
+  settle,
+  workspace,
+} from "./support.js";
+
+const files = workspace();
+
+afterAll(() => {
+  files.remove();
+});
+
+const NO_COMMAND = { upstreamCommand: undefined };
+
+describe("run: before anything starts", () => {
+  it("CL-33 exits 78 without a configuration file, and starts nothing", async () => {
+    const proxy = fakeProxy();
+    const process = fakeProcess({ startProxy: proxy.start });
+
+    const code = await runCommand({ config: undefined, ...NO_COMMAND }, process.deps);
+
+    expect(code).toBe(78);
+    expect(process.stderr()).toBe(NO_CONFIG_TEXT);
+    expect(process.stdout()).toBe("");
+    expect(proxy.started).toEqual([]);
+    expect(process.handlers()).toBe(0);
+  });
+
+  it("treats an empty CHAPERONE_CONFIG as no configuration file", async () => {
+    const process = fakeProcess({ env: { CHAPERONE_CONFIG: "" } });
+    expect(await runCommand({ config: undefined, ...NO_COMMAND }, process.deps)).toBe(78);
+    expect(process.stderr()).toBe(NO_CONFIG_TEXT);
+  });
+
+  it("takes the configuration file from CHAPERONE_CONFIG, and --config wins over it", async () => {
+    const fromEnv = files.config(CONFIG_TEXT.replace("name: demo", "name: from-env"));
+    const fromOption = files.config(CONFIG_TEXT.replace("name: demo", "name: from-option"));
+    for (const [config, expected] of [
+      [undefined, "from-env"],
+      [fromOption, "from-option"],
+    ] as const) {
+      const proxy = fakeProxy();
+      const process = fakeProcess({
+        env: { CHAPERONE_CONFIG: fromEnv },
+        startProxy: proxy.start,
+      });
+      const running = runCommand({ config, ...NO_COMMAND }, process.deps);
+      await settle();
+      proxy.end();
+      await running;
+      expect(process.logs().find((record) => record["msg"] === "gateway started")).toMatchObject({
+        upstream: expected,
+      });
+    }
+  });
+
+  it("resolves a relative --config against the working directory", async () => {
+    const file = files.config();
+    const proxy = fakeProxy();
+    const process = fakeProcess({ cwd: join(file, ".."), startProxy: proxy.start });
+    const running = runCommand({ config: "chaperone.config.yaml", ...NO_COMMAND }, process.deps);
+    await settle();
+    proxy.end();
+    expect(await running).toBe(0);
+  });
+
+  it("exits 78 on an invalid configuration, naming file, position and key", async () => {
+    const file = files.config(CONFIG_TEXT.replace("name: demo", "name: Not Valid"));
+    const proxy = fakeProxy();
+    const process = fakeProcess({ startProxy: proxy.start });
+
+    const code = await runCommand({ config: file, ...NO_COMMAND }, process.deps);
+
+    expect(code).toBe(78);
+    expect(process.stderr()).toBe(
+      `chaperone: ${file}:3:3: upstream.name: must be 1 to 64 characters from a-z, 0-9 and -\n`,
+    );
+    expect(process.stdout()).toBe("");
+    expect(proxy.started).toEqual([]);
+  });
+
+  it("exits 78 when the policy file is missing or malformed", async () => {
+    const missing = files.config(CONFIG_TEXT, null);
+    const malformed = files.config(CONFIG_TEXT, "- not\n- a mapping\n");
+    for (const [file, text] of [
+      [missing, "policy file not found"],
+      [malformed, "policy file must contain a mapping"],
+    ] as const) {
+      const proxy = fakeProxy();
+      const process = fakeProcess({ startProxy: proxy.start });
+      expect(await runCommand({ config: file, ...NO_COMMAND }, process.deps)).toBe(78);
+      expect(process.stderr()).toContain(join(file, "..", "policy.yaml"));
+      expect(process.stderr()).toContain(text);
+      expect(process.stdout()).toBe("");
+      expect(proxy.started).toEqual([]);
+    }
+  });
+});
+
+describe("run: starting the proxy", () => {
+  it("hands the proxy the client's streams, the limits and the upstream of the configuration", async () => {
+    const file = files.config(
+      CONFIG_TEXT.replace(
+        "  args: [--stdio]\n",
+        "  args: [--stdio]\n  env:\n    EXTRA: ${FROM_ENV}\n  cwd: work\n  start_timeout_ms: 1234\n  shutdown_grace_ms: 567\n",
+      ) + "limits:\n  max_message_bytes: 2048\n",
+    );
+    const proxy = fakeProxy();
+    const process = fakeProcess({
+      env: {
+        PATH: "/usr/bin",
+        FROM_ENV: "value",
+        CHAPERONE_DATABASE_URL: "postgres://secret",
+        CHAPERONE_CONFIG: "ignored",
+        UNSET: undefined,
+      },
+      startProxy: proxy.start,
+    });
+
+    const running = runCommand({ config: file, ...NO_COMMAND }, process.deps);
+    await settle();
+    proxy.end();
+    await running;
+
+    expect(proxy.started).toHaveLength(1);
+    const options = proxy.started[0];
+    expect(options?.input).toBe(process.stdin);
+    expect(options?.output).toBe(process.stdoutStream);
+    expect(options?.maxMessageBytes).toBe(2048);
+    expect(options?.upstream).toEqual({
+      command: "server",
+      args: ["--stdio"],
+      env: { PATH: "/usr/bin", FROM_ENV: "value", EXTRA: "value" },
+      cwd: join(file, "..", "work"),
+      startTimeoutMs: 1234,
+      shutdownGraceMs: 567,
+      stderr: process.stderrStream,
+    });
+  });
+
+  it("CF-20 starts the command given after -- instead of the configured one", async () => {
+    const proxy = fakeProxy();
+    const process = fakeProcess({ startProxy: proxy.start });
+
+    const running = runCommand(
+      { config: files.config(), upstreamCommand: ["other", "--flag", "a b"] },
+      process.deps,
+    );
+    await settle();
+    proxy.end();
+    await running;
+
+    expect(proxy.started[0]?.upstream).toMatchObject({ command: "other", args: ["--flag", "a b"] });
+    expect(proxy.started[0]?.upstream).not.toHaveProperty("cwd");
+  });
+
+  it.each([
+    [
+      "a command that does not exist",
+      new UpstreamStartError("not found: server", "ENOENT"),
+      { reason: "ENOENT" },
+    ],
+    [
+      "a command that does not start in time",
+      new UpstreamStartError("did not start: server"),
+      { reason: "timeout" },
+    ],
+    [
+      "an invalid option",
+      new RangeError("maxMessageBytes must be positive: server"),
+      { error: "RangeError" },
+    ],
+    ["something that is not an error", "server exploded", { error: "string" }],
+  ])("UP-02 exits 1 with a clear error for %s", async (_label, failure, fields) => {
+    const process = fakeProcess({
+      startProxy: () => Promise.reject(failure as Error),
+    });
+
+    const code = await runCommand({ config: files.config(), ...NO_COMMAND }, process.deps);
+
+    expect(code).toBe(1);
+    expect(process.stdout()).toBe("");
+    expect(process.logs()).toEqual([
+      {
+        level: "error",
+        time: NOW,
+        instance: INSTANCE,
+        component: "run",
+        ...fields,
+        msg: "the upstream could not be started",
+      },
+    ]);
+    // The command comes from the configuration, which may hold interpolated values.
+    expect(process.stderr()).not.toContain("server");
+    expect(process.handlers()).toBe(0);
+  });
+
+  it("UP-02 starts the real upstream by default, and reports a command that does not exist", async () => {
+    const process = fakeProcess();
+    const { env, cwd, stdin, stdout, stderr, onSignal, onFatal, exit, instanceId, now } =
+      process.deps;
+    const file = files.config(CONFIG_TEXT.replace("command: server", "command: ./no-such-program"));
+
+    const code = await runCommand({ config: file, ...NO_COMMAND }, {
+      env,
+      cwd,
+      stdin,
+      stdout,
+      stderr,
+      onSignal,
+      onFatal,
+      exit,
+      instanceId,
+      now,
+    } as RunDeps);
+
+    expect(code).toBe(1);
+    expect(process.logs()).toMatchObject([
+      { level: "error", reason: "ENOENT", msg: "the upstream could not be started" },
+    ]);
+    expect(process.stdout()).toBe("");
+  });
+
+  it("does not hide an error that is not about the configuration", async () => {
+    const failure = new Error("the environment cannot be read");
+    const env = new Proxy(
+      {},
+      {
+        getOwnPropertyDescriptor: () => {
+          throw failure;
+        },
+      },
+    );
+    const file = files.config(CONFIG_TEXT.replace("id: alice", "id: ${WHO}"));
+    const process = fakeProcess({ env });
+
+    await expect(runCommand({ config: file, ...NO_COMMAND }, process.deps)).rejects.toBe(failure);
+    expect(process.handlers()).toBe(0);
+  });
+
+  it("says, at startup, that tool calls are not evaluated yet", async () => {
+    const proxy = fakeProxy();
+    const process = fakeProcess({ startProxy: proxy.start });
+    const running = runCommand({ config: files.config(), ...NO_COMMAND }, process.deps);
+    await settle();
+
+    expect(process.logs()).toEqual([
+      {
+        level: "warn",
+        time: NOW,
+        instance: INSTANCE,
+        component: "run",
+        msg: "policy enforcement is not part of this version yet: tool calls are forwarded without being evaluated",
+      },
+      {
+        level: "info",
+        time: NOW,
+        instance: INSTANCE,
+        component: "run",
+        upstream: "demo",
+        pid: 4242,
+        msg: "gateway started",
+      },
+    ]);
+    proxy.end();
+    await running;
+  });
+});
+
+describe("run: how it ends", () => {
+  interface Ending {
+    readonly code: number;
+    readonly last: Record<string, unknown>;
+    readonly stdout: string;
+  }
+
+  async function endWith(
+    exit: Partial<Omit<ProxyExit, "upstream">> & { upstream?: Partial<UpstreamExit> },
+  ): Promise<Ending> {
+    const proxy = fakeProxy();
+    const process = fakeProcess({ startProxy: proxy.start });
+    const running = runCommand({ config: files.config(), ...NO_COMMAND }, process.deps);
+    await settle();
+    proxy.end(exit);
+    const code = await running;
+    expect(process.handlers()).toBe(0);
+    return { code, last: process.logs().at(-1) ?? {}, stdout: process.stdout() };
+  }
+
+  it("UP-12 exits 0 once the upstream is gone after the client closed its end", async () => {
+    const ending = await endWith({ reason: "client_closed" });
+    expect(ending).toEqual({
+      code: 0,
+      stdout: "",
+      last: {
+        level: "info",
+        time: NOW,
+        instance: INSTANCE,
+        component: "run",
+        reason: "client_closed",
+        escalation: "none",
+        msg: "gateway stopped",
+      },
+    });
+  });
+
+  it("exits 0 after a requested stop, even when the upstream had to be killed", async () => {
+    const ending = await endWith({
+      reason: "stopped",
+      upstream: { code: null, signal: "SIGKILL", escalation: "SIGKILL" },
+    });
+    expect(ending.code).toBe(0);
+    expect(ending.last).toMatchObject({ reason: "stopped", escalation: "SIGKILL" });
+  });
+
+  it.each([0, 1, 3, 42, 255])(
+    "UP-10 exits %i when the upstream exits with that code",
+    async (code) => {
+      const ending = await endWith({
+        reason: "upstream_exited",
+        failedCalls: 2,
+        upstream: { code, stopRequested: false },
+      });
+      expect(ending.code).toBe(code);
+      expect(ending.last).toMatchObject({
+        level: "error",
+        code,
+        signal: null,
+        failedCalls: 2,
+        msg: "the upstream exited",
+      });
+    },
+  );
+
+  it("UP-11 exits 1 when a signal ended the upstream", async () => {
+    const ending = await endWith({
+      reason: "upstream_exited",
+      upstream: { code: null, signal: "SIGSEGV", stopRequested: false },
+    });
+    expect(ending.code).toBe(1);
+    expect(ending.last).toMatchObject({
+      code: null,
+      signal: "SIGSEGV",
+      msg: "the upstream exited",
+    });
+  });
+
+  it.each([
+    [0, 1],
+    [null, 1],
+    [1, 1],
+    [127, 127],
+  ])(
+    "UP-17 reports an upstream that exits with %s before writing anything as a failure to start, exit %i",
+    async (upstreamCode, expected) => {
+      const ending = await endWith({
+        reason: "upstream_exited",
+        upstream: {
+          code: upstreamCode,
+          signal: upstreamCode === null ? "SIGKILL" : null,
+          stopRequested: false,
+          producedOutput: false,
+        },
+      });
+      expect(ending.code).toBe(expected);
+      expect(ending.last).toMatchObject({
+        level: "error",
+        code: upstreamCode,
+        msg: "the upstream failed to start: it exited without writing anything to stdout",
+      });
+    },
+  );
+
+  it("exits 1 when the upstream could not be stopped", async () => {
+    const ending = await endWith({
+      reason: "stopped",
+      upstream: { code: null, signal: null, escalation: "SIGKILL", abandoned: true },
+    });
+    expect(ending.code).toBe(1);
+    expect(ending.last).toMatchObject({
+      level: "error",
+      msg: "the upstream could not be stopped and may still be running",
+    });
+  });
+
+  it("exits 1 when the proxy failed, without logging the error's message", async () => {
+    const ending = await endWith({
+      reason: "failed",
+      failure: new TypeError('Unexpected token in {"secret":"hunter2"}'),
+      upstream: { code: 0 },
+    });
+    expect(ending.code).toBe(1);
+    expect(ending.last).toEqual({
+      level: "error",
+      time: NOW,
+      instance: INSTANCE,
+      component: "run",
+      error: "TypeError",
+      msg: "the gateway failed and shut the upstream down",
+    });
+  });
+
+  it("exits 1 when handling the upstream's output failed", async () => {
+    const ending = await endWith({
+      reason: "upstream_exited",
+      upstream: { code: null, signal: "SIGKILL", failure: new Error("hunter2") },
+    });
+    expect(ending.code).toBe(1);
+    expect(ending.last).toMatchObject({
+      error: "Error",
+      msg: "the gateway failed and shut the upstream down",
+    });
+    expect(JSON.stringify(ending.last)).not.toContain("hunter2");
+  });
+});
+
+describe("run: signals", () => {
+  it.each(["SIGTERM", "SIGINT", "SIGHUP"] as const)(
+    "UP-14 UP-15 stops the proxy, and so the upstream, on %s",
+    async (signal) => {
+      const proxy = fakeProxy();
+      const process = fakeProcess({ startProxy: proxy.start });
+      const running = runCommand({ config: files.config(), ...NO_COMMAND }, process.deps);
+      await settle();
+      expect(proxy.stops()).toBe(0);
+
+      process.signal(signal);
+      expect(proxy.stops()).toBe(1);
+      expect(process.logs().at(-1)).toMatchObject({
+        level: "info",
+        signal,
+        msg: "signal received, shutting down",
+      });
+
+      proxy.end({ reason: "stopped" });
+      expect(await running).toBe(0);
+      expect(process.stdout()).toBe("");
+    },
+  );
+
+  it("acts on the first signal only", async () => {
+    const proxy = fakeProxy();
+    const process = fakeProcess({ startProxy: proxy.start });
+    const running = runCommand({ config: files.config(), ...NO_COMMAND }, process.deps);
+    await settle();
+
+    process.signal("SIGINT");
+    process.signal("SIGINT");
+    process.signal("SIGTERM");
+
+    expect(proxy.stops()).toBe(1);
+    expect(
+      process.logs().filter((record) => record["msg"] === "signal received, shutting down"),
+    ).toHaveLength(1);
+    proxy.end({ reason: "stopped" });
+    await running;
+  });
+
+  it("stops an upstream that was still starting when the signal arrived", async () => {
+    const proxy = fakeProxy();
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const process = fakeProcess({
+      startProxy: async (options) => {
+        await gate;
+        return proxy.start(options);
+      },
+    });
+    const running = runCommand({ config: files.config(), ...NO_COMMAND }, process.deps);
+    await settle();
+
+    process.signal("SIGTERM");
+    expect(proxy.stops()).toBe(0);
+    release();
+    await settle();
+    expect(proxy.stops()).toBe(1);
+
+    proxy.end({ reason: "stopped" });
+    expect(await running).toBe(0);
+  });
+
+  it("stops listening for signals once it has ended", async () => {
+    const proxy = fakeProxy();
+    const process = fakeProcess({ startProxy: proxy.start });
+    const running = runCommand({ config: files.config(), ...NO_COMMAND }, process.deps);
+    await settle();
+    expect(process.handlers()).toBe(4);
+    proxy.end();
+    await running;
+
+    process.signal("SIGTERM");
+    expect(process.handlers()).toBe(0);
+    expect(proxy.stops()).toBe(0);
+  });
+});
+
+describe("run: errors nobody handled", () => {
+  it("logs the kind of error and where, never its message, and exits 1 at once", async () => {
+    const proxy = fakeProxy();
+    const process = fakeProcess({ startProxy: proxy.start });
+    const running = runCommand({ config: files.config(), ...NO_COMMAND }, process.deps);
+    await settle();
+
+    process.fatal(new SyntaxError('Unexpected token in {"password":"hunter2"}'));
+
+    expect(process.exits).toEqual([1]);
+    const record = process.logs().at(-1);
+    expect(record).toMatchObject({
+      level: "error",
+      error: "SyntaxError",
+      msg: "unexpected error, exiting",
+    });
+    expect((record?.["stack"] as string[]).length).toBeGreaterThan(0);
+    for (const frame of record?.["stack"] as string[]) {
+      expect(frame).toMatch(/^at /);
+    }
+    expect(process.stderr()).not.toContain("hunter2");
+    expect(process.stdout()).toBe("");
+    proxy.end();
+    await running;
+  });
+
+  it.each([
+    ["a string", "hunter2", "string"],
+    ["undefined", undefined, "undefined"],
+    [
+      "an error without a stack",
+      Object.assign(new Error("hunter2"), { stack: undefined }),
+      "Error",
+    ],
+  ])("copes with %s thrown instead of an error", async (_label, thrown, name) => {
+    const proxy = fakeProxy();
+    const process = fakeProcess({ startProxy: proxy.start });
+    const running = runCommand({ config: files.config(), ...NO_COMMAND }, process.deps);
+    await settle();
+
+    process.fatal(thrown);
+
+    expect(process.exits).toEqual([1]);
+    expect(process.logs().at(-1)).toMatchObject({ error: name, stack: [] });
+    expect(process.stderr()).not.toContain("hunter2");
+    proxy.end();
+    await running;
+  });
+});
+
+describe("run: logging", () => {
+  const EVENTS: [ProxyEvent, Record<string, unknown>][] = [
+    [
+      { type: "dropped", from: "upstream", reason: "unsolicited_response", bytes: 51 },
+      {
+        level: "warn",
+        from: "upstream",
+        reason: "unsolicited_response",
+        bytes: 51,
+        msg: "message dropped",
+      },
+    ],
+    [
+      { type: "dropped", from: "client", reason: "tools_call_notification" },
+      { level: "warn", from: "client", reason: "tools_call_notification", msg: "message dropped" },
+    ],
+    [
+      { type: "refused", reason: "batch", code: -32600 },
+      { level: "warn", reason: "batch", code: -32600, msg: "message refused" },
+    ],
+    [
+      { type: "forward_failed", answered: true },
+      { level: "error", answered: true, msg: "message could not be written to the upstream" },
+    ],
+    [
+      { type: "client_output_closed" },
+      { level: "info", msg: "the client closed its end of the output" },
+    ],
+    [
+      { type: "calls_failed", count: 3 },
+      { level: "error", count: 3, msg: "the upstream ended with tool calls unanswered" },
+    ],
+  ];
+
+  it("PX-17 logs what the proxy reports to stderr, as JSON lines with the fixed fields, and nothing to stdout", async () => {
+    const proxy = fakeProxy();
+    const process = fakeProcess({ startProxy: proxy.start });
+    const file = files.config(`${CONFIG_TEXT}logging:\n  level: trace\n`);
+    const running = runCommand({ config: file, ...NO_COMMAND }, process.deps);
+    await settle();
+    const before = process.logs().length;
+
+    for (const [event] of EVENTS) {
+      proxy.started[0]?.onEvent?.(event);
+    }
+
+    expect(process.logs().slice(before)).toEqual(
+      EVENTS.map(([, fields]) => ({
+        level: fields["level"],
+        time: NOW,
+        instance: INSTANCE,
+        component: "proxy",
+        ...fields,
+      })),
+    );
+    expect(process.stdout()).toBe("");
+    for (const line of process.stderr().split("\n").slice(0, -1)) {
+      expect(() => JSON.parse(line) as unknown).not.toThrow();
+    }
+    proxy.end();
+    await running;
+  });
+
+  it("writes nothing below the configured level", async () => {
+    const proxy = fakeProxy();
+    const process = fakeProcess({ startProxy: proxy.start });
+    const file = files.config(`${CONFIG_TEXT}logging:\n  level: error\n`);
+    const running = runCommand({ config: file, ...NO_COMMAND }, process.deps);
+    await settle();
+    for (const [event] of EVENTS) {
+      proxy.started[0]?.onEvent?.(event);
+    }
+    process.signal("SIGTERM");
+    proxy.end({ reason: "stopped" });
+    await running;
+
+    expect(process.logs().map((record) => record["level"])).toEqual(["error", "error"]);
+  });
+
+  it("uses a random instance id and the system clock by default", async () => {
+    const proxy = fakeProxy();
+    const process = fakeProcess();
+    const { env, cwd, stdin, stdout, onSignal, onFatal, exit } = process.deps;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(4242);
+    const running = runCommand(
+      { config: files.config(), ...NO_COMMAND },
+      {
+        env,
+        cwd,
+        stdin,
+        stdout,
+        stderr: process.stderrStream,
+        onSignal,
+        onFatal,
+        exit,
+        startProxy: proxy.start,
+      },
+    );
+    await settle();
+    proxy.end();
+    await running;
+    clock.mockRestore();
+
+    const records = process.logs();
+    expect(records.length).toBeGreaterThan(0);
+    const instances = new Set(records.map((record) => record["instance"]));
+    expect(instances.size).toBe(1);
+    expect([...instances][0]).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
+    for (const record of records) {
+      expect(record["time"]).toBe(4242);
+    }
+  });
+
+  it("drops log records, and counts them, while the reader of stderr is not keeping up", async () => {
+    const proxy = fakeProxy();
+    const process = fakeProcess({ startProxy: proxy.start });
+    const running = runCommand({ config: files.config(), ...NO_COMMAND }, process.deps);
+    await settle();
+    const before = process.logs().length;
+
+    // Nobody reads stderr any more: what is written piles up in the stream.
+    process.stderrStream.pause();
+    process.stderrStream.cork();
+    process.stderrStream.write(`${"x".repeat(1_048_576)}\n`);
+    for (let count = 0; count < 5000; count += 1) {
+      proxy.started[0]?.onEvent?.({ type: "dropped", from: "client", reason: "oversized" });
+    }
+    expect(process.stderrStream.writableLength).toBe(1_048_577);
+
+    process.stderrStream.uncork();
+    process.stderrStream.resume();
+    await settle();
+    proxy.end();
+    await running;
+
+    const records = process.logs().slice(before);
+    expect(records).toMatchObject([
+      { component: "logging", dropped: 5000 },
+      { component: "run", msg: "gateway stopped" },
+    ]);
+  });
+
+  it("carries on when stdout or stderr report an error", async () => {
+    const proxy = fakeProxy();
+    const process = fakeProcess({ startProxy: proxy.start });
+    const running = runCommand({ config: files.config(), ...NO_COMMAND }, process.deps);
+    await settle();
+
+    const broken = Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+    expect(() => process.stderrStream.emit("error", broken)).not.toThrow();
+    expect(() => process.stdoutStream.emit("error", broken)).not.toThrow();
+    expect(process.exits).toEqual([]);
+
+    proxy.end();
+    expect(await running).toBe(0);
+  });
+});

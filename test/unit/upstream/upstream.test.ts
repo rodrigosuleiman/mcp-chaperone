@@ -9,11 +9,13 @@ import type {
   SpawnFunction,
   StderrSink,
   Upstream,
+  UpstreamExit,
   UpstreamOptions,
 } from "../../../src/upstream/index.js";
 import {
   exitCodeFor,
   failedToStart,
+  MIN_KILL_WAIT_MS,
   startUpstream,
   UpstreamClosedError,
   UpstreamStartError,
@@ -966,6 +968,7 @@ describe("Upstream: stopping", () => {
       escalation: "none",
       producedOutput: false,
       failure: undefined,
+      abandoned: false,
     });
   });
 
@@ -1051,6 +1054,124 @@ describe("Upstream: stopping", () => {
     await upstream.exited;
     upstream.kill();
     expect(state.child.signals).toEqual(["SIGKILL"]);
+  });
+});
+
+describe("Upstream: a process that cannot be killed", () => {
+  it("gives up one grace period after the SIGKILL of stop() and reports it as abandoned", async () => {
+    const state = setup();
+    const upstream = await started(state);
+    let exit: UpstreamExit | undefined;
+    void upstream.stop().then((value) => {
+      exit = value;
+    });
+    vi.advanceTimersByTime(2 * GRACE_MS);
+    expect(state.child.signals).toEqual(["SIGTERM", "SIGKILL"]);
+
+    vi.advanceTimersByTime(GRACE_MS - 1);
+    await settle();
+    expect(exit).toBeUndefined();
+
+    vi.advanceTimersByTime(1);
+    await settle();
+    expect(exit).toEqual({
+      code: null,
+      signal: null,
+      stopRequested: true,
+      escalation: "SIGKILL",
+      producedOutput: false,
+      failure: undefined,
+      abandoned: true,
+    });
+    expect(exitCodeFor(exit as unknown as UpstreamExit)).toBe(1);
+    expect(state.hookRemoved).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("lets go of the pipes of an abandoned process", async () => {
+    const state = setup();
+    const upstream = await started(state);
+
+    upstream.kill();
+    vi.advanceTimersByTime(GRACE_MS);
+    await upstream.exited;
+
+    expect(state.child.stdin.destroyed).toBe(true);
+    expect(state.child.stdout.destroyed).toBe(true);
+    expect(state.child.stderr.destroyed).toBe(true);
+    await expect(upstream.sendRaw(new TextEncoder().encode("{}"))).rejects.toBeInstanceOf(
+      UpstreamClosedError,
+    );
+  });
+
+  it("does not report a process that ends in time as abandoned", async () => {
+    const state = setup();
+    const upstream = await started(state);
+
+    upstream.kill();
+    vi.advanceTimersByTime(GRACE_MS - 1);
+    state.child.ends(null, "SIGKILL");
+    const exit = await upstream.exited;
+
+    expect(exit).toMatchObject({ signal: "SIGKILL", abandoned: false });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("never waits less than the minimum for the process to be reported as ended", async () => {
+    const state = setup({ shutdownGraceMs: 0 });
+    const upstream = await started(state);
+    let ended = false;
+    void upstream.exited.then(() => {
+      ended = true;
+    });
+
+    upstream.kill();
+    vi.advanceTimersByTime(MIN_KILL_WAIT_MS - 1);
+    await settle();
+    expect(ended).toBe(false);
+
+    vi.advanceTimersByTime(1);
+    expect(await upstream.exited).toMatchObject({ abandoned: true, stopRequested: false });
+  });
+
+  it("counts the wait from the first SIGKILL, however many follow", async () => {
+    const state = setup();
+    const upstream = await started(state);
+
+    upstream.kill();
+    vi.advanceTimersByTime(GRACE_MS - 1);
+    upstream.kill();
+    void upstream.stop();
+    vi.advanceTimersByTime(1);
+
+    expect(await upstream.exited).toMatchObject({ abandoned: true });
+    expect(state.child.signals).toEqual(["SIGKILL", "SIGKILL"]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("keeps its report and cleans up the group when the process ends after all", async () => {
+    const groupSignals: [number, NodeJS.Signals][] = [];
+    const state = setup({
+      processGroup: true,
+      // Signalling the group fails, as it does for a process that is not ours to signal.
+      signalGroup: (processGroupId, signal) => {
+        groupSignals.push([processGroupId, signal]);
+        return false;
+      },
+    });
+    const upstream = await started(state);
+
+    upstream.kill();
+    vi.advanceTimersByTime(GRACE_MS);
+    const exit = await upstream.exited;
+    groupSignals.length = 0;
+    state.child.ends(0);
+    await settle();
+
+    expect(exit).toMatchObject({ code: null, signal: null, abandoned: true });
+    expect(await upstream.exited).toBe(exit);
+    expect(groupSignals).toEqual([[4242, "SIGKILL"]]);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
 

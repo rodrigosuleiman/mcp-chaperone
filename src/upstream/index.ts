@@ -3,6 +3,7 @@ export { MAX_STDERR_LINE_LENGTH, StderrRelay, UPSTREAM_STDERR_PREFIX } from "./s
 export {
   exitCodeFor,
   failedToStart,
+  MIN_KILL_WAIT_MS,
   startUpstream,
   Upstream,
   UpstreamClosedError,

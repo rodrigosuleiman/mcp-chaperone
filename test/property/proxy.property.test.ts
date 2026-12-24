@@ -45,6 +45,7 @@ async function relay(chunks: readonly Uint8Array[]): Promise<Outcome> {
         escalation: "none",
         producedOutput: true,
         failure: undefined,
+        abandoned: false,
       });
       return this.exited;
     },

@@ -39,6 +39,7 @@ const CLEAN_EXIT: UpstreamExit = {
   escalation: "none",
   producedOutput: true,
   failure: undefined,
+  abandoned: false,
 };
 
 /** An upstream under full control of the test. Nothing is started. */
