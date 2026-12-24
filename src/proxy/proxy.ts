@@ -2,8 +2,10 @@ import type { Readable, Writable } from "node:stream";
 
 import { FrameReader, FrameWriter } from "../framing/index.js";
 import type { FrameEvent } from "../framing/index.js";
+import { EraTracker, INITIALIZE_METHOD } from "../era/index.js";
+import type { ConnectionEra, Era } from "../era/index.js";
 import { classify, isRequestId } from "../jsonrpc/index.js";
-import type { JsonObject, RequestId, ToolsCallMatch } from "../jsonrpc/index.js";
+import type { Classification, JsonObject, RequestId } from "../jsonrpc/index.js";
 import { startUpstream, UpstreamClosedError } from "../upstream/index.js";
 import type { UpstreamExit, UpstreamOptions } from "../upstream/index.js";
 import {
@@ -16,6 +18,7 @@ import {
   UPSTREAM_EXITED,
 } from "./errors.js";
 import type { GatewayError } from "./errors.js";
+import type { PendingKind } from "./pending.js";
 import {
   DEFAULT_MAX_PENDING_REQUESTS,
   DEFAULT_MAX_REQUEST_ID_LENGTH,
@@ -77,7 +80,15 @@ export type ProxyEvent =
   /** The client stopped reading: its end of the output is closed or broken. */
   | { readonly type: "client_output_closed" }
   /** The upstream ended with this many `tools/call` requests unanswered; each got an error. */
-  | { readonly type: "calls_failed"; readonly count: number };
+  | { readonly type: "calls_failed"; readonly count: number }
+  /** The client showed which protocol era it speaks, and it is not the one last seen on the connection. */
+  | { readonly type: "era_detected"; readonly era: Era }
+  /**
+   * A `tools/call` arrived with no handshake before it and no protocol
+   * revision in its metadata. It is treated as a legacy request. Reported
+   * once per connection.
+   */
+  | { readonly type: "era_assumed"; readonly era: "legacy" };
 
 /** The part of a running upstream the proxy uses. `Upstream` satisfies it. */
 export interface ProxyUpstream {
@@ -121,6 +132,8 @@ export interface ProxyExit {
   /** The error behind the reason `failed`. */
   readonly failure: Error | undefined;
 }
+
+type ClientRequest = Extract<Classification, { kind: "request" }>;
 
 function ignore(): void {
   // Stream errors are handled through the events that follow them.
@@ -195,6 +208,7 @@ export class StdioProxy {
   readonly #writer: FrameWriter;
   readonly #reader: FrameReader;
   readonly #pending: PendingRequests;
+  readonly #era = new EraTracker();
   readonly #observer: ((event: ProxyEvent) => void) | undefined;
 
   /** Set by `run`. No input is read, and so nothing is forwarded, before that. */
@@ -208,6 +222,7 @@ export class StdioProxy {
   #accepting = false;
   #inputEnded = false;
   #clientGone = false;
+  #eraAssumptionReported = false;
   #reason: ProxyEndReason | undefined;
   #failure: Error | undefined;
 
@@ -234,6 +249,15 @@ export class StdioProxy {
   /** Requests forwarded to the upstream and not answered yet. */
   get pendingRequests(): number {
     return this.#pending.size;
+  }
+
+  /**
+   * Which protocol era the client speaks, as far as the messages relayed so
+   * far have shown. The proxy only observes: it never answers or alters the
+   * handshake.
+   */
+  get era(): ConnectionEra {
+    return this.#era.connection;
   }
 
   /**
@@ -315,12 +339,18 @@ export class StdioProxy {
       case "request":
       case "notification":
         return this.#relayToClient(raw);
-      case "response":
-        if (classification.id === null || this.#pending.settle(classification.id) === undefined) {
+      case "response": {
+        const request =
+          classification.id === null ? undefined : this.#pending.settle(classification.id);
+        if (request === undefined) {
           this.#dropped("upstream", "unsolicited_response", raw);
           return undefined;
         }
+        if (request.kind === "initialize") {
+          this.#era.observeInitializeResponse(classification.message);
+        }
         return this.#relayToClient(raw);
+      }
       case "batch":
         this.#dropped("upstream", "batch", raw);
         return undefined;
@@ -452,7 +482,7 @@ export class StdioProxy {
         await this.#refuse(null, "invalid_message", INVALID_REQUEST);
         return;
       case "request":
-        await this.#requestFromClient(raw, classification.id, classification.toolsCall);
+        await this.#requestFromClient(raw, classification);
         return;
       case "notification":
         if (classification.toolsCall !== "none") {
@@ -481,17 +511,22 @@ export class StdioProxy {
     }
   }
 
-  async #requestFromClient(
-    raw: Uint8Array,
-    id: RequestId,
-    toolsCall: ToolsCallMatch,
-  ): Promise<void> {
+  async #requestFromClient(raw: Uint8Array, request: ClientRequest): Promise<void> {
+    const { id, method, toolsCall } = request;
     if (toolsCall === "lookalike") {
       await this.#refuse(id, "tools_call_lookalike", METHOD_NOT_FOUND);
       return;
     }
-    switch (this.#pending.track(id, toolsCall === "exact")) {
+    let kind: PendingKind = "other";
+    if (toolsCall === "exact") {
+      kind = "tools_call";
+    } else if (method === INITIALIZE_METHOD) {
+      kind = "initialize";
+    }
+    switch (this.#pending.track(id, kind)) {
       case "tracked":
+        // Only a request that is forwarded says anything about the connection.
+        this.#observeEra(request);
         await this.#forward(raw, id);
         return;
       case "duplicate":
@@ -503,6 +538,20 @@ export class StdioProxy {
       case "full":
         await this.#refuse(id, "too_many_pending", TOO_MANY_PENDING);
         return;
+    }
+  }
+
+  /** Follows the protocol era of the connection. It decides nothing about what is relayed. */
+  #observeEra(request: ClientRequest): void {
+    const before = this.#era.connection.era;
+    const context = this.#era.observeRequest(request.method, request.message);
+    const after = this.#era.connection.era;
+    if (after !== before && after !== "unknown") {
+      this.#report({ type: "era_detected", era: after });
+    }
+    if (context.assumed && request.toolsCall === "exact" && !this.#eraAssumptionReported) {
+      this.#eraAssumptionReported = true;
+      this.#report({ type: "era_assumed", era: "legacy" });
     }
   }
 
@@ -558,7 +607,7 @@ export class StdioProxy {
     this.#detachInput();
     // Lets the message being handled, if any, finish: it may still be tracked or answered.
     await this.#work;
-    const calls = this.#pending.drain().filter((request) => request.toolsCall);
+    const calls = this.#pending.drain().filter((request) => request.kind === "tools_call");
     if (calls.length > 0) {
       this.#report({ type: "calls_failed", count: calls.length });
     }
@@ -598,6 +647,8 @@ export interface StartProxyOptions extends ProxyOptions {
 export interface RunningProxy {
   /** Process id of the upstream. */
   readonly pid: number | undefined;
+  /** See {@link StdioProxy.era}. */
+  readonly era: ConnectionEra;
   /** Resolves once the upstream has ended and everything owed to the client was written. Never rejects. */
   readonly exited: Promise<ProxyExit>;
   /** See {@link StdioProxy.stop}. */
@@ -618,6 +669,9 @@ export async function startProxy(options: StartProxyOptions): Promise<RunningPro
   });
   return {
     pid: upstream.pid,
+    get era() {
+      return proxy.era;
+    },
     exited: proxy.run(upstream),
     stop: () => {
       proxy.stop();

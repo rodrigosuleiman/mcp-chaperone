@@ -592,6 +592,18 @@ describe("run: logging", () => {
       { type: "calls_failed", count: 3 },
       { level: "error", count: 3, msg: "the upstream ended with tool calls unanswered" },
     ],
+    [
+      { type: "era_detected", era: "modern" },
+      { level: "info", era: "modern", msg: "protocol era detected" },
+    ],
+    [
+      { type: "era_assumed", era: "legacy" },
+      {
+        level: "warn",
+        era: "legacy",
+        msg: "tool call without a handshake or a protocol version: treated as a legacy request",
+      },
+    ],
   ];
 
   it("PX-17 logs what the proxy reports to stderr, as JSON lines with the fixed fields, and nothing to stdout", async () => {

@@ -82,7 +82,10 @@ interface Setup {
   readonly upstream: FakeUpstream;
   readonly input: PassThrough;
   readonly output: PassThrough;
+  /** What the proxy reported, other than what it learned about the protocol era. */
   readonly events: ProxyEvent[];
+  /** The reports about the protocol era, which every scenario with a request may produce. */
+  readonly eraEvents: ProxyEvent[];
   readonly done: Promise<ProxyExit>;
   /** Complete lines written to the client so far, as text. */
   written(): string[];
@@ -100,6 +103,7 @@ function setup(options: Partial<ProxyOptions> = {}, start = true): Setup {
   const input = new PassThrough();
   const output = new PassThrough();
   const events: ProxyEvent[] = [];
+  const eraEvents: ProxyEvent[] = [];
   let text = "";
   output.on("data", (chunk: Buffer) => {
     text += chunk.toString("utf8");
@@ -109,7 +113,9 @@ function setup(options: Partial<ProxyOptions> = {}, start = true): Setup {
     output,
     maxMessageBytes: 1024,
     onEvent: (event) => {
-      events.push(event);
+      (event.type === "era_detected" || event.type === "era_assumed" ? eraEvents : events).push(
+        event,
+      );
     },
     ...options,
   });
@@ -121,6 +127,7 @@ function setup(options: Partial<ProxyOptions> = {}, start = true): Setup {
     input,
     output,
     events,
+    eraEvents,
     done: start ? proxy.run(upstream) : new Promise<ProxyExit>(() => undefined),
     written,
     writtenText: () => text,
@@ -961,5 +968,249 @@ describe("StdioProxy, ending", () => {
     await until(() => s.written().length === 1, "the error");
     expect(s.replies()).toEqual([errorReply(1, -32603, "request could not be forwarded")]);
     expect(s.events).toEqual([{ type: "forward_failed", answered: true }]);
+  });
+});
+
+describe("StdioProxy, protocol era", () => {
+  const VERSION_KEY = "io.modelcontextprotocol/protocolVersion";
+  const CLIENT_KEY = "io.modelcontextprotocol/clientInfo";
+  const INITIALIZE = JSON.stringify({
+    jsonrpc: "2.0",
+    id: 0,
+    method: "initialize",
+    params: {
+      protocolVersion: "2025-11-25",
+      capabilities: {},
+      clientInfo: { name: "LegacyClient", version: "1.0.0" },
+    },
+  });
+  const INITIALIZED = JSON.stringify({
+    jsonrpc: "2.0",
+    id: 0,
+    result: { protocolVersion: "2025-06-18", capabilities: {}, serverInfo: { name: "s" } },
+  });
+
+  function modern(id: number | string, method = "tools/call", clientInfo?: unknown): string {
+    return JSON.stringify({
+      jsonrpc: "2.0",
+      id,
+      method,
+      params: {
+        name: "echo",
+        _meta: {
+          [VERSION_KEY]: "2026-07-28",
+          ...(clientInfo === undefined ? {} : { [CLIENT_KEY]: clientInfo }),
+        },
+      },
+    });
+  }
+
+  it("knows nothing before the client has sent a request", () => {
+    const s = setup();
+    expect(s.proxy.era).toEqual({
+      era: "unknown",
+      protocolVersion: undefined,
+      clientInfo: undefined,
+    });
+    expect(s.eraEvents).toEqual([]);
+  });
+
+  it("ER-01 ER-02 follows the legacy handshake without altering it", async () => {
+    const s = setup();
+    s.client(`${INITIALIZE}\n`);
+    await until(() => s.upstream.lines.length === 1, "the initialize request");
+    // The handshake is relayed as it was written.
+    expect(s.upstream.lines).toEqual([INITIALIZE]);
+    expect(s.proxy.era).toEqual({
+      era: "legacy",
+      protocolVersion: undefined,
+      clientInfo: { name: "LegacyClient", version: "1.0.0" },
+    });
+    expect(s.eraEvents).toEqual([{ type: "era_detected", era: "legacy" }]);
+
+    await s.server(INITIALIZED);
+    expect(s.written()).toEqual([INITIALIZED]);
+    expect(s.proxy.era).toEqual({
+      era: "legacy",
+      protocolVersion: "2025-06-18",
+      clientInfo: { name: "LegacyClient", version: "1.0.0" },
+    });
+
+    // A call after the handshake is a legacy call, not an assumed one.
+    s.client(`${request(1, "tools/call")}\n`);
+    await until(() => s.upstream.lines.length === 2, "the call");
+    expect(s.eraEvents).toEqual([{ type: "era_detected", era: "legacy" }]);
+    expect(s.events).toEqual([]);
+  });
+
+  it("ER-02 takes the protocol version only from the response to initialize", async () => {
+    const s = setup();
+    s.client(`${request(5, "tools/list")}\n${INITIALIZE}\n`);
+    await until(() => s.upstream.lines.length === 2, "both requests");
+    await s.server(
+      JSON.stringify({ jsonrpc: "2.0", id: 5, result: { protocolVersion: "1999-01-01" } }),
+    );
+    expect(s.proxy.era.protocolVersion).toBeUndefined();
+    await s.server(
+      JSON.stringify({ jsonrpc: "2.0", id: 0, error: { code: -32602, message: "no" } }),
+    );
+    expect(s.proxy.era.protocolVersion).toBeUndefined();
+    expect(s.written()).toHaveLength(2);
+  });
+
+  it("ER-02 does not learn a version from a response nobody asked for", async () => {
+    const s = setup();
+    expect(s.server(INITIALIZED)).toBeUndefined();
+    s.client(`${INITIALIZE}\n`);
+    await until(() => s.upstream.lines.length === 1, "the initialize request");
+    expect(
+      s.server(JSON.stringify({ jsonrpc: "2.0", id: "0", result: { protocolVersion: "x" } })),
+    ).toBeUndefined();
+    expect(s.proxy.era.protocolVersion).toBeUndefined();
+    expect(s.written()).toEqual([]);
+    expect(s.events.map((event) => event.type)).toEqual(["dropped", "dropped"]);
+  });
+
+  it("ER-03 ER-04 a modern request shows the era, with its own version and client description", async () => {
+    const s = setup();
+    const line = modern(1, "tools/list", { name: "ModernClient", version: "2.0.0" });
+    s.client(`${line}\n`);
+    await until(() => s.upstream.lines.length === 1, "the request");
+    expect(s.upstream.lines).toEqual([line]);
+    expect(s.proxy.era).toEqual({
+      era: "modern",
+      protocolVersion: "2026-07-28",
+      clientInfo: { name: "ModernClient", version: "2.0.0" },
+    });
+    expect(s.eraEvents).toEqual([{ type: "era_detected", era: "modern" }]);
+
+    // Further modern requests are not news.
+    s.client(`${modern(2)}\n${modern(3)}\n`);
+    await until(() => s.upstream.lines.length === 3, "the calls");
+    expect(s.eraEvents).toEqual([{ type: "era_detected", era: "modern" }]);
+  });
+
+  it("ER-05 reports once that a tools/call without handshake or protocol version is treated as legacy", async () => {
+    const s = setup();
+    s.client(`${request(1, "tools/list")}\n`);
+    await until(() => s.upstream.lines.length === 1, "the list request");
+    // Only a tool call is worth the warning: nothing else is ever answered by the gateway.
+    expect(s.eraEvents).toEqual([]);
+
+    s.client(
+      `${request(2, "tools/call")}\n${request(3, "tools/call")}\n${request(4, "tools/call")}\n`,
+    );
+    await until(() => s.upstream.lines.length === 4, "the calls");
+    expect(s.eraEvents).toEqual([{ type: "era_assumed", era: "legacy" }]);
+    expect(s.proxy.era.era).toBe("unknown");
+    // The calls are relayed all the same.
+    expect(s.upstream.lines.slice(1)).toEqual([
+      request(2, "tools/call"),
+      request(3, "tools/call"),
+      request(4, "tools/call"),
+    ]);
+  });
+
+  it("ER-05 does not report an assumption for a modern call or after a handshake", async () => {
+    const s = setup();
+    s.client(`${modern(1)}\n${INITIALIZE}\n${request(2, "tools/call")}\n`);
+    await until(() => s.upstream.lines.length === 3, "the requests");
+    expect(s.eraEvents).toEqual([
+      { type: "era_detected", era: "modern" },
+      { type: "era_detected", era: "legacy" },
+    ]);
+  });
+
+  it.each([
+    ["a string", '"meta"'],
+    ["an array", "[1]"],
+    ["null", "null"],
+    ["a number", "7"],
+  ])("ER-06 relays a request whose _meta is %s and leaves the era alone", async (_what, meta) => {
+    const s = setup();
+    const line = `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":${meta}}}`;
+    s.client(`${line}\n`);
+    await until(() => s.upstream.lines.length === 1, "the request");
+    expect(s.upstream.lines).toEqual([line]);
+    expect(s.proxy.era.era).toBe("unknown");
+    expect(s.eraEvents).toEqual([]);
+    expect(s.events).toEqual([]);
+    expect(s.written()).toEqual([]);
+  });
+
+  it("ER-12 follows legacy and modern requests alternating on one connection", async () => {
+    const s = setup();
+    s.client(`${INITIALIZE}\n`);
+    await until(() => s.upstream.lines.length === 1, "the initialize request");
+    await s.server(INITIALIZED);
+    s.client(`${modern(1)}\n${request(2, "tools/call")}\n${modern(3)}\n`);
+    await until(() => s.upstream.lines.length === 4, "the calls");
+    // The latest evidence is modern; the handshake's answer is not mixed into it.
+    expect(s.proxy.era).toEqual({
+      era: "modern",
+      protocolVersion: "2026-07-28",
+      clientInfo: undefined,
+    });
+    // One report per change of evidence; the legacy call in between is not one.
+    expect(s.eraEvents).toEqual([
+      { type: "era_detected", era: "legacy" },
+      { type: "era_detected", era: "modern" },
+    ]);
+    expect(s.events).toEqual([]);
+  });
+
+  it("learns nothing from a request it refuses", async () => {
+    const s = setup({ maxPendingRequests: 1 });
+    s.client(`${request(1)}\n`);
+    await until(() => s.upstream.lines.length === 1, "the first request");
+    // Refused: the table of pending requests is full, and the next one reuses a pending id.
+    s.client(`${INITIALIZE}\n${modern(1)}\n${request(9, "Tools/Call")}\n`);
+    await until(() => s.written().length === 3, "the refusals");
+    expect(s.upstream.lines).toHaveLength(1);
+    expect(s.proxy.era.era).toBe("unknown");
+    expect(s.eraEvents).toEqual([]);
+  });
+
+  it("learns nothing from notifications and responses", async () => {
+    const s = setup();
+    s.client(
+      '{"jsonrpc":"2.0","method":"initialize","params":{"clientInfo":{"name":"n"}}}\n' +
+        `{"jsonrpc":"2.0","method":"notifications/progress","params":{"_meta":{"${VERSION_KEY}":"2026-07-28"}}}\n` +
+        '{"jsonrpc":"2.0","id":3,"result":{"protocolVersion":"2026-07-28"}}\n',
+    );
+    await until(() => s.upstream.lines.length === 3, "the messages");
+    expect(s.proxy.era.era).toBe("unknown");
+    expect(s.eraEvents).toEqual([]);
+  });
+
+  it("keeps a client description of any size within bounds", async () => {
+    const s = setup({ maxMessageBytes: 200_000 });
+    const line = modern(1, "tools/list", {
+      name: "n".repeat(100_000),
+      version: "v".repeat(50_000),
+    });
+    s.client(`${line}\n`);
+    await until(() => s.upstream.lines.length === 1, "the request");
+    // Relayed whole, remembered cut.
+    expect(s.upstream.lines).toEqual([line]);
+    expect(s.proxy.era.clientInfo).toEqual({ name: "n".repeat(256), version: "v".repeat(256) });
+  });
+
+  it("an observer that throws on an era report changes nothing", async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const proxy = new StdioProxy({
+      input,
+      output,
+      maxMessageBytes: 1024,
+      onEvent: () => {
+        throw new Error("observer failed");
+      },
+    });
+    const upstream = new FakeUpstream();
+    void proxy.run(upstream);
+    input.write(`${INITIALIZE}\n${request(1, "tools/call")}\n`);
+    await until(() => upstream.lines.length === 2, "the requests");
+    expect(proxy.era.era).toBe("legacy");
   });
 });

@@ -13,7 +13,12 @@ export {
   DEFAULT_MAX_REQUEST_ID_LENGTH,
   PendingRequests,
 } from "./pending.js";
-export type { PendingRequest, PendingRequestsOptions, TrackOutcome } from "./pending.js";
+export type {
+  PendingKind,
+  PendingRequest,
+  PendingRequestsOptions,
+  TrackOutcome,
+} from "./pending.js";
 export { CANCELLED_METHOD, startProxy, StdioProxy } from "./proxy.js";
 export type {
   DropReason,

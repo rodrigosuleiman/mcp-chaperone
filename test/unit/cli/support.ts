@@ -139,6 +139,7 @@ export function fakeProxy(): FakeProxy {
       started.push(options);
       return Promise.resolve({
         pid: 4242,
+        era: { era: "unknown", protocolVersion: undefined, clientInfo: undefined },
         exited,
         stop: () => {
           stops += 1;

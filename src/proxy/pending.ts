@@ -6,11 +6,18 @@ export const DEFAULT_MAX_PENDING_REQUESTS = 10_000;
 /** Default for the longest string id, in UTF-16 code units, a tracked request may have. */
 export const DEFAULT_MAX_REQUEST_ID_LENGTH = 1024;
 
+/** What a forwarded request is, as far as its response needs different handling. */
+export type PendingKind =
+  /** Its method is exactly `tools/call`. */
+  | "tools_call"
+  /** Its method is exactly `initialize`. */
+  | "initialize"
+  | "other";
+
 /** A request that was forwarded to the upstream and has not been answered yet. */
 export interface PendingRequest {
   readonly id: RequestId;
-  /** Whether its method is exactly `tools/call`. */
-  readonly toolsCall: boolean;
+  readonly kind: PendingKind;
 }
 
 /** What happened to a request that asked to be tracked. Only `tracked` adds an entry. */
@@ -62,7 +69,7 @@ export class PendingRequests {
   }
 
   /** Records a request about to be forwarded, unless one of the limits or a pending duplicate forbids it. */
-  track(id: RequestId, toolsCall: boolean): TrackOutcome {
+  track(id: RequestId, kind: PendingKind): TrackOutcome {
     if (typeof id === "string" && id.length > this.#maxRequestIdLength) {
       return "id_too_long";
     }
@@ -73,7 +80,7 @@ export class PendingRequests {
     if (this.#entries.size >= this.#maxPendingRequests) {
       return "full";
     }
-    this.#entries.set(key, { id, toolsCall });
+    this.#entries.set(key, { id, kind });
     return "tracked";
   }
 

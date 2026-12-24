@@ -70,6 +70,15 @@ function logProxyEvent(log: Logger, event: ProxyEvent): void {
     case "calls_failed":
       log.error({ count: event.count }, "the upstream ended with tool calls unanswered");
       return;
+    case "era_detected":
+      log.info({ era: event.era }, "protocol era detected");
+      return;
+    case "era_assumed":
+      log.warn(
+        { era: event.era },
+        "tool call without a handshake or a protocol version: treated as a legacy request",
+      );
+      return;
   }
 }
 

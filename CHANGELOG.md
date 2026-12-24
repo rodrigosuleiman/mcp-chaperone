@@ -59,6 +59,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   signal that could not be delivered) and reports it, so that the gateway exits with an error
   instead of waiting forever.
 - ADR-0008: one connection, one upstream; processes coordinate only through the database.
+- Protocol era detection: the gateway follows which family of protocol revisions the client
+  speaks without taking part in the handshake. An `initialize` request makes the connection
+  legacy, with the client's name and version from the request and the protocol revision from the
+  upstream's answer; a request whose `_meta` names a protocol revision is modern on its own,
+  so both kinds can alternate on one connection. A `tools/call` with neither is treated as
+  legacy, with a warning logged once. Client name, client version and protocol revision are
+  cut at 256 characters, and the trace id is read from a well-formed W3C `traceparent`.
+- Tool-result builder for the answers the gateway will produce itself: a text block with
+  `isError: true`, plus `resultType: "complete"` only when the request was modern.
 
 ### Fixed
 

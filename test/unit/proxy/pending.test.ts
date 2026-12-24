@@ -37,77 +37,77 @@ describe("PendingRequests", () => {
   it("tracks a request until it is settled", () => {
     const pending = table();
     expect(pending.size).toBe(0);
-    expect(pending.track(7, true)).toBe("tracked");
+    expect(pending.track(7, "tools_call")).toBe("tracked");
     expect(pending.size).toBe(1);
-    expect(pending.settle(7)).toEqual({ id: 7, toolsCall: true });
+    expect(pending.settle(7)).toEqual({ id: 7, kind: "tools_call" });
     expect(pending.size).toBe(0);
     expect(pending.settle(7)).toBeUndefined();
   });
 
   it("refuses an id that is still pending and accepts it again once settled", () => {
     const pending = table();
-    expect(pending.track("a", false)).toBe("tracked");
-    expect(pending.track("a", true)).toBe("duplicate");
+    expect(pending.track("a", "other")).toBe("tracked");
+    expect(pending.track("a", "tools_call")).toBe("duplicate");
     expect(pending.size).toBe(1);
-    expect(pending.settle("a")).toEqual({ id: "a", toolsCall: false });
-    expect(pending.track("a", true)).toBe("tracked");
+    expect(pending.settle("a")).toEqual({ id: "a", kind: "other" });
+    expect(pending.track("a", "tools_call")).toBe("tracked");
   });
 
   it("keeps the number 1 and the string 1 apart", () => {
     const pending = table();
-    expect(pending.track(1, false)).toBe("tracked");
-    expect(pending.track("1", true)).toBe("tracked");
+    expect(pending.track(1, "other")).toBe("tracked");
+    expect(pending.track("1", "tools_call")).toBe("tracked");
     expect(pending.size).toBe(2);
-    expect(pending.settle("1")).toEqual({ id: "1", toolsCall: true });
-    expect(pending.settle(1)).toEqual({ id: 1, toolsCall: false });
+    expect(pending.settle("1")).toEqual({ id: "1", kind: "tools_call" });
+    expect(pending.settle(1)).toEqual({ id: 1, kind: "other" });
   });
 
   it("treats 0 and -0 as the same id", () => {
     const pending = table();
-    expect(pending.track(0, false)).toBe("tracked");
-    expect(pending.track(-0, false)).toBe("duplicate");
+    expect(pending.track(0, "other")).toBe("tracked");
+    expect(pending.track(-0, "other")).toBe("duplicate");
   });
 
   it("does not confuse ids with inherited property names", () => {
     const pending = table(10, 32);
     expect(pending.settle("__proto__")).toBeUndefined();
     expect(pending.settle("constructor")).toBeUndefined();
-    expect(pending.track("__proto__", false)).toBe("tracked");
-    expect(pending.settle("__proto__")).toEqual({ id: "__proto__", toolsCall: false });
+    expect(pending.track("__proto__", "other")).toBe("tracked");
+    expect(pending.settle("__proto__")).toEqual({ id: "__proto__", kind: "other" });
   });
 
   it("refuses requests beyond the entry limit and accepts again once there is room", () => {
     const pending = table(2);
-    expect(pending.track(1, false)).toBe("tracked");
-    expect(pending.track(2, false)).toBe("tracked");
-    expect(pending.track(3, false)).toBe("full");
+    expect(pending.track(1, "other")).toBe("tracked");
+    expect(pending.track(2, "other")).toBe("tracked");
+    expect(pending.track(3, "other")).toBe("full");
     expect(pending.size).toBe(2);
     // A duplicate is reported as such even when the table is full.
-    expect(pending.track(2, false)).toBe("duplicate");
+    expect(pending.track(2, "other")).toBe("duplicate");
     pending.settle(1);
-    expect(pending.track(3, false)).toBe("tracked");
+    expect(pending.track(3, "other")).toBe("tracked");
   });
 
   it("refuses a string id longer than the limit, and only then", () => {
     const pending = table(10, 4);
-    expect(pending.track("abcd", false)).toBe("tracked");
-    expect(pending.track("abcde", false)).toBe("id_too_long");
+    expect(pending.track("abcd", "other")).toBe("tracked");
+    expect(pending.track("abcde", "other")).toBe("id_too_long");
     expect(pending.size).toBe(1);
     // Numbers have no length to speak of.
-    expect(pending.track(Number.MAX_SAFE_INTEGER, false)).toBe("tracked");
+    expect(pending.track(Number.MAX_SAFE_INTEGER, "other")).toBe("tracked");
   });
 
   it("drains every entry, oldest first", () => {
     const pending = table();
-    pending.track("b", true);
-    pending.track(1, false);
-    pending.track("a", true);
+    pending.track("b", "tools_call");
+    pending.track(1, "other");
+    pending.track("a", "tools_call");
     pending.settle(1);
-    pending.track(1, true);
+    pending.track(1, "tools_call");
     expect(pending.drain()).toEqual([
-      { id: "b", toolsCall: true },
-      { id: "a", toolsCall: true },
-      { id: 1, toolsCall: true },
+      { id: "b", kind: "tools_call" },
+      { id: "a", kind: "tools_call" },
+      { id: 1, kind: "tools_call" },
     ]);
     expect(pending.size).toBe(0);
     expect(pending.drain()).toEqual([]);

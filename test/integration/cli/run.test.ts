@@ -340,6 +340,88 @@ describe("chaperone run: relaying", () => {
   });
 });
 
+describe("chaperone run: protocol era", () => {
+  const VERSION_KEY = "io.modelcontextprotocol/protocolVersion";
+  const SCRIPT: FakeUpstreamScript = {
+    rules: [
+      {
+        method: "initialize",
+        do: [{ type: "result", result: { protocolVersion: "2025-11-25", capabilities: {} } }],
+      },
+      { method: "tools/call", do: [{ type: "result", result: { content: [] } }] },
+    ],
+  };
+
+  function eraRecords(records: Record<string, unknown>[]): unknown[] {
+    return records
+      .filter((record) => typeof record["era"] === "string")
+      .map((record) => [record["level"], record["component"], record["era"], record["msg"]]);
+  }
+
+  it("ER-05 warns once, on stderr, about tool calls with no handshake and no protocol version", async () => {
+    const { harness, logs } = await startGateway(SCRIPT);
+    for (const id of [1, 2, 3]) {
+      await harness.send(request(id, "tools/call", { name: "secret-tool-name", arguments: {} }));
+      await harness.expect(hasId(id), { timeoutMs: WAIT_MS });
+    }
+    expect((await harness.close({ timeoutMs: WAIT_MS })).code).toBe(0);
+
+    expect(eraRecords(logs())).toEqual([
+      [
+        "warn",
+        "proxy",
+        "legacy",
+        "tool call without a handshake or a protocol version: treated as a legacy request",
+      ],
+    ]);
+    // The calls were relayed, and nothing about them went to the log.
+    expect(harness.messages()).toHaveLength(3);
+    expect(harness.invalidStdoutLines()).toEqual([]);
+    expect(harness.stderrLines().join("\n")).not.toContain("secret-tool-name");
+  });
+
+  it("ER-01 ER-03 logs the era a client shows, and never what the client says about itself", async () => {
+    const { harness, logs } = await startGateway(SCRIPT);
+    await harness.send(
+      request(0, "initialize", {
+        protocolVersion: "2025-11-25",
+        capabilities: {},
+        clientInfo: { name: "client-name-marker", version: "client-version-marker" },
+      }),
+    );
+    await harness.expect(hasId(0), { timeoutMs: WAIT_MS });
+    await harness.send(request(1, "tools/call", { name: "echo" }));
+    await harness.expect(hasId(1), { timeoutMs: WAIT_MS });
+    await harness.send(
+      request(2, "tools/call", {
+        name: "echo",
+        _meta: {
+          [VERSION_KEY]: "version-marker",
+          "io.modelcontextprotocol/clientInfo": { name: "client-name-marker" },
+          traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        },
+      }),
+    );
+    await harness.expect(hasId(2), { timeoutMs: WAIT_MS });
+    expect((await harness.close({ timeoutMs: WAIT_MS })).code).toBe(0);
+
+    expect(eraRecords(logs())).toEqual([
+      ["info", "proxy", "legacy", "protocol era detected"],
+      ["info", "proxy", "modern", "protocol era detected"],
+    ]);
+    const stderr = harness.stderrLines().join("\n");
+    for (const marker of [
+      "client-name-marker",
+      "client-version-marker",
+      "version-marker",
+      "4bf92f35",
+    ]) {
+      expect(stderr).not.toContain(marker);
+    }
+    expect(harness.invalidStdoutLines()).toEqual([]);
+  });
+});
+
 describe("chaperone run: ending", () => {
   it.each([3, 42])("UP-10 exits with code %i when the upstream exits with it", async (code) => {
     const { harness, upstreamPid, logs } = await startGateway({

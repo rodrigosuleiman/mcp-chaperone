@@ -5,6 +5,7 @@ import { PassThrough, Writable } from "node:stream";
 
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 
+import type { ConnectionEra } from "../../../src/era/index.js";
 import type { ProxyEvent, ProxyExit, RunningProxy } from "../../../src/proxy/index.js";
 import { startProxy } from "../../../src/proxy/index.js";
 import {
@@ -26,6 +27,8 @@ const scratch = mkdtempSync(join(tmpdir(), "proxy-test-"));
 interface Gateway {
   readonly harness: Harness;
   readonly events: ProxyEvent[];
+  /** What the proxy knows about the client's protocol era. */
+  era(): ConnectionEra;
   /** How the proxy ended. Only available once the harness has exited. */
   exit(): ProxyExit;
   /** Process id of the upstream. */
@@ -66,6 +69,7 @@ async function startGateway(
   const events: ProxyEvent[] = [];
   let exit: ProxyExit | undefined;
   let pid: number | undefined;
+  let running: RunningProxy | undefined;
   let started: () => void = () => undefined;
   const ready = new Promise<void>((resolve) => {
     started = resolve;
@@ -86,6 +90,7 @@ async function startGateway(
         upstream: { ...upstreamOptions(script), stderr: io.stderr },
       });
       pid = proxy.pid;
+      running = proxy;
       proxies.push(proxy);
       started();
       exit = await proxy.exited;
@@ -96,6 +101,12 @@ async function startGateway(
   const gateway: Gateway = {
     harness,
     events,
+    era: () => {
+      if (running === undefined) {
+        throw new Error("the proxy has not started");
+      }
+      return running.era;
+    },
     exit: () => {
       if (exit === undefined) {
         throw new Error("the proxy has not ended yet");
@@ -741,7 +752,11 @@ describe("ending", () => {
       failedCalls: 3,
       upstream: { code: 7, signal: null, stopRequested: false },
     });
-    expect(gateway.events).toEqual([{ type: "calls_failed", count: 3 }]);
+    expect(gateway.events).toEqual([
+      // The calls came with no handshake before them and no protocol version of their own.
+      { type: "era_assumed", era: "legacy" },
+      { type: "calls_failed", count: 3 },
+    ]);
     await gone(gateway.upstreamPid());
   });
 
@@ -816,5 +831,141 @@ describe("ending", () => {
         },
       }),
     ).rejects.toThrow(new RangeError("maxPendingRequests must be a positive integer"));
+  });
+});
+
+describe("protocol era", () => {
+  const VERSION_KEY = "io.modelcontextprotocol/protocolVersion";
+  const CLIENT_KEY = "io.modelcontextprotocol/clientInfo";
+  const TOOL_RESULT = { content: [{ type: "text", text: "ok" }] };
+
+  it("ER-01 ER-02 follows a legacy handshake through a real upstream, byte for byte", async () => {
+    const gateway = await startGateway({
+      rules: [
+        TRANSCRIPT_RULE,
+        {
+          method: "initialize",
+          do: [
+            {
+              type: "result",
+              result: {
+                protocolVersion: "2025-06-18",
+                capabilities: {},
+                serverInfo: { name: "fake" },
+              },
+            },
+          ],
+        },
+        { method: "tools/call", do: [{ type: "result", result: TOOL_RESULT }] },
+      ],
+    });
+    const { harness } = gateway;
+    expect(gateway.era().era).toBe("unknown");
+
+    // Odd spacing and key order: the handshake must reach the upstream exactly as written.
+    const line =
+      '{ "method":"initialize", "id":0, "jsonrpc":"2.0", "params":{"clientInfo":{"version":"1.0.0","name":"LegacyClient"},"capabilities":{},"protocolVersion":"2025-11-25"} }';
+    await harness.sendRaw(`${line}\n`);
+    const answer = await harness.expect(hasId(0), { timeoutMs: WAIT_MS });
+    // The upstream's answer is what the client gets; the gateway adds nothing of its own.
+    expect(answer).toEqual({
+      jsonrpc: "2.0",
+      id: 0,
+      result: { protocolVersion: "2025-06-18", capabilities: {}, serverInfo: { name: "fake" } },
+    });
+    expect(gateway.era()).toEqual({
+      era: "legacy",
+      protocolVersion: "2025-06-18",
+      clientInfo: { name: "LegacyClient", version: "1.0.0" },
+    });
+
+    await harness.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+    await harness.send(request(1, "tools/call", { name: "echo" }));
+    expect(await harness.expect(hasId(1), { timeoutMs: WAIT_MS })).toEqual({
+      jsonrpc: "2.0",
+      id: 1,
+      result: TOOL_RESULT,
+    });
+    expect((await transcript(gateway))[0]).toBe(line.trimEnd());
+    expect(gateway.events).toEqual([{ type: "era_detected", era: "legacy" }]);
+  });
+
+  it("ER-03 ER-04 ER-12 follows modern requests, and legacy ones in between, through a real upstream", async () => {
+    const gateway = await startGateway({
+      rules: [
+        {
+          method: "server/discover",
+          do: [
+            {
+              type: "result",
+              result: { resultType: "complete", supportedVersions: ["2026-07-28"] },
+            },
+          ],
+        },
+        {
+          method: "initialize",
+          do: [{ type: "result", result: { protocolVersion: "2025-11-25", capabilities: {} } }],
+        },
+        { method: "tools/call", do: [{ type: "result", result: TOOL_RESULT }] },
+      ],
+    });
+    const { harness } = gateway;
+    const meta = {
+      [VERSION_KEY]: "2026-07-28",
+      [CLIENT_KEY]: { name: "ModernClient", version: "2.0.0" },
+      "io.modelcontextprotocol/clientCapabilities": {},
+    };
+
+    await harness.send(request("probe", "server/discover", { _meta: meta }));
+    await harness.expect(hasId("probe"), { timeoutMs: WAIT_MS });
+    expect(gateway.era()).toEqual({
+      era: "modern",
+      protocolVersion: "2026-07-28",
+      clientInfo: { name: "ModernClient", version: "2.0.0" },
+    });
+
+    await harness.send(
+      request(0, "initialize", { protocolVersion: "2025-11-25", capabilities: {} }),
+    );
+    await harness.expect(hasId(0), { timeoutMs: WAIT_MS });
+    expect(gateway.era()).toEqual({
+      era: "legacy",
+      protocolVersion: "2025-11-25",
+      clientInfo: undefined,
+    });
+
+    await harness.send(request(1, "tools/call", { name: "echo", _meta: meta }));
+    await harness.expect(hasId(1), { timeoutMs: WAIT_MS });
+    await harness.send(request(2, "tools/call", { name: "echo" }));
+    await harness.expect(hasId(2), { timeoutMs: WAIT_MS });
+    expect(gateway.era().era).toBe("modern");
+    expect(gateway.events).toEqual([
+      { type: "era_detected", era: "modern" },
+      { type: "era_detected", era: "legacy" },
+      { type: "era_detected", era: "modern" },
+    ]);
+  });
+
+  it("ER-05 ER-06 relays tool calls that say nothing usable about their era, reporting the assumption once", async () => {
+    const gateway = await startGateway({
+      rules: [
+        TRANSCRIPT_RULE,
+        { method: "tools/call", do: [{ type: "result", result: TOOL_RESULT }] },
+      ],
+    });
+    const { harness } = gateway;
+    const lines = [
+      '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo"}}',
+      '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo","_meta":"not an object"}}',
+      `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","_meta":{"${VERSION_KEY}":20260728}}}`,
+      '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":["_meta"]}',
+    ];
+    await harness.sendRaw(`${lines.join("\n")}\n`);
+    for (const id of [1, 2, 3, 4]) {
+      await harness.expect(hasId(id), { timeoutMs: WAIT_MS });
+    }
+    expect(await transcript(gateway)).toEqual(lines);
+    expect(gateway.era().era).toBe("unknown");
+    expect(gateway.events).toEqual([{ type: "era_assumed", era: "legacy" }]);
   });
 });
