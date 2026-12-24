@@ -65,6 +65,16 @@ method name, duplicate keys), and responses could not be matched to requests.
   read anyway.
 - A change in how tools are executed (another method that starts a tool) is not noticed
   automatically. The protocol notes are checked against each new revision for that reason.
+- A relayed line is the client's own bytes, so a JSON object that repeats a key reaches the
+  server with both. The gateway classifies by the value its parser keeps, the last one; a server
+  whose parser keeps the first would read something else. For a message that repeats `method`
+  this means the gateway and the server can disagree on whether it is a `tools/call`. No policy
+  is enforced yet, so nothing is bypassed today, and the behavior is pinned by tests. It has to
+  be closed together with policy enforcement, in two parts: an allowed `tools/call` is forwarded
+  as the serialization of the parsed value that was evaluated, not as the original line, so
+  repeated keys collapse to what the policy saw; and a client message that repeats an envelope
+  key (`jsonrpc`, `id`, `method`) is refused rather than relayed, because that is the one case
+  re-serializing tool calls does not cover.
 - The gateway cannot use SDK conveniences such as typed results. Where it needs to look inside
   a message, it validates the few fields it uses.
 - No runtime dependency is added for the protocol, which keeps the dependency audit small.

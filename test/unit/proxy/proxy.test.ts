@@ -336,6 +336,78 @@ describe("StdioProxy, client to upstream", () => {
     expect(s.proxy.pendingRequests).toBe(1);
   });
 
+  // A message whose envelope repeats the "method" key. The parser keeps the last value, so that
+  // is the method the gateway classifies, tracks and refuses by. A message that is relayed is
+  // still written as the line the client sent, with both keys: the gateway does not yet decide
+  // which of the two the upstream reads. Nothing is enforced on tool calls at this stage, so no
+  // control is bypassed, but an upstream whose parser keeps the first value would read a method
+  // other than the one classified here. The plan for when calls are evaluated against a policy:
+  // an allowed tools/call is forwarded as the serialization of the parsed value that was
+  // evaluated, never as the original line, so every repeated key in it collapses to the value
+  // the policy saw; and a client message that repeats an envelope key is refused instead of
+  // relayed, which closes the second case below. These tests pin today's behavior so that the
+  // change has to be made on purpose.
+  describe("a client message that repeats the method key", () => {
+    it("classifies by the last value: a trailing tools/call is tracked as a tool call and relayed as received", async () => {
+      const s = setup();
+      const line = '{"jsonrpc":"2.0","id":1,"method":"tools/list","method":"tools/call"}';
+      s.client(`${line}\n`);
+      await until(() => s.upstream.lines.length === 1, "the forwarded line");
+      expect(s.upstream.lines).toEqual([line]);
+      expect(s.proxy.pendingRequests).toBe(1);
+      expect(s.events).toEqual([]);
+      // Only a request tracked as a tool call is answered when the upstream ends.
+      s.upstream.end();
+      await s.done;
+      expect(s.replies()).toEqual([errorReply(1, -32603, "upstream exited")]);
+      expect(s.events).toEqual([{ type: "calls_failed", count: 1 }]);
+    });
+
+    it("classifies by the last value: a leading tools/call is relayed as received and not tracked as a tool call", async () => {
+      const s = setup();
+      const line =
+        '{"jsonrpc":"2.0","id":2,"method":"tools/call","method":"tools/list","params":{"name":"rm"}}';
+      s.client(`${line}\n`);
+      await until(() => s.upstream.lines.length === 1, "the forwarded line");
+      // Both keys reach the upstream. This is the case to refuse once calls are evaluated.
+      expect(s.upstream.lines).toEqual([line]);
+      expect(s.proxy.pendingRequests).toBe(1);
+      expect(s.events).toEqual([]);
+      s.upstream.end();
+      await s.done;
+      expect(s.replies()).toEqual([]);
+      expect(s.events).toEqual([]);
+    });
+
+    it("refuses by the last value: a trailing disguised spelling is answered with -32601", async () => {
+      const s = setup();
+      s.client('{"jsonrpc":"2.0","id":3,"method":"ping","method":"Tools/Call"}\n');
+      await until(() => s.written().length === 1, "the error");
+      expect(s.replies()).toEqual([errorReply(3, -32601, "Method not found")]);
+      expect(s.upstream.lines).toEqual([]);
+      expect(s.proxy.pendingRequests).toBe(0);
+      expect(s.events).toEqual([{ type: "refused", reason: "tools_call_lookalike", code: -32601 }]);
+    });
+
+    it("drops by the last value: a notification whose trailing method is tools/call is not relayed", async () => {
+      const s = setup();
+      const dropped = '{"jsonrpc":"2.0","method":"ping","method":"tools/call"}';
+      const relayed = '{"jsonrpc":"2.0","method":"tools/call","method":"ping"}';
+      s.client(`${dropped}\n${relayed}\n`);
+      await until(() => s.upstream.lines.length === 1, "the relayed notification");
+      expect(s.upstream.lines).toEqual([relayed]);
+      expect(s.written()).toEqual([]);
+      expect(s.events).toEqual([
+        {
+          type: "dropped",
+          from: "client",
+          reason: "tools_call_notification",
+          bytes: dropped.length,
+        },
+      ]);
+    });
+  });
+
   it.each([
     "Tools/Call",
     "TOOLS/CALL",
