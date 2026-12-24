@@ -1,0 +1,626 @@
+import type { Readable, Writable } from "node:stream";
+
+import { FrameReader, FrameWriter } from "../framing/index.js";
+import type { FrameEvent } from "../framing/index.js";
+import { classify, isRequestId } from "../jsonrpc/index.js";
+import type { JsonObject, RequestId, ToolsCallMatch } from "../jsonrpc/index.js";
+import { startUpstream, UpstreamClosedError } from "../upstream/index.js";
+import type { UpstreamExit, UpstreamOptions } from "../upstream/index.js";
+import {
+  errorResponse,
+  INVALID_REQUEST,
+  METHOD_NOT_FOUND,
+  NOT_FORWARDED,
+  PARSE_ERROR,
+  TOO_MANY_PENDING,
+  UPSTREAM_EXITED,
+} from "./errors.js";
+import type { GatewayError } from "./errors.js";
+import {
+  DEFAULT_MAX_PENDING_REQUESTS,
+  DEFAULT_MAX_REQUEST_ID_LENGTH,
+  PendingRequests,
+} from "./pending.js";
+
+/** Method of the notification that cancels a request, in every protocol revision. */
+export const CANCELLED_METHOD = "notifications/cancelled";
+
+const SPACE = 0x20;
+const TAB = 0x09;
+const CR = 0x0d;
+
+/** Why a line was discarded without an answer. */
+export type DropReason =
+  /** Longer than the message size limit. */
+  | "oversized"
+  | "invalid_utf8"
+  | "invalid_json"
+  /** The input ended in the middle of a line. */
+  | "unterminated"
+  /** A JSON array at the root. */
+  | "batch"
+  /** Valid JSON that is not a JSON-RPC message. */
+  | "invalid_message"
+  /** A response from the upstream to a request the gateway did not forward. */
+  | "unsolicited_response"
+  /** `tools/call` sent as a notification: a call nobody could answer or account for. */
+  | "tools_call_notification"
+  /** A notification whose method is a disguised spelling of `tools/call`. */
+  | "tools_call_lookalike";
+
+/** Why a message from the client was answered with an error instead of being forwarded. */
+export type RefusalReason =
+  | "invalid_utf8"
+  | "invalid_json"
+  | "batch"
+  | "invalid_message"
+  | "tools_call_lookalike"
+  | "duplicate_id"
+  | "id_too_long"
+  | "too_many_pending";
+
+/**
+ * Something the proxy did other than relaying a message. Events carry
+ * reasons, sizes and counts only, never content, so they are safe to log.
+ */
+export type ProxyEvent =
+  | {
+      readonly type: "dropped";
+      readonly from: "client" | "upstream";
+      readonly reason: DropReason;
+      /** Size of the discarded line, when it is known. */
+      readonly bytes?: number;
+    }
+  | { readonly type: "refused"; readonly reason: RefusalReason; readonly code: number }
+  /** A message could not be written to the upstream. `answered`: the client got an error for it. */
+  | { readonly type: "forward_failed"; readonly answered: boolean }
+  /** The client stopped reading: its end of the output is closed or broken. */
+  | { readonly type: "client_output_closed" }
+  /** The upstream ended with this many `tools/call` requests unanswered; each got an error. */
+  | { readonly type: "calls_failed"; readonly count: number };
+
+/** The part of a running upstream the proxy uses. `Upstream` satisfies it. */
+export interface ProxyUpstream {
+  readonly exited: Promise<UpstreamExit>;
+  sendRaw(line: Uint8Array): Promise<void>;
+  stop(): Promise<UpstreamExit>;
+}
+
+export interface ProxyOptions {
+  /** Where the client's messages are read from. Must deliver bytes, not text. */
+  readonly input: Readable;
+  /** Where messages for the client are written. Nothing but JSON-RPC lines is ever written to it. */
+  readonly output: Writable;
+  /** Longest line accepted from the client. Longer ones are dropped without being buffered. */
+  readonly maxMessageBytes: number;
+  /** Most requests that may be waiting for the upstream. Further ones are refused. */
+  readonly maxPendingRequests?: number;
+  /** Longest string id, in UTF-16 code units, a request may have. Longer ones are refused. */
+  readonly maxRequestIdLength?: number;
+  /** Told about everything that is not a plain relay. An observer that throws is ignored. */
+  readonly onEvent?: (event: ProxyEvent) => void;
+}
+
+/** Why the proxy ended. The first cause wins. */
+export type ProxyEndReason =
+  /** The upstream ended by itself. */
+  | "upstream_exited"
+  /** The client closed its end: its input ended or its output broke. */
+  | "client_closed"
+  /** `stop()` was called. */
+  | "stopped"
+  /** The proxy hit an error of its own and shut down rather than carry on. */
+  | "failed";
+
+export interface ProxyExit {
+  readonly reason: ProxyEndReason;
+  /** How the upstream process ended. */
+  readonly upstream: UpstreamExit;
+  /** How many forwarded `tools/call` requests were unanswered when the upstream ended. */
+  readonly failedCalls: number;
+  /** The error behind the reason `failed`. */
+  readonly failure: Error | undefined;
+}
+
+function ignore(): void {
+  // Stream errors are handled through the events that follow them.
+}
+
+/**
+ * The line without spaces, tabs and carriage returns at its end. They are
+ * insignificant in JSON, and a carriage return left there would turn the
+ * line feed the writer adds into `\r\n`.
+ */
+function withoutTrailingWhitespace(line: Uint8Array): Uint8Array {
+  let end = line.length;
+  while (end > 0) {
+    const byte = line[end - 1];
+    if (byte !== SPACE && byte !== TAB && byte !== CR) {
+      break;
+    }
+    end -= 1;
+  }
+  return end === line.length ? line : line.subarray(0, end);
+}
+
+/** The id named by a cancellation notification, when it names one. */
+function cancelledRequestId(message: JsonObject): RequestId | undefined {
+  const params = message["params"];
+  if (typeof params !== "object" || params === null || Array.isArray(params)) {
+    return undefined;
+  }
+  if (!Object.hasOwn(params, "requestId")) {
+    return undefined;
+  }
+  const id = (params as JsonObject)["requestId"];
+  return isRequestId(id) ? id : undefined;
+}
+
+/**
+ * Relays JSON-RPC messages between an MCP client and an upstream MCP server
+ * over stdio, without taking part in the protocol.
+ *
+ * What is relayed is relayed as the original line, byte for byte, in the
+ * order it arrived. The exceptions, in both directions, are the messages that
+ * must not get through:
+ *
+ * - From the client: a line that is not JSON is answered with `-32700`; a
+ *   batch or anything that is not a JSON-RPC message with `-32600`; a request
+ *   whose id is still pending with `-32600`; a request whose method is a
+ *   disguised spelling of `tools/call` with `-32601`. A notification with
+ *   such a method, or with `tools/call` itself, is dropped, and so is a line
+ *   above the size limit. None of these reaches the upstream.
+ * - From the upstream: a response is relayed only when it answers a request
+ *   the gateway forwarded and that is still pending. Any other response, a
+ *   batch, a line that is not a JSON-RPC message, not JSON or too long is
+ *   dropped. None of these reaches the client.
+ *
+ * Requests forwarded to the upstream are tracked until they are answered or
+ * cancelled, in a table bounded in entries and in id size; a request beyond
+ * the limits is refused with an error.
+ *
+ * Backpressure is end to end and nothing is queued without limit: while a
+ * line is being written to one side, no further input is read from the
+ * other. A client that stops reading stops the upstream's output, and an
+ * upstream that stops reading stops the client's input.
+ *
+ * When the upstream ends, every forwarded `tools/call` still unanswered gets
+ * the error `-32603` with the message `upstream exited`. When the client
+ * closes its end, or {@link StdioProxy.stop} is called, the upstream is ended
+ * in stages and the proxy finishes once it is gone.
+ */
+export class StdioProxy {
+  readonly #input: Readable;
+  readonly #output: Writable;
+  readonly #writer: FrameWriter;
+  readonly #reader: FrameReader;
+  readonly #pending: PendingRequests;
+  readonly #observer: ((event: ProxyEvent) => void) | undefined;
+
+  /** Set by `run`. No input is read, and so nothing is forwarded, before that. */
+  #upstream: ProxyUpstream | undefined;
+  /** Frames read from the client by the current `push`, not yet handled. */
+  #frames: FrameEvent[] = [];
+  /** Everything already read from the client is handled once this settles. It never rejects. */
+  #work: Promise<void> = Promise.resolve();
+  /** Chunks read from the client and not yet completely handled. */
+  #chunks = 0;
+  #accepting = false;
+  #inputEnded = false;
+  #clientGone = false;
+  #reason: ProxyEndReason | undefined;
+  #failure: Error | undefined;
+
+  constructor(options: ProxyOptions) {
+    this.#input = options.input;
+    this.#output = options.output;
+    this.#observer = options.onEvent;
+    // Created first: they validate the limits, so that invalid ones start nothing.
+    this.#reader = new FrameReader({
+      maxMessageBytes: options.maxMessageBytes,
+      onEvent: (event) => {
+        this.#frames.push(event);
+      },
+    });
+    this.#pending = new PendingRequests({
+      maxPendingRequests: options.maxPendingRequests ?? DEFAULT_MAX_PENDING_REQUESTS,
+      maxRequestIdLength: options.maxRequestIdLength ?? DEFAULT_MAX_REQUEST_ID_LENGTH,
+    });
+    this.#writer = new FrameWriter(options.output);
+    this.#output.on("error", this.#onOutputGone);
+    this.#output.on("close", this.#onOutputGone);
+  }
+
+  /** Requests forwarded to the upstream and not answered yet. */
+  get pendingRequests(): number {
+    return this.#pending.size;
+  }
+
+  /**
+   * Handles one frame read from the upstream's stdout. Pass it as `onFrame`
+   * when starting the upstream. The returned promise settles when the line
+   * has been accepted by the client's end, which is what makes a client that
+   * stops reading hold the upstream back. It never rejects.
+   */
+  readonly onUpstreamFrame = (event: FrameEvent): void | Promise<void> => {
+    switch (event.type) {
+      case "message":
+        return this.#fromUpstream(event.raw, event.value);
+      case "oversized":
+        this.#report({
+          type: "dropped",
+          from: "upstream",
+          reason: "oversized",
+          bytes: event.bytes,
+        });
+        return undefined;
+      case "parse_error":
+        this.#report({
+          type: "dropped",
+          from: "upstream",
+          reason: event.reason,
+          bytes: event.bytes,
+        });
+        return undefined;
+      case "end":
+        if (event.discardedBytes > 0) {
+          this.#report({
+            type: "dropped",
+            from: "upstream",
+            reason: "unterminated",
+            bytes: event.discardedBytes,
+          });
+        }
+        return undefined;
+    }
+  };
+
+  /**
+   * Starts reading the client's input and relays until the upstream has
+   * ended. Resolves with how it ended; it never rejects.
+   */
+  run(upstream: ProxyUpstream): Promise<ProxyExit> {
+    if (this.#upstream !== undefined) {
+      throw new Error("StdioProxy.run called twice");
+    }
+    this.#upstream = upstream;
+    this.#input.on("error", ignore);
+    if (this.#reason === undefined) {
+      this.#accepting = true;
+      this.#input.on("data", this.#onData);
+      this.#input.once("end", this.#onInputEnd);
+      this.#input.once("close", this.#onInputEnd);
+      this.#input.once("error", this.#onInputEnd);
+    } else {
+      // Stopped, or the client went away, before there was an upstream to stop.
+      void upstream.stop();
+    }
+    return upstream.exited.then((exit) => this.#finish(exit));
+  }
+
+  /**
+   * Stops accepting messages from the client and ends the upstream in
+   * stages. The promise returned by {@link StdioProxy.run} resolves once the
+   * upstream is gone. Calling it again changes nothing.
+   */
+  stop(): void {
+    this.#shutDown("stopped");
+  }
+
+  // --- upstream to client ------------------------------------------------------
+
+  #fromUpstream(raw: Uint8Array, value: unknown): void | Promise<void> {
+    const classification = classify(value);
+    switch (classification.kind) {
+      case "request":
+      case "notification":
+        return this.#relayToClient(raw);
+      case "response":
+        if (classification.id === null || this.#pending.settle(classification.id) === undefined) {
+          this.#dropped("upstream", "unsolicited_response", raw);
+          return undefined;
+        }
+        return this.#relayToClient(raw);
+      case "batch":
+        this.#dropped("upstream", "batch", raw);
+        return undefined;
+      case "invalid":
+        this.#dropped("upstream", "invalid_message", raw);
+        return undefined;
+    }
+  }
+
+  #relayToClient(raw: Uint8Array): Promise<void> {
+    return this.#writeToClient(() => this.#writer.writeRaw(withoutTrailingWhitespace(raw)));
+  }
+
+  #reply(id: RequestId | null, error: GatewayError): Promise<void> {
+    return this.#writeToClient(() => this.#writer.write(errorResponse(id, error)));
+  }
+
+  /** Writes to the client's end. A write that fails means the client is gone; it never rejects. */
+  #writeToClient(write: () => Promise<void>): Promise<void> {
+    if (this.#clientGone) {
+      return Promise.resolve();
+    }
+    return write().catch(() => {
+      this.#onOutputGone();
+    });
+  }
+
+  readonly #onOutputGone = (): void => {
+    if (this.#clientGone) {
+      return;
+    }
+    this.#clientGone = true;
+    this.#report({ type: "client_output_closed" });
+    this.#shutDown("client_closed");
+  };
+
+  // --- client to upstream ------------------------------------------------------
+
+  readonly #onData = (chunk: Uint8Array): void => {
+    // Nothing more is read until this chunk has been dealt with.
+    this.#input.pause();
+    this.#chunks += 1;
+    this.#work = this.#work
+      .then(() => this.#consume(chunk))
+      .then(() => {
+        this.#chunks -= 1;
+        if (this.#chunks === 0 && this.#accepting && !this.#inputEnded) {
+          this.#input.resume();
+        }
+      });
+  };
+
+  readonly #onInputEnd = (): void => {
+    if (this.#inputEnded) {
+      return;
+    }
+    this.#inputEnded = true;
+    this.#work = this.#work.then(async () => {
+      if (!this.#accepting) {
+        return;
+      }
+      this.#reader.end();
+      for (const frame of this.#takeFrames()) {
+        await this.#fromClient(frame);
+      }
+      this.#shutDown("client_closed");
+    });
+  };
+
+  #isAccepting(): boolean {
+    return this.#accepting;
+  }
+
+  #takeFrames(): FrameEvent[] {
+    const frames = this.#frames;
+    this.#frames = [];
+    return frames;
+  }
+
+  /** Handles one chunk of client input, one frame at a time. It never rejects. */
+  async #consume(chunk: Uint8Array): Promise<void> {
+    try {
+      if (this.#accepting) {
+        this.#reader.push(chunk);
+      }
+      for (const frame of this.#takeFrames()) {
+        // Checked for every frame: handling the previous one may have ended the proxy.
+        if (this.#isAccepting()) {
+          await this.#fromClient(frame);
+        }
+      }
+    } catch (error) {
+      // Nothing is forwarded on behalf of input that could not be handled.
+      this.#fail(error);
+    }
+  }
+
+  async #fromClient(frame: FrameEvent): Promise<void> {
+    switch (frame.type) {
+      case "message":
+        await this.#messageFromClient(frame.raw, frame.value);
+        return;
+      case "oversized":
+        this.#report({ type: "dropped", from: "client", reason: "oversized", bytes: frame.bytes });
+        return;
+      case "parse_error":
+        await this.#refuse(null, frame.reason, PARSE_ERROR);
+        return;
+      case "end":
+        if (frame.discardedBytes > 0) {
+          this.#report({
+            type: "dropped",
+            from: "client",
+            reason: "unterminated",
+            bytes: frame.discardedBytes,
+          });
+        }
+        return;
+    }
+  }
+
+  async #messageFromClient(raw: Uint8Array, value: unknown): Promise<void> {
+    const classification = classify(value);
+    switch (classification.kind) {
+      case "batch":
+        await this.#refuse(null, "batch", INVALID_REQUEST);
+        return;
+      case "invalid":
+        await this.#refuse(null, "invalid_message", INVALID_REQUEST);
+        return;
+      case "request":
+        await this.#requestFromClient(raw, classification.id, classification.toolsCall);
+        return;
+      case "notification":
+        if (classification.toolsCall !== "none") {
+          this.#dropped(
+            "client",
+            classification.toolsCall === "exact"
+              ? "tools_call_notification"
+              : "tools_call_lookalike",
+            raw,
+          );
+          return;
+        }
+        if (classification.method === CANCELLED_METHOD) {
+          const cancelled = cancelledRequestId(classification.message);
+          if (cancelled !== undefined) {
+            // A cancelled request is not answered; a late response to it is dropped.
+            this.#pending.settle(cancelled);
+          }
+        }
+        await this.#forward(raw, undefined);
+        return;
+      case "response":
+        // The answer to a request the upstream made to the client.
+        await this.#forward(raw, undefined);
+        return;
+    }
+  }
+
+  async #requestFromClient(
+    raw: Uint8Array,
+    id: RequestId,
+    toolsCall: ToolsCallMatch,
+  ): Promise<void> {
+    if (toolsCall === "lookalike") {
+      await this.#refuse(id, "tools_call_lookalike", METHOD_NOT_FOUND);
+      return;
+    }
+    switch (this.#pending.track(id, toolsCall === "exact")) {
+      case "tracked":
+        await this.#forward(raw, id);
+        return;
+      case "duplicate":
+        await this.#refuse(id, "duplicate_id", INVALID_REQUEST);
+        return;
+      case "id_too_long":
+        await this.#refuse(id, "id_too_long", INVALID_REQUEST);
+        return;
+      case "full":
+        await this.#refuse(id, "too_many_pending", TOO_MANY_PENDING);
+        return;
+    }
+  }
+
+  async #refuse(id: RequestId | null, reason: RefusalReason, error: GatewayError): Promise<void> {
+    this.#report({ type: "refused", reason, code: error.code });
+    await this.#reply(id, error);
+  }
+
+  /** Writes the original line to the upstream. `id` is set when the line is a tracked request. */
+  async #forward(raw: Uint8Array, id: RequestId | undefined): Promise<void> {
+    try {
+      await this.#upstream?.sendRaw(withoutTrailingWhitespace(raw));
+    } catch (error) {
+      // When the upstream is ending, what is still pending is settled once it has ended.
+      const answer =
+        id !== undefined &&
+        !(error instanceof UpstreamClosedError) &&
+        this.#pending.settle(id) !== undefined;
+      this.#report({ type: "forward_failed", answered: answer });
+      if (answer) {
+        await this.#reply(id, NOT_FORWARDED);
+      }
+    }
+  }
+
+  // --- ending ------------------------------------------------------------------
+
+  #fail(error: unknown): void {
+    this.#failure ??= new Error("the client's input could not be handled", { cause: error });
+    this.#shutDown("failed");
+  }
+
+  #shutDown(reason: ProxyEndReason): void {
+    this.#reason ??= reason;
+    this.#detachInput();
+    void this.#upstream?.stop();
+  }
+
+  #detachInput(): void {
+    if (!this.#accepting) {
+      return;
+    }
+    this.#accepting = false;
+    this.#input.removeListener("data", this.#onData);
+    this.#input.removeListener("end", this.#onInputEnd);
+    this.#input.removeListener("close", this.#onInputEnd);
+    this.#input.removeListener("error", this.#onInputEnd);
+    this.#input.pause();
+  }
+
+  async #finish(exit: UpstreamExit): Promise<ProxyExit> {
+    this.#reason ??= "upstream_exited";
+    this.#detachInput();
+    // Lets the message being handled, if any, finish: it may still be tracked or answered.
+    await this.#work;
+    const calls = this.#pending.drain().filter((request) => request.toolsCall);
+    if (calls.length > 0) {
+      this.#report({ type: "calls_failed", count: calls.length });
+    }
+    for (const call of calls) {
+      await this.#reply(call.id, UPSTREAM_EXITED);
+    }
+    // The client's end goes back to its owner, who may close it now.
+    this.#output.removeListener("error", this.#onOutputGone);
+    this.#output.removeListener("close", this.#onOutputGone);
+    return {
+      reason: this.#reason,
+      upstream: exit,
+      failedCalls: calls.length,
+      failure: this.#failure,
+    };
+  }
+
+  #dropped(from: "client" | "upstream", reason: DropReason, raw: Uint8Array): void {
+    this.#report({ type: "dropped", from, reason, bytes: raw.length });
+  }
+
+  #report(event: ProxyEvent): void {
+    try {
+      this.#observer?.(event);
+    } catch {
+      // An observer must not be able to change what is relayed or stop the proxy.
+    }
+  }
+}
+
+export interface StartProxyOptions extends ProxyOptions {
+  /** How to start the upstream. Its output goes to the proxy and shares the client's size limit. */
+  readonly upstream: Omit<UpstreamOptions, "onFrame" | "maxMessageBytes">;
+}
+
+/** A proxy that is relaying. */
+export interface RunningProxy {
+  /** Process id of the upstream. */
+  readonly pid: number | undefined;
+  /** Resolves once the upstream has ended and everything owed to the client was written. Never rejects. */
+  readonly exited: Promise<ProxyExit>;
+  /** See {@link StdioProxy.stop}. */
+  stop(): void;
+}
+
+/**
+ * Starts the upstream and relays between it and the client. The client's
+ * input is not read before the upstream has started. Rejects, with nothing
+ * left running, when the upstream cannot be started or an option is invalid.
+ */
+export async function startProxy(options: StartProxyOptions): Promise<RunningProxy> {
+  const proxy = new StdioProxy(options);
+  const upstream = await startUpstream({
+    ...options.upstream,
+    maxMessageBytes: options.maxMessageBytes,
+    onFrame: proxy.onUpstreamFrame,
+  });
+  return {
+    pid: upstream.pid,
+    exited: proxy.run(upstream),
+    stop: () => {
+      proxy.stop();
+    },
+  };
+}

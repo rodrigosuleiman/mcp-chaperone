@@ -7,6 +7,6 @@ survives longer than the discussion that produced it.
 - An accepted ADR is not edited to change its decision. Write a new ADR that supersedes it and
   update the status of the old one.
 
-| No. | Title | Status |
-| --- | ----- | ------ |
-| —   | —     | —      |
+| No.                                 | Title                                       | Status   |
+| ----------------------------------- | ------------------------------------------- | -------- |
+| [0001](0001-message-level-proxy.md) | Message-level proxy, no MCP SDK in the core | Accepted |

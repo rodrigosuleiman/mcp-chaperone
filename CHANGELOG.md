@@ -33,6 +33,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   systems it runs in a process group of its own and the signals go to the whole group, so
   that a server launched through a wrapper such as `npx` is ended too.
 
+- Transparent stdio proxy: messages are relayed between the client and the upstream as the
+  original line, byte for byte and in order, with backpressure in both directions. Malformed
+  input from the client is answered with standard JSON-RPC errors (`-32700`, `-32600`); batches,
+  responses to requests that were never forwarded, requests that reuse a pending id,
+  `tools/call` sent as a notification and disguised spellings of `tools/call` (`-32601`) never
+  get through. Forwarded requests are tracked in a bounded table, and every `tools/call` still
+  unanswered when the upstream exits is answered with `-32603` (`upstream exited`).
+- ADR-0001: message-level proxy without the MCP SDK in the core.
+
 ### Fixed
 
 - The executable exits quietly when its output pipe is closed instead of printing a stack trace.
