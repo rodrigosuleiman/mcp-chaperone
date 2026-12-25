@@ -245,6 +245,12 @@ logging:
     expect(load(minimalWith({}, "approval:\n  wait_seconds: 0\n")).approval.waitSeconds).toBe(0);
   });
 
+  it("accepts approval.wait_seconds up to one day", () => {
+    expect(load(minimalWith({}, "approval:\n  wait_seconds: 86400\n")).approval.waitSeconds).toBe(
+      86_400,
+    );
+  });
+
   it("CF-22 resolves a relative policy path against the configuration file, not the working directory", () => {
     const file = write(minimalWith({ "./policy.yaml": "../shared/policy.yaml" }));
     const config = loadConfig({ path: file, env: {}, cwd: "/somewhere/else" });
@@ -555,6 +561,8 @@ describe("loadConfig: invalid files", () => {
   it.each([
     ["approval", "wait_seconds", "-1", "must not be negative"],
     ["approval", "wait_seconds", "1e400", "invalid"],
+    ["approval", "wait_seconds", "86401", "must be at most 86400"],
+    ["approval", "wait_seconds", "2147484", "must be at most 86400"],
     ["approval", "ttl_seconds", "0", "must be at least 1"],
     ["approval", "grant_ttl_seconds", "0", "must be at least 1"],
     ["approval", "max_pending", "0", "must be at least 1"],

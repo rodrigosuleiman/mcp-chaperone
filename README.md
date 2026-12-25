@@ -144,9 +144,9 @@ rules:
   ignored and nothing falls back to a more permissive reading. Errors name the file, line,
   column and rule, and never repeat a value.
 - Limits: 500 rules, conditions nested 8 levels deep, paths of 16 segments, patterns of 1,000
-  characters, messages of 500 characters. The wildcards of one path go through at most 10,000
-  elements of a call's arguments; above that the path is not resolved and the result is
-  indeterminate.
+  characters, messages of 500 characters, an approval wait of at most 86,400 seconds (one
+  day). The wildcards of one path go through at most 10,000 elements of a call's arguments;
+  above that the path is not resolved and the result is indeterminate.
 - Not implemented yet: regular expressions are not compiled when the file is loaded, and rules
   are not evaluated.
 

@@ -2,6 +2,12 @@ import { z } from "zod";
 
 /** Longest delay Node.js timers accept, in milliseconds. */
 const MAX_TIMER_MS = 2_147_483_647;
+/**
+ * Longest time a call may be held waiting for an approval: one day. The wait
+ * becomes a timer, so it has to stay far below the largest delay a timer
+ * takes; above that a timer fires at once.
+ */
+export const MAX_APPROVAL_WAIT_SECONDS = 86_400;
 
 /** Text handed to the operating system: it cannot hold a NUL character. */
 const text = z.string().refine((value) => !value.includes("\0"), {
@@ -81,7 +87,7 @@ const notify = z.strictObject({
 });
 
 const approval = z.strictObject({
-  wait_seconds: nonNegativeInteger().default(45),
+  wait_seconds: nonNegativeInteger(MAX_APPROVAL_WAIT_SECONDS).default(45),
   ttl_seconds: positiveInteger().default(900),
   grant_ttl_seconds: positiveInteger().default(300),
   forbid_self_approval: z.boolean().default(true),

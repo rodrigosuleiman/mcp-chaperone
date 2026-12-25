@@ -13,7 +13,7 @@ export {
   readTextFile,
 } from "./load.js";
 export type { FileReader, GatewayConfig, LoadConfigOptions } from "./load.js";
-export { configFileSchema, LOG_LEVELS } from "./schema.js";
+export { configFileSchema, LOG_LEVELS, MAX_APPROVAL_WAIT_SECONDS } from "./schema.js";
 export type { ConfigFile, LogLevel } from "./schema.js";
 export { MAX_YAML_DEPTH, MAX_YAML_VALUES, parseYaml } from "./yaml.js";
 export type { ParsedYaml, YamlOutcome, YamlPosition, YamlValue } from "./yaml.js";

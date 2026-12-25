@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 import { afterAll, describe, expect, it } from "vitest";
 
-import { ConfigError } from "../../../src/config/index.js";
+import { ConfigError, MAX_APPROVAL_WAIT_SECONDS } from "../../../src/config/index.js";
 import type { ConfigIssue, FileReader } from "../../../src/config/index.js";
 import {
   loadPolicy,
@@ -479,6 +479,16 @@ rules:
     expect(rejected(approval('{wait_seconds: 1.5, approvers: [maria, ""]}'))).toEqual([
       `${FILE}:7:16: rules[0].approval.wait_seconds: must be an integer (rule r)`,
       `${FILE}:7:54: rules[0].approval.approvers[1]: must not be empty (rule r)`,
+    ]);
+    // The wait becomes a timer: a day is the most it may be, far below what a timer takes.
+    expect(MAX_APPROVAL_WAIT_SECONDS).toBe(86_400);
+    expect(MAX_APPROVAL_WAIT_SECONDS * 1000).toBeLessThan(2 ** 31 - 1);
+    expect(onlyRule(parse(approval("{wait_seconds: 86400}"))).approval?.waitSeconds).toBe(86_400);
+    expect(rejected(approval("{wait_seconds: 86401}"))).toEqual([
+      `${FILE}:7:16: rules[0].approval.wait_seconds: must be at most 86400 (rule r)`,
+    ]);
+    expect(rejected(approval("{wait_seconds: 2147484}"))).toEqual([
+      `${FILE}:7:16: rules[0].approval.wait_seconds: must be at most 86400 (rule r)`,
     ]);
     expect(rejected(approval("[maria]"))).toEqual([
       `${FILE}:7:5: rules[0].approval: must be a mapping (rule r)`,

@@ -100,7 +100,8 @@ test:security` runs them against the compiled gateway and writes `docs/security-
   a condition without exactly one operator, an operator given the wrong kind of value, an empty
   `all` or `any`, `message` outside a `deny` rule or `approval` outside a `require_approval`
   rule each reject the whole file. Limits: 500 rules, combinators nested 8 deep, patterns of
-  1,000 characters, messages of 500. Every problem is reported at once with file, line, column
+  1,000 characters, messages of 500, an approval wait of 86,400 seconds (one day), which also
+  bounds `approval.wait_seconds` in the configuration. Every problem is reported at once with file, line, column
   and the id of the rule it is in, and no message repeats a value from the file. The loaded
   policy is immutable and carries the SHA-256 of the file's bytes. Regular expressions are not
   compiled yet, and rules are not enforced yet.

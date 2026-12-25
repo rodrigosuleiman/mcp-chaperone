@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import { MAX_APPROVAL_WAIT_SECONDS } from "../config/index.js";
 import type { YamlValue } from "../config/index.js";
 import type { Segment } from "./path.js";
 
@@ -182,6 +183,10 @@ const approval = z.strictObject({
   wait_seconds: z
     .int({ error: "must be an integer" })
     .min(0, { error: "must not be negative" })
+    // The same bound as the configured wait it replaces.
+    .max(MAX_APPROVAL_WAIT_SECONDS, {
+      error: `must be at most ${String(MAX_APPROVAL_WAIT_SECONDS)}`,
+    })
     .optional(),
   approvers: z.array(z.string().min(1, nonEmpty)).min(1, nonEmpty).optional(),
 });
