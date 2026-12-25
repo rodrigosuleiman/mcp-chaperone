@@ -11,6 +11,7 @@ import {
   loadPolicy,
   MAX_CONDITION_DEPTH,
   MAX_MESSAGE_LENGTH,
+  MAX_PATH_SEGMENTS,
   MAX_PATTERN_LENGTH,
   MAX_RULES,
   NORMALIZERS,
@@ -272,12 +273,14 @@ rules:
             {
               kind: "leaf",
               arg: "sql",
+              path: [{ kind: "key", key: "sql" }],
               normalize: ["strip_sql_comments", "collapse_whitespace", "trim", "lower"],
               test: { operator: "matches", value: "^select\\s", flags: "" },
             },
             {
               kind: "leaf",
               arg: "sql",
+              path: [{ kind: "key", key: "sql" }],
               normalize: ["strip_sql_comments"],
               test: { operator: "not_contains", value: ";" },
             },
@@ -295,6 +298,7 @@ rules:
         when: {
           kind: "leaf",
           arg: "sql",
+          path: [{ kind: "key", key: "sql" }],
           normalize: ["strip_sql_comments", "collapse_whitespace", "trim", "lower"],
           test: { operator: "matches", value: "^(insert|update|delete)\\s", flags: "" },
         },
@@ -547,6 +551,11 @@ describe("parsePolicy: conditions", () => {
       expect(whenOf(`{arg: "a.b[0]", ${text}}`)).toEqual({
         kind: "leaf",
         arg: "a.b[0]",
+        path: [
+          { kind: "key", key: "a" },
+          { kind: "key", key: "b" },
+          { kind: "index", index: 0 },
+        ],
         normalize: [],
         test,
       });
@@ -564,6 +573,7 @@ describe("parsePolicy: conditions", () => {
           condition: {
             kind: "leaf",
             arg: "a",
+            path: [{ kind: "key", key: "a" }],
             normalize: [],
             test: { operator: "exists", value: true },
           },
@@ -571,8 +581,20 @@ describe("parsePolicy: conditions", () => {
         {
           kind: "all",
           conditions: [
-            { kind: "leaf", arg: "b", normalize: [], test: { operator: "gt", value: 1 } },
-            { kind: "leaf", arg: "c", normalize: [], test: { operator: "lt", value: 2 } },
+            {
+              kind: "leaf",
+              arg: "b",
+              path: [{ kind: "key", key: "b" }],
+              normalize: [],
+              test: { operator: "gt", value: 1 },
+            },
+            {
+              kind: "leaf",
+              arg: "c",
+              path: [{ kind: "key", key: "c" }],
+              normalize: [],
+              test: { operator: "lt", value: 2 },
+            },
           ],
         },
       ],
@@ -723,6 +745,73 @@ describe("parsePolicy: conditions", () => {
         `${FILE}:7:12: rules[0].when.arg: must be a string (rule r)`,
       ]);
     }
+  });
+
+  it("PL-21 loads a path of 16 segments and rejects one of 17", () => {
+    const keys = (count: number): string => Array.from({ length: count }, () => "k").join(".");
+    const loaded = whenOf(`{arg: ${keys(MAX_PATH_SEGMENTS)}, exists: true}`);
+    expect(loaded).toMatchObject({ kind: "leaf", arg: keys(MAX_PATH_SEGMENTS) });
+    expect(loaded?.kind === "leaf" ? loaded.path : []).toHaveLength(MAX_PATH_SEGMENTS);
+
+    const tooLong = `${FILE}:7:12: rules[0].when.arg: must have at most 16 segments (rule r)`;
+    expect(rejected(withWhen(`{arg: ${keys(MAX_PATH_SEGMENTS + 1)}, exists: true}`))).toEqual([
+      tooLong,
+    ]);
+    // Indexes and wildcards are segments too.
+    expect(
+      whenOf('{arg: "a[0][*].b[1][*].c[2][*].d[3][*].e[4][*].f", exists: true}'),
+    ).toBeDefined();
+    expect(
+      rejected(withWhen('{arg: "a[0][*].b[1][*].c[2][*].d[3][*].e[4][*].f.g", exists: true}')),
+    ).toEqual([tooLong]);
+  });
+
+  it("PL-22 rejects a malformed path, saying where it goes wrong", () => {
+    const at = `${FILE}:7:12: rules[0].when.arg:`;
+    const cases: [string, string][] = [
+      ["a..b", 'has an empty key, which is written as "" at character 3'],
+      ['"a["', "has a bracket that is not closed at character 2"],
+      ['"a[x]"', "has brackets around something that is not an index or * at character 2"],
+      ['"a[-1]"', "has a negative index at character 2"],
+      ['"[0]"', "must start with a key"],
+      ["a.", 'has an empty key, which is written as "" at character 3'],
+      ['"a b"', "has a character that is only allowed in a quoted key at character 2"],
+      ['"a[0]b"', "needs a dot or a bracket at character 5"],
+      ["'\"a'", "has a quoted key that is not closed at character 1"],
+    ];
+    for (const [arg, message] of cases) {
+      expect(rejected(withWhen(`{arg: ${arg}, exists: true}`)), arg).toEqual([
+        `${at} ${message} (rule r)`,
+      ]);
+    }
+  });
+
+  it("reports a malformed path in every leaf that has one, next to the other problems", () => {
+    expect(
+      rejected(
+        withWhen("{all: [{arg: a..b, exists: true}, {not: {arg: c., gt: x}}, {arg: d, lt: 1}]}"),
+      ),
+    ).toEqual([
+      `${FILE}:7:19: rules[0].when.all[0].arg: has an empty key, which is written as "" at character 3 (rule r)`,
+      `${FILE}:7:52: rules[0].when.all[1].not.arg: has an empty key, which is written as "" at character 3 (rule r)`,
+      `${FILE}:7:61: rules[0].when.all[1].not.gt: must be a number (rule r)`,
+    ]);
+  });
+
+  it("keeps the path as written and its segments, for quoted keys, indexes and wildcards", () => {
+    expect(whenOf(`{arg: 'headers."x.custom"[*].v[2]', exists: true}`)).toEqual({
+      kind: "leaf",
+      arg: 'headers."x.custom"[*].v[2]',
+      path: [
+        { kind: "key", key: "headers" },
+        { kind: "key", key: "x.custom" },
+        { kind: "wildcard" },
+        { kind: "key", key: "v" },
+        { kind: "index", index: 2 },
+      ],
+      normalize: [],
+      test: { operator: "exists", value: true },
+    });
   });
 
   it("PL-27 rejects in and not_in with a value that is not a list", () => {

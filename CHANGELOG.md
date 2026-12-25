@@ -102,5 +102,11 @@ test:security` runs them against the compiled gateway and writes `docs/security-
   rule each reject the whole file. Limits: 500 rules, combinators nested 8 deep, patterns of
   1,000 characters, messages of 500. Every problem is reported at once with file, line, column
   and the id of the rule it is in, and no message repeats a value from the file. The loaded
-  policy is immutable and carries the SHA-256 of the file's bytes. Argument paths and regular
-  expressions are not parsed yet, and rules are not enforced yet.
+  policy is immutable and carries the SHA-256 of the file's bytes. Regular expressions are not
+  compiled yet, and rules are not enforced yet.
+- Argument paths: `arg` is parsed when the policy is loaded (keys separated by dots, `[n]`,
+  `[*]`, and quoted keys such as `headers."x.custom"`), and a malformed path or one with more
+  than 16 segments rejects the file, with the character where it goes wrong. A path is resolved
+  against the arguments of a call using own data properties only, so `__proto__`, `constructor`
+  and inherited names are plain keys and no accessor is ever called. The wildcards of one path
+  go through at most 10,000 elements; above that the result is indeterminate.

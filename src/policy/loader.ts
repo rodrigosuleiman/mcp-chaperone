@@ -9,6 +9,8 @@ import {
   readFileBytes,
 } from "../config/index.js";
 import type { ConfigIssue, FileReader, ParsedYaml, YamlValue } from "../config/index.js";
+import { parsePath } from "./path.js";
+import type { Segment } from "./path.js";
 import {
   JSON_TYPES,
   MAX_CONDITION_DEPTH,
@@ -199,12 +201,18 @@ class Builder {
   #leaf(value: Mapping, keys: readonly string[], path: Path): Leaf | undefined {
     const before = this.issues.length;
     const arg = own(value, "arg");
+    let segments: readonly Segment[] = [];
     if (arg === undefined) {
       this.#reject([...path, "arg"], "is required");
     } else if (typeof arg !== "string") {
       this.#reject([...path, "arg"], "must be a string");
-    } else if (arg === "") {
-      this.#reject([...path, "arg"], "must not be empty");
+    } else {
+      const parsed = parsePath(arg);
+      if (parsed.ok) {
+        ({ segments } = parsed);
+      } else {
+        this.#reject([...path, "arg"], parsed.message);
+      }
     }
 
     const normalize = this.#normalize(own(value, "normalize"), [...path, "normalize"]);
@@ -259,7 +267,7 @@ class Builder {
         ? { operator, value: operand, flags: flags ?? "" }
         : { operator, value: operand };
     // Every part was checked above against what its operator takes.
-    return { kind: "leaf", arg: arg as string, normalize, test: test as Test };
+    return { kind: "leaf", arg: arg as string, path: segments, normalize, test: test as Test };
   }
 
   #normalize(value: YamlValue | undefined, path: Path): Normalizer[] {
@@ -328,7 +336,8 @@ function deepFreeze<T>(value: T): T {
  *
  * The file is validated strictly, first in shape and then in meaning: an
  * unknown key, a missing `default: deny`, a rule id used twice or reserved, a
- * condition without exactly one operator, an operator given the wrong kind
+ * condition without exactly one operator, an argument path that is malformed
+ * or too long, an operator given the wrong kind
  * of value, an unknown normalizer, `message` outside a `deny` rule or
  * `approval` outside a `require_approval` rule each reject the whole file.
  * Nothing about a policy is ever guessed or defaulted to something more

@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import type { YamlValue } from "../config/index.js";
+import type { Segment } from "./path.js";
 
 /** Most rules a policy may have. */
 export const MAX_RULES = 500;
@@ -91,6 +92,8 @@ export interface Leaf {
   readonly kind: "leaf";
   /** Path of the argument, relative to the arguments of the call, as written. */
   readonly arg: string;
+  /** The segments of {@link Leaf.arg}, parsed once when the policy is loaded. */
+  readonly path: readonly Segment[];
   /** Applied in order to a copy of the value before the test. */
   readonly normalize: readonly Normalizer[];
   readonly test: Test;

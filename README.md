@@ -129,15 +129,26 @@ rules:
   `not_matches` (with optional `flags`: `i`, `m`, `s`), `contains`, `not_contains`,
   `starts_with`, `ends_with`, `gt`, `gte`, `lt`, `lte`, `exists`, `type`, `max_length` and
   `min_length`.
+- `arg` is a path into the arguments of the call: keys separated by dots, `[n]` for the element
+  at index `n` and `[*]` for every element, as in `sql`, `options.dry_run`, `files[0].path` and
+  `files[*].path`. A key that holds a dot, a bracket, a double quote, a backslash, white space
+  or a control character, or that is empty, is written between double quotes
+  (`headers."x.custom"`), where `\"` and `\\` stand for a quote and a backslash. Keys are
+  matched exactly: case and Unicode form matter. Only the data of the call is ever read:
+  `__proto__`, `constructor` and `toString` are keys like any other, and nothing is taken from
+  a prototype. A key does not reach into a list and an index does not reach into a mapping. A
+  path has at most 16 segments, counting each key, index and wildcard.
 - The file is validated strictly by `run` and `validate` before anything starts. An unknown key,
-  operator or normalizer, a duplicate rule id, an operator given the wrong kind of value, or
-  `message` outside a `deny` rule rejects the whole file; nothing is ignored and nothing falls
-  back to a more permissive reading. Errors name the file, line, column and rule, and never
-  repeat a value.
-- Limits: 500 rules, conditions nested 8 levels deep, patterns of 1,000 characters, messages of
-  500 characters.
-- Not implemented yet: argument paths and regular expressions are not parsed when the file is
-  loaded, and rules are not evaluated.
+  operator or normalizer, a duplicate rule id, an operator given the wrong kind of value, a
+  malformed argument path, or `message` outside a `deny` rule rejects the whole file; nothing is
+  ignored and nothing falls back to a more permissive reading. Errors name the file, line,
+  column and rule, and never repeat a value.
+- Limits: 500 rules, conditions nested 8 levels deep, paths of 16 segments, patterns of 1,000
+  characters, messages of 500 characters. The wildcards of one path go through at most 10,000
+  elements of a call's arguments; above that the path is not resolved and the result is
+  indeterminate.
+- Not implemented yet: regular expressions are not compiled when the file is loaded, and rules
+  are not evaluated.
 
 ## Security suite
 

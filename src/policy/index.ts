@@ -1,4 +1,6 @@
 export { loadPolicy, parsePolicy } from "./loader.js";
+export { MAX_PATH_SEGMENTS, MAX_WILDCARD_ELEMENTS, parsePath, resolvePath } from "./path.js";
+export type { ParsedPath, Resolution, Segment } from "./path.js";
 export {
   ACTIONS,
   JSON_TYPES,

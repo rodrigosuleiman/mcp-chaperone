@@ -40,7 +40,15 @@ function outcome(input: Uint8Array): Policy | ConfigError {
 
 const json = fc.jsonValue({ maxDepth: 1 }).filter((value) => !Object.is(value, -0));
 const text = fc.string({ maxLength: 12 });
-const arg = fc.constantFrom("sql", "path", "options.dry_run", "files[0].path", "files[*].path");
+const arg = fc.constantFrom(
+  "sql",
+  "path",
+  "options.dry_run",
+  "files[0].path",
+  "files[*].path",
+  'headers."x.custom"',
+  '""',
+);
 const normalize = fc.array(fc.constantFrom(...NORMALIZERS), { maxLength: 3 });
 
 /** One operator with a value of the kind it takes, as the keys of a leaf. */
@@ -189,6 +197,9 @@ describe("parsePolicy properties", () => {
         ["when", { arg: "sql" }],
         ["when", { arg: "sql", equals: 1, gt: 2 }],
         ["when", { arg: "sql", like: 1 }],
+        ["when", { arg: "a..b", exists: true }],
+        ["when", { arg: "files[x]", exists: true }],
+        ["when", { not: { arg: Array.from({ length: 17 }, () => "k").join("."), exists: true } }],
         ["then", "allow"],
       );
       await fc.assert(
@@ -267,6 +278,9 @@ describe("parsePolicy properties", () => {
         "    when: {arg: sql, in: 1, gt: a}\n",
         "    when: {not: {arg: sql, matches: x, flags: g}}\n",
         "    when: {arg: sql, normalize: [shout], exists: true}\n",
+        "    when: {arg: 'files[*].path', exists: true}\n",
+        "    when: {arg: a..b, exists: true}\n",
+        "    when: {any: [{arg: 'a[', gt: 1}, {arg: 'a[-1]', gt: x}]}\n",
         "settings: {hide_denied_tools: 1}\n",
         "extra: true\n",
         "  bad indent\n",
