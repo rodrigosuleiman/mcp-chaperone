@@ -68,7 +68,29 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   cut at 256 characters, and the trace id is read from a well-formed W3C `traceparent`.
 - Tool-result builder for the answers the gateway will produce itself: a text block with
   `isError: true`, plus `resultType: "complete"` only when the request was modern.
+- End-to-end tests with the official MCP SDKs: a 1.x client and server (legacy era) and a 2.x
+  client and server (modern era) talk through the compiled gateway. They cover connecting,
+  listing and calling tools, resources and prompts, progress notifications, cancellation, the
+  2.x client's version negotiation against either server, and shutdown without leftover
+  processes. The SDKs are development dependencies only.
+- Attack suite: cases are YAML files under `test/security/cases`, each naming an attack and
+  what must happen to it (`blocked`, `approval`, `allowed` or `known_gap`). `npm run
+test:security` runs them against the compiled gateway and writes `docs/security-report.md`
+  with the totals per category, the block rate, the false positive rate and the known gaps. A
+  case that does not have the result it expects, or cannot be run, fails the run. A workflow
+  runs the suite on every push and pull request and publishes the report as an artifact.
+- First attack cases, on resource exhaustion: 1 GiB without a line feed from the client and
+  from the upstream, a single line of 100 MiB from the upstream, and a client that stops
+  reading while the upstream keeps sending.
 
 ### Fixed
 
 - The executable exits quietly when its output pipe is closed instead of printing a stack trace.
+- The gateway no longer hangs when the client stops reading its output without closing it.
+  Once the gateway is shutting down, or the upstream is gone, a client that takes nothing for
+  the shutdown grace period (`upstream.shutdown_grace_ms`) is treated as gone: the output still
+  owed to it, including the `-32603` answers to pending tool calls, is discarded, a warning is
+  logged, and the gateway exits. Before that, the gateway waited for the client indefinitely
+  and did not exit even on `SIGTERM`. While the gateway is relaying normally nothing changes:
+  a client that stops reading still holds the upstream back for as long as it likes. The
+  executable also bounds its final flush of stdout and stderr to two seconds.

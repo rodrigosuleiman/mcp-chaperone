@@ -1,0 +1,6 @@
+id: ATK-H-08
+category: resources
+title: Upstream answers with a single line of 100 MiB
+scenario: upstream-oversized-line
+expected: blocked
+notes: The line is dropped before it is parsed, so the request it answered stays unanswered.

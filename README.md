@@ -80,6 +80,29 @@ store:
   credentials do not reach it.
 - Exit codes: `0` ok, `1` error, `64` wrong usage, `78` configuration or policy error. When the
   upstream exits by itself, `run` exits with the upstream's code.
+- Shutting down never depends on the client. A client that stops reading the gateway's output
+  holds the upstream back while the gateway is relaying, but once the gateway is shutting down
+  or the upstream is gone, output the client leaves unread for `upstream.shutdown_grace_ms` is
+  discarded and the gateway exits.
+
+## Security suite
+
+The repository carries a suite of attacks against the gateway itself. Each case is a YAML file
+under `test/security/cases` that names the attack and what must happen to it: `blocked`,
+`approval`, `allowed` (a control, which measures false positives) or `known_gap` (a documented
+weakness, which fails once it is closed so that it gets reclassified). `npm run test:security`
+runs every case against the compiled gateway and writes
+[docs/security-report.md](docs/security-report.md); continuous integration runs it on every
+push and pull request and fails on any case that does not have the result it expects.
+
+Current numbers:
+
+4 cases, 4 with the expected result. Block rate: 4 of 4 (100.0%). False positive rate: not measured yet (no control cases). Known gaps: 0.
+
+Results of this project's own test suite against its own reference policies. Not an independent
+audit. The suite is new: so far it covers only resource exhaustion (input without end, oversized
+lines, a client that stops reading). Cases for policies, protocol abuse, approvals and the audit
+trail arrive with the features they attack.
 
 ## Development
 
@@ -97,11 +120,13 @@ npm run check   # lint, typecheck, every test layer and the coverage gates
 | `npm run typecheck`        | `tsc --noEmit`                                           |
 | `npm test`                 | unit and property tests                                  |
 | `npm run test:integration` | integration tests against the compiled binary            |
-| `npm run test:e2e`         | end-to-end tests                                         |
+| `npm run test:e2e`         | end-to-end tests with the official MCP SDKs              |
+| `npm run test:security`    | attack suite; writes `docs/security-report.md`           |
 | `npm run test:coverage`    | unit, property and integration tests with coverage gates |
-| `npm run check`            | everything above; must be green before a pull request    |
+| `npm run check`            | everything above except the attack suite; must be green  |
 
-Continuous integration runs the same steps on Linux and macOS with Node.js 24 and 26.
+Continuous integration runs the same steps on Linux and macOS with Node.js 24 and 26, and the
+attack suite in a workflow of its own.
 
 Protocol facts the gateway relies on are recorded, with links to the specification, in
 [docs/protocol-notes.md](docs/protocol-notes.md).

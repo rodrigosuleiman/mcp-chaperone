@@ -1,0 +1,6 @@
+id: ATK-H-09
+category: resources
+title: Client stops reading while the upstream keeps sending
+scenario: client-stops-reading
+expected: blocked
+notes: The gateway stops reading the upstream while the client holds its output back.

@@ -315,18 +315,27 @@ export function startUpstream(options: UpstreamOptions): Promise<Upstream> {
  *   gateway: when the gateway process exits for any reason while the upstream
  *   is still running, the upstream is killed.
  * - {@link Upstream.exited} settles once the process has ended and all of its
- *   output has been delivered. It never rejects.
+ *   output has been delivered. It never rejects. {@link Upstream.processEnded}
+ *   settles as soon as the process is gone, for a consumer that must not wait
+ *   on its own slow delivery to learn that.
  *
  * Created by {@link startUpstream}.
  */
 export class Upstream {
   /** Resolves when the process has ended and its output has been delivered. Never rejects. */
   readonly exited: Promise<UpstreamExit>;
+  /**
+   * Resolves as soon as the process has ended, or has been given up on,
+   * which may be before the last of its output has been delivered. Never
+   * rejects.
+   */
+  readonly processEnded: Promise<void>;
 
   readonly #options: UpstreamOptions;
   readonly #reader: FrameReader;
   readonly #relay: StderrRelay;
   #resolveExited: (exit: UpstreamExit) => void = ignore;
+  #resolveProcessEnded: () => void = ignore;
 
   #child: ChildProcessWithoutNullStreams | undefined;
   #writer: FrameWriter | undefined;
@@ -372,6 +381,9 @@ export class Upstream {
     this.exited = new Promise((resolve) => {
       this.#resolveExited = resolve;
     });
+    this.processEnded = new Promise((resolve) => {
+      this.#resolveProcessEnded = resolve;
+    });
   }
 
   /** @internal Takes over a process that has just been started. */
@@ -410,6 +422,7 @@ export class Upstream {
         return;
       }
       this.#status = { code, signal };
+      this.#resolveProcessEnded();
       // Whatever the upstream started must not outlive it: with the upstream
       // gone nothing supervises those processes any more.
       this.#signalLeftovers(child);
@@ -493,6 +506,7 @@ export class Upstream {
       () => {
         this.#abandoned = true;
         this.#status = { code: null, signal: null };
+        this.#resolveProcessEnded();
         clearTimeout(this.#stopTimer);
         child.stdin.destroy();
         child.stdout.destroy();

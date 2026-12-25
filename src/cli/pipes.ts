@@ -1,3 +1,9 @@
+/**
+ * Longest the executable waits, once its work is done, for stdout and stderr
+ * to take what was written to them before it exits anyway, in milliseconds.
+ */
+export const FLUSH_TIMEOUT_MS = 2000;
+
 /** The part of an output stream needed to watch for write errors. */
 export interface ErrorSource {
   on(event: "error", listener: (error: Error) => void): unknown;

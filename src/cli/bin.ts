@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { main } from "./main.js";
+import { FLUSH_TIMEOUT_MS } from "./pipes.js";
 
 const code = await main(process.argv.slice(2), {
   env: process.env,
@@ -27,10 +28,16 @@ const code = await main(process.argv.slice(2), {
 });
 
 // Everything written so far is handed to the operating system before the
-// process ends, and nothing left open can keep it running.
+// process ends, and nothing left open can keep it running. A reader that has
+// stopped reading without closing its end would hold that up forever, so the
+// wait is bounded.
 process.exitCode = code;
+const giveUp = setTimeout(() => {
+  process.exit(code);
+}, FLUSH_TIMEOUT_MS);
 process.stdout.write("", () => {
   process.stderr.write("", () => {
+    clearTimeout(giveUp);
     process.exit(code);
   });
 });

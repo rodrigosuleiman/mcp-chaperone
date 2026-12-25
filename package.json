@@ -41,12 +41,16 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run --project unit --project property",
     "test:integration": "npm run build && vitest run --project integration",
-    "test:e2e": "npm run build && vitest run --project e2e --passWithNoTests",
+    "test:e2e": "npm run build && vitest run --project e2e",
+    "test:security": "npm run build && node --expose-gc test/security/runner.ts",
     "test:coverage": "npm run build && vitest run --project unit --project property --project integration --coverage",
     "check": "npm run lint && npm run typecheck && npm test && npm run test:integration && npm run test:e2e && npm run test:coverage"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
+    "@modelcontextprotocol/client": "2.6.0",
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "@modelcontextprotocol/server": "2.6.0",
     "@types/node": "24.19.5",
     "@vitest/coverage-v8": "5.1.2",
     "eslint": "10.17.0",

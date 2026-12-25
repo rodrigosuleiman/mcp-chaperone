@@ -1,6 +1,6 @@
 import { PassThrough, Writable } from "node:stream";
 
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { FrameEvent } from "../../../src/framing/index.js";
 import type {
@@ -52,12 +52,25 @@ class FakeUpstream implements ProxyUpstream {
   stops = 0;
   /** What `sendRaw` does after recording the line. Default: accept it at once. */
   onSend: (line: string) => Promise<void> = () => Promise.resolve();
+  /** Settled by `processGone()`. Only present when the test asked for it. */
+  readonly processEnded?: Promise<void>;
   #resolveExited: (exit: UpstreamExit) => void = () => undefined;
+  #resolveProcessEnded: () => void = () => undefined;
 
-  constructor() {
+  constructor(reportsProcessEnd = false) {
     this.exited = new Promise((resolve) => {
       this.#resolveExited = resolve;
     });
+    if (reportsProcessEnd) {
+      this.processEnded = new Promise((resolve) => {
+        this.#resolveProcessEnded = resolve;
+      });
+    }
+  }
+
+  /** The process is gone; whether its output has all been delivered is another matter. */
+  processGone(): void {
+    this.#resolveProcessEnded();
   }
 
   sendRaw(line: Uint8Array): Promise<void> {
@@ -159,6 +172,9 @@ describe("StdioProxy options", () => {
     [{ maxMessageBytes: 0 }, "maxMessageBytes must be a positive integer"],
     [{ maxPendingRequests: 0 }, "maxPendingRequests must be a positive integer"],
     [{ maxRequestIdLength: 0 }, "maxRequestIdLength must be a positive integer"],
+    [{ clientGraceMs: -1 }, "clientGraceMs must be a non-negative integer"],
+    [{ clientGraceMs: 1.5 }, "clientGraceMs must be a non-negative integer"],
+    [{ clientGraceMs: Infinity }, "clientGraceMs must be a non-negative integer"],
   ] as const)("rejects %o before anything is read or written", (options, message) => {
     const input = new PassThrough();
     const output = new PassThrough();
@@ -1040,6 +1056,281 @@ describe("StdioProxy, ending", () => {
     await until(() => s.written().length === 1, "the error");
     expect(s.replies()).toEqual([errorReply(1, -32603, "request could not be forwarded")]);
     expect(s.events).toEqual([{ type: "forward_failed", answered: true }]);
+  });
+});
+
+describe("StdioProxy, a client that stopped reading", () => {
+  const GRACE_MS = 500;
+  const NOTIFICATION = '{"jsonrpc":"2.0","method":"notifications/x"}';
+
+  interface Stalled {
+    readonly proxy: StdioProxy;
+    readonly upstream: FakeUpstream;
+    readonly input: PassThrough;
+    readonly output: Writable;
+    readonly events: ProxyEvent[];
+    readonly done: Promise<ProxyExit>;
+    /** What reached the client's end, one entry per write. */
+    readonly chunks: string[];
+    /** The client takes the oldest write it has not taken yet. */
+    take(): void;
+    /** Hands a line to the proxy as the upstream would, and tracks whether the proxy let go of it. */
+    relay(line: string): { settled: boolean };
+  }
+
+  /** A proxy whose client accepts one write at a time and takes none until told to. */
+  function stalled(reportsProcessEnd = false): Stalled {
+    const input = new PassThrough();
+    const chunks: string[] = [];
+    const callbacks: (() => void)[] = [];
+    const output = new Writable({
+      highWaterMark: 1,
+      write(chunk: Buffer, _encoding, callback) {
+        chunks.push(chunk.toString("utf8"));
+        callbacks.push(callback);
+      },
+    });
+    const events: ProxyEvent[] = [];
+    const proxy = new StdioProxy({
+      input,
+      output,
+      maxMessageBytes: 1024,
+      clientGraceMs: GRACE_MS,
+      onEvent: (event) => {
+        if (event.type !== "era_detected" && event.type !== "era_assumed") {
+          events.push(event);
+        }
+      },
+    });
+    const upstream = new FakeUpstream(reportsProcessEnd);
+    return {
+      proxy,
+      upstream,
+      input,
+      output,
+      events,
+      chunks,
+      done: proxy.run(upstream),
+      take: () => {
+        callbacks.shift()?.();
+      },
+      relay: (line) => {
+        const state = { settled: false };
+        const pending = proxy.onUpstreamFrame({
+          type: "message",
+          raw: encoder.encode(line),
+          value: JSON.parse(line) as unknown,
+        });
+        void Promise.resolve(pending).then(() => {
+          state.settled = true;
+        });
+        return state;
+      },
+    };
+  }
+
+  /** Lets promise reactions and stream events that are already due run. */
+  async function settle(): Promise<void> {
+    for (let turn = 0; turn < 5; turn += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  });
+
+  afterEach(() => {
+    expect(vi.getTimerCount()).toBe(0);
+    vi.useRealTimers();
+  });
+
+  it("waits for it without limit while relaying: that is backpressure, not an ending", async () => {
+    const s = stalled();
+    const relayed = s.relay(NOTIFICATION);
+    await until(() => s.chunks.length === 1, "the line to reach the client's end");
+
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(GRACE_MS * 100);
+    await settle();
+    expect(relayed.settled).toBe(false);
+    expect(s.events).toEqual([]);
+
+    s.take();
+    await until(() => relayed.settled, "the upstream to be let go");
+    s.upstream.end();
+    await s.done;
+  });
+
+  it("gives up on it one grace period after being stopped, and finishes", async () => {
+    const s = stalled();
+    const relayed = s.relay(NOTIFICATION);
+    await until(() => s.chunks.length === 1, "the line to reach the client's end");
+
+    s.proxy.stop();
+    vi.advanceTimersByTime(GRACE_MS - 1);
+    await settle();
+    expect(relayed.settled).toBe(false);
+    expect(s.events).toEqual([]);
+
+    vi.advanceTimersByTime(1);
+    await until(() => relayed.settled, "the upstream to be let go");
+    expect(s.events).toEqual([{ type: "client_stalled" }]);
+
+    // The upstream is no longer held back, and nothing more is written to the client.
+    const later = s.relay(NOTIFICATION);
+    await settle();
+    expect(later.settled).toBe(true);
+    s.upstream.end({ stopRequested: true });
+    const exit = await s.done;
+    expect(exit.reason).toBe("stopped");
+    expect(s.chunks).toEqual([`${NOTIFICATION}\n`]);
+    expect(s.events).toEqual([{ type: "client_stalled" }]);
+  });
+
+  it("finishes when the upstream ended with tool calls pending and the client takes no answer", async () => {
+    const s = stalled();
+    s.input.write(`${request(1, "tools/call")}\n${request(2, "tools/call")}\n`);
+    await until(() => s.upstream.lines.length === 2, "both calls");
+    let finished = false;
+    void s.done.then(() => {
+      finished = true;
+    });
+
+    s.upstream.end({ code: 3 });
+    await until(() => s.chunks.length === 1, "the first answer to reach the client's end");
+    vi.advanceTimersByTime(GRACE_MS - 1);
+    await settle();
+    expect(finished).toBe(false);
+
+    vi.advanceTimersByTime(1);
+    const exit = await s.done;
+    expect(exit.reason).toBe("upstream_exited");
+    expect(exit.upstream.code).toBe(3);
+    // Both calls failed; only the first answer was ever handed to the client.
+    expect(exit.failedCalls).toBe(2);
+    expect(s.chunks.map((chunk) => JSON.parse(chunk) as unknown)).toEqual([
+      errorReply(1, -32603, "upstream exited"),
+    ]);
+    expect(s.events).toEqual([{ type: "calls_failed", count: 2 }, { type: "client_stalled" }]);
+  });
+
+  it("starts the grace period again whenever the client takes something", async () => {
+    const s = stalled();
+    s.input.write(`${request(1, "tools/call")}\n${request(2, "tools/call")}\n`);
+    await until(() => s.upstream.lines.length === 2, "both calls");
+    s.upstream.end();
+    await until(() => s.chunks.length === 1, "the first answer to reach the client's end");
+
+    vi.advanceTimersByTime(GRACE_MS - 1);
+    s.take();
+    await until(() => s.chunks.length === 2, "the second answer to reach the client's end");
+    // Slow, but reading: measured from the first write it would have been cut off here.
+    vi.advanceTimersByTime(GRACE_MS - 1);
+    await settle();
+    expect(s.events).toEqual([{ type: "calls_failed", count: 2 }]);
+
+    s.take();
+    const exit = await s.done;
+    expect(exit.failedCalls).toBe(2);
+    expect(s.chunks.map((chunk) => JSON.parse(chunk) as unknown)).toEqual([
+      errorReply(1, -32603, "upstream exited"),
+      errorReply(2, -32603, "upstream exited"),
+    ]);
+    expect(s.events).toEqual([{ type: "calls_failed", count: 2 }]);
+  });
+
+  it("gives up on it once the upstream process is gone, without waiting for its output to be delivered", async () => {
+    const s = stalled(true);
+    const relayed = s.relay(NOTIFICATION);
+    await until(() => s.chunks.length === 1, "the line to reach the client's end");
+
+    s.upstream.processGone();
+    await settle();
+    vi.advanceTimersByTime(GRACE_MS - 1);
+    await settle();
+    expect(relayed.settled).toBe(false);
+
+    vi.advanceTimersByTime(1);
+    await until(() => relayed.settled, "the upstream to be let go");
+    expect(s.events).toEqual([{ type: "client_stalled" }]);
+    // The upstream ended by itself: it was not asked to stop.
+    expect(s.upstream.stops).toBe(0);
+    s.upstream.end({ code: 1 });
+    expect((await s.done).reason).toBe("upstream_exited");
+  });
+
+  it("does not wait for the grace period when the client closes its end instead", async () => {
+    const s = stalled();
+    const relayed = s.relay(NOTIFICATION);
+    await until(() => s.chunks.length === 1, "the line to reach the client's end");
+    s.proxy.stop();
+    expect(vi.getTimerCount()).toBe(1);
+
+    s.output.destroy();
+    await until(() => relayed.settled, "the upstream to be let go");
+    expect(vi.getTimerCount()).toBe(0);
+    expect(s.events).toEqual([{ type: "client_output_closed" }]);
+    s.upstream.end({ stopRequested: true });
+    expect((await s.done).reason).toBe("stopped");
+  });
+
+  it("is not disturbed by a client that takes a write after it was given up on", async () => {
+    const s = stalled();
+    const relayed = s.relay(NOTIFICATION);
+    await until(() => s.chunks.length === 1, "the line to reach the client's end");
+    s.proxy.stop();
+    vi.advanceTimersByTime(GRACE_MS);
+    await until(() => relayed.settled, "the upstream to be let go");
+
+    s.take();
+    await settle();
+    s.upstream.end({ stopRequested: true });
+    await s.done;
+    expect(s.chunks).toEqual([`${NOTIFICATION}\n`]);
+    expect(s.events).toEqual([{ type: "client_stalled" }]);
+  });
+
+  it("leaves no timer behind when the client keeps up while the proxy ends", async () => {
+    const s = setup({ clientGraceMs: GRACE_MS });
+    s.client(`${request(1, "tools/call")}\n`);
+    await until(() => s.upstream.lines.length === 1, "the call");
+    s.proxy.stop();
+    s.upstream.end({ stopRequested: true });
+    await s.done;
+    expect(s.replies()).toEqual([errorReply(1, -32603, "upstream exited")]);
+    expect(s.events).toEqual([{ type: "calls_failed", count: 1 }]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("gives up at once with a grace period of zero", async () => {
+    const input = new PassThrough();
+    const output = new Writable({
+      highWaterMark: 1,
+      write() {
+        // Never takes anything.
+      },
+    });
+    const events: ProxyEvent[] = [];
+    const proxy = new StdioProxy({
+      input,
+      output,
+      maxMessageBytes: 1024,
+      clientGraceMs: 0,
+      onEvent: (event) => events.push(event),
+    });
+    const upstream = new FakeUpstream();
+    const done = proxy.run(upstream);
+    void proxy.onUpstreamFrame({
+      type: "message",
+      raw: encoder.encode(NOTIFICATION),
+      value: JSON.parse(NOTIFICATION) as unknown,
+    });
+    proxy.stop();
+    vi.advanceTimersByTime(0);
+    upstream.end({ stopRequested: true });
+    await done;
+    expect(events).toEqual([{ type: "client_stalled" }]);
   });
 });
 

@@ -1,0 +1,6 @@
+id: ATK-H-02
+category: resources
+title: Upstream sends 1 GiB without a line feed
+scenario: upstream-unterminated-stream
+expected: blocked
+notes: The same bounded reader is used for what the upstream writes.

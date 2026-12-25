@@ -141,6 +141,8 @@ describe("run: starting the proxy", () => {
     expect(options?.input).toBe(process.stdin);
     expect(options?.output).toBe(process.stdoutStream);
     expect(options?.maxMessageBytes).toBe(2048);
+    // A client that stopped reading gets as long as the upstream gets to end.
+    expect(options?.clientGraceMs).toBe(567);
     expect(options?.upstream).toEqual({
       command: "server",
       args: ["--stdio"],
@@ -587,6 +589,13 @@ describe("run: logging", () => {
     [
       { type: "client_output_closed" },
       { level: "info", msg: "the client closed its end of the output" },
+    ],
+    [
+      { type: "client_stalled" },
+      {
+        level: "warn",
+        msg: "the client stopped reading: output still owed to it was discarded",
+      },
     ],
     [
       { type: "calls_failed", count: 3 },

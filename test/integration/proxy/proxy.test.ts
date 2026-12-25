@@ -733,6 +733,57 @@ describe("flow control", () => {
 });
 
 describe("ending", () => {
+  it("finishes when the upstream dies while a client that stopped reading holds its output", async () => {
+    const input = new PassThrough();
+    const stderr = new PassThrough();
+    stderr.resume();
+    // A client that is handed the first line and never takes it.
+    let writes = 0;
+    const output = new Writable({
+      highWaterMark: 1,
+      write() {
+        writes += 1;
+      },
+    });
+    const events: ProxyEvent[] = [];
+    const proxy = await startProxy({
+      input,
+      output,
+      maxMessageBytes: MAX_MESSAGE_BYTES,
+      clientGraceMs: GRACE_MS,
+      onEvent: (event) => events.push(event),
+      upstream: {
+        ...upstreamOptions({
+          onStart: Array.from({ length: 4 }, () => ({ type: "huge" as const, bytes: 64 * 1024 })),
+          onStdinEnd: "stay",
+        }),
+        stderr,
+      },
+    });
+    proxies.push(proxy);
+    const pid = proxy.pid ?? -1;
+    const deadline = Date.now() + WAIT_MS;
+    while (writes === 0) {
+      if (Date.now() > deadline) {
+        throw new Error("timed out waiting for the first line to reach the client");
+      }
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+
+    // Nobody asks the proxy to stop: the upstream just dies with output undelivered.
+    process.kill(pid, "SIGKILL");
+
+    const exit = await proxy.exited;
+    expect(exit).toMatchObject({
+      reason: "upstream_exited",
+      upstream: { code: null, signal: "SIGKILL", stopRequested: false },
+    });
+    expect(events.filter((event) => event.type === "client_stalled")).toHaveLength(1);
+    // The line the client never took is the only one it was ever handed.
+    expect(writes).toBe(1);
+    await gone(pid);
+  });
+
   it("PX-23 answers every pending tools/call with -32603 when the upstream exits", async () => {
     const gateway = await startGateway({ exitAfter: { messages: 4, code: 7 } });
     const { harness } = gateway;
