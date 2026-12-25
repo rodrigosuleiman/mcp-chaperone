@@ -605,6 +605,7 @@ describe("upstream: ending", () => {
       escalation: "none",
       producedOutput: false,
       failure: undefined,
+      abandoned: false,
     });
     expect(exitCodeFor(exit)).toBe(42);
     expect(isAlive(pid)).toBe(false);

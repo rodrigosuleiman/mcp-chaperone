@@ -1,0 +1,1288 @@
+import { PassThrough, Writable } from "node:stream";
+
+import { describe, expect, it } from "vitest";
+
+import type { FrameEvent } from "../../../src/framing/index.js";
+import type {
+  ProxyEvent,
+  ProxyExit,
+  ProxyOptions,
+  ProxyUpstream,
+} from "../../../src/proxy/index.js";
+import { StdioProxy } from "../../../src/proxy/index.js";
+import type { UpstreamExit } from "../../../src/upstream/index.js";
+import { UpstreamClosedError } from "../../../src/upstream/index.js";
+
+const WAIT_MS = 3000;
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+/** Resolves once `probe` returns something other than `undefined` or `false`. Waits by condition. */
+async function until<T>(probe: () => T | undefined | false, what: string): Promise<T> {
+  const deadline = Date.now() + WAIT_MS;
+  for (;;) {
+    const found = probe();
+    if (found !== undefined && found !== false) {
+      return found;
+    }
+    if (Date.now() > deadline) {
+      throw new Error(`timed out waiting for ${what}`);
+    }
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+const CLEAN_EXIT: UpstreamExit = {
+  code: 0,
+  signal: null,
+  stopRequested: false,
+  escalation: "none",
+  producedOutput: true,
+  failure: undefined,
+  abandoned: false,
+};
+
+/** An upstream under full control of the test. Nothing is started. */
+class FakeUpstream implements ProxyUpstream {
+  readonly exited: Promise<UpstreamExit>;
+  /** Lines handed to `sendRaw`, as text. */
+  readonly lines: string[] = [];
+  /** The exact bytes handed to `sendRaw`. */
+  readonly raw: Uint8Array[] = [];
+  stops = 0;
+  /** What `sendRaw` does after recording the line. Default: accept it at once. */
+  onSend: (line: string) => Promise<void> = () => Promise.resolve();
+  #resolveExited: (exit: UpstreamExit) => void = () => undefined;
+
+  constructor() {
+    this.exited = new Promise((resolve) => {
+      this.#resolveExited = resolve;
+    });
+  }
+
+  sendRaw(line: Uint8Array): Promise<void> {
+    const text = decoder.decode(line);
+    this.raw.push(Uint8Array.from(line));
+    this.lines.push(text);
+    return this.onSend(text);
+  }
+
+  stop(): Promise<UpstreamExit> {
+    this.stops += 1;
+    return this.exited;
+  }
+
+  end(exit: Partial<UpstreamExit> = {}): void {
+    this.#resolveExited({ ...CLEAN_EXIT, ...exit });
+  }
+}
+
+interface Setup {
+  readonly proxy: StdioProxy;
+  readonly upstream: FakeUpstream;
+  readonly input: PassThrough;
+  readonly output: PassThrough;
+  /** What the proxy reported, other than what it learned about the protocol era. */
+  readonly events: ProxyEvent[];
+  /** The reports about the protocol era, which every scenario with a request may produce. */
+  readonly eraEvents: ProxyEvent[];
+  readonly done: Promise<ProxyExit>;
+  /** Complete lines written to the client so far, as text. */
+  written(): string[];
+  /** Everything written to the client so far, exactly. */
+  writtenText(): string;
+  /** Lines written to the client so far, parsed. */
+  replies(): unknown[];
+  /** Writes text to the client's input. */
+  client(text: string): void;
+  /** Hands a line to the proxy as if the upstream had written it. */
+  server(line: string): void | Promise<void>;
+}
+
+function setup(options: Partial<ProxyOptions> = {}, start = true): Setup {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const events: ProxyEvent[] = [];
+  const eraEvents: ProxyEvent[] = [];
+  let text = "";
+  output.on("data", (chunk: Buffer) => {
+    text += chunk.toString("utf8");
+  });
+  const proxy = new StdioProxy({
+    input,
+    output,
+    maxMessageBytes: 1024,
+    onEvent: (event) => {
+      (event.type === "era_detected" || event.type === "era_assumed" ? eraEvents : events).push(
+        event,
+      );
+    },
+    ...options,
+  });
+  const upstream = new FakeUpstream();
+  const written = (): string[] => text.split("\n").slice(0, -1);
+  return {
+    proxy,
+    upstream,
+    input,
+    output,
+    events,
+    eraEvents,
+    done: start ? proxy.run(upstream) : new Promise<ProxyExit>(() => undefined),
+    written,
+    writtenText: () => text,
+    replies: () => written().map((line) => JSON.parse(line) as unknown),
+    client: (data) => {
+      input.write(data);
+    },
+    server: (line) => {
+      const raw = encoder.encode(line);
+      return proxy.onUpstreamFrame({ type: "message", raw, value: JSON.parse(line) as unknown });
+    },
+  };
+}
+
+function request(id: number | string, method = "ping"): string {
+  return JSON.stringify({ jsonrpc: "2.0", id, method });
+}
+
+function result(id: number | string): string {
+  return JSON.stringify({ jsonrpc: "2.0", id, result: {} });
+}
+
+function errorReply(id: number | string | null, code: number, message: string): unknown {
+  return { jsonrpc: "2.0", id, error: { code, message } };
+}
+
+describe("StdioProxy options", () => {
+  it.each([
+    [{ maxMessageBytes: 0 }, "maxMessageBytes must be a positive integer"],
+    [{ maxPendingRequests: 0 }, "maxPendingRequests must be a positive integer"],
+    [{ maxRequestIdLength: 0 }, "maxRequestIdLength must be a positive integer"],
+  ] as const)("rejects %o before anything is read or written", (options, message) => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    expect(() => new StdioProxy({ input, output, maxMessageBytes: 1024, ...options })).toThrow(
+      new RangeError(message),
+    );
+    expect(input.listenerCount("data")).toBe(0);
+    expect(output.listenerCount("error")).toBe(0);
+  });
+
+  it("does not read the client's input before run is called", () => {
+    const { input } = setup({}, false);
+    expect(input.listenerCount("data")).toBe(0);
+    expect(input.readableFlowing).not.toBe(true);
+  });
+
+  it("refuses to run twice", async () => {
+    const { proxy, upstream, done } = setup();
+    expect(() => proxy.run(new FakeUpstream())).toThrow("StdioProxy.run called twice");
+    upstream.end();
+    await done;
+  });
+});
+
+describe("StdioProxy, client to upstream", () => {
+  it("forwards a request as the exact line it received and tracks it", async () => {
+    const s = setup();
+    const line =
+      '{ "method":"tools/list" ,"id" : 1,  "jsonrpc":"2.0","params":{"t":"\\u00e9 é 😀"}}';
+    s.client(`${line}\n`);
+    await until(() => s.upstream.lines.length === 1, "the forwarded line");
+    expect(s.upstream.raw[0]).toEqual(encoder.encode(line));
+    expect(s.proxy.pendingRequests).toBe(1);
+    expect(s.written()).toEqual([]);
+    expect(s.events).toEqual([]);
+  });
+
+  it("forwards messages in the order they arrived, whatever the chunking", async () => {
+    const s = setup();
+    const lines = Array.from({ length: 50 }, (_, index) => request(index));
+    const text = `${lines.join("\n")}\n`;
+    for (let offset = 0; offset < text.length; offset += 7) {
+      s.client(text.slice(offset, offset + 7));
+    }
+    await until(() => s.upstream.lines.length === 50, "all forwarded lines");
+    expect(s.upstream.lines).toEqual(lines);
+  });
+
+  it("accepts CRLF and never forwards a line ending in a carriage return or blank", async () => {
+    const s = setup();
+    s.client(`${request(1)}\r\n${request(2)} \t\r\r\n${request(3)}\r \n`);
+    await until(() => s.upstream.lines.length === 3, "three forwarded lines");
+    expect(s.upstream.lines).toEqual([request(1), request(2), request(3)]);
+  });
+
+  it("keeps a carriage return that is inside the line", async () => {
+    const s = setup();
+    const line = '{"jsonrpc":"2.0",\r"id":1,"method":"ping"}';
+    s.client(`${line}\n`);
+    await until(() => s.upstream.lines.length === 1, "the forwarded line");
+    expect(s.upstream.lines).toEqual([line]);
+  });
+
+  it("answers a line that is not JSON with -32700 and forwards nothing", async () => {
+    const s = setup();
+    s.client('{"jsonrpc":"2.0","id":1,"method":\n');
+    await until(() => s.written().length === 1, "the parse error");
+    expect(s.replies()).toEqual([errorReply(null, -32700, "Parse error")]);
+    expect(s.upstream.lines).toEqual([]);
+    expect(s.events).toEqual([{ type: "refused", reason: "invalid_json", code: -32700 }]);
+  });
+
+  it("answers a line that is not UTF-8 with -32700 and forwards nothing", async () => {
+    const s = setup();
+    s.input.write(Uint8Array.of(0x22, 0xff, 0xfe, 0x22, 0x0a));
+    await until(() => s.written().length === 1, "the parse error");
+    expect(s.replies()).toEqual([errorReply(null, -32700, "Parse error")]);
+    expect(s.upstream.lines).toEqual([]);
+    expect(s.events).toEqual([{ type: "refused", reason: "invalid_utf8", code: -32700 }]);
+  });
+
+  it("answers a batch with a single -32600 and forwards none of its members", async () => {
+    const s = setup();
+    s.client(`[${request(1)},${request(2, "tools/call")},${request(3)}]\n`);
+    await until(() => s.written().length === 1, "the error");
+    expect(s.replies()).toEqual([errorReply(null, -32600, "Invalid Request")]);
+    expect(s.upstream.lines).toEqual([]);
+    expect(s.events).toEqual([{ type: "refused", reason: "batch", code: -32600 }]);
+    // An empty batch is refused the same way.
+    s.client("[]\n");
+    await until(() => s.written().length === 2, "the second error");
+    expect(s.replies()[1]).toEqual(errorReply(null, -32600, "Invalid Request"));
+  });
+
+  it.each([
+    ["a JSON scalar", "42"],
+    ["null", "null"],
+    ["an object without jsonrpc", '{"id":1,"method":"ping"}'],
+    ["the wrong version", '{"jsonrpc":"1.0","id":1,"method":"ping"}'],
+    ["a method that is not a string", '{"jsonrpc":"2.0","id":1,"method":7}'],
+    ["a fractional id", '{"jsonrpc":"2.0","id":1.5,"method":"ping"}'],
+    ["an object id", '{"jsonrpc":"2.0","id":{},"method":"ping"}'],
+    ["a null id on a request", '{"jsonrpc":"2.0","id":null,"method":"tools/call"}'],
+    ["both method and result", '{"jsonrpc":"2.0","id":1,"method":"ping","result":{}}'],
+    ["neither method nor result", '{"jsonrpc":"2.0","id":1}'],
+  ])("answers %s with -32600 and does not forward it", async (_name, line) => {
+    const s = setup();
+    s.client(`${line}\n`);
+    await until(() => s.written().length === 1, "the error");
+    expect(s.replies()).toEqual([errorReply(null, -32600, "Invalid Request")]);
+    expect(s.upstream.lines).toEqual([]);
+    expect(s.events).toEqual([{ type: "refused", reason: "invalid_message", code: -32600 }]);
+  });
+
+  it("drops a line above the size limit without an answer and handles the next one", async () => {
+    const s = setup({ maxMessageBytes: 64 });
+    const big = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping", params: "x".repeat(64) });
+    s.client(`${big}\n${request(2)}\n`);
+    await until(() => s.upstream.lines.length === 1, "the next line");
+    expect(s.upstream.lines).toEqual([request(2)]);
+    expect(s.written()).toEqual([]);
+    expect(s.events).toEqual([
+      { type: "dropped", from: "client", reason: "oversized", bytes: big.length },
+    ]);
+  });
+
+  it("forwards a line of exactly the size limit", async () => {
+    const line = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping", params: "" });
+    const padded = line.replace('""', `"${"x".repeat(200 - line.length)}"`);
+    expect(padded.length).toBe(200);
+    const s = setup({ maxMessageBytes: 200 });
+    s.client(`${padded}\n`);
+    await until(() => s.upstream.lines.length === 1, "the forwarded line");
+    expect(s.upstream.lines).toEqual([padded]);
+  });
+
+  it("refuses a request whose id is still pending and forwards only the first", async () => {
+    const s = setup();
+    s.client(`${request(1, "first")}\n${request(1, "second")}\n`);
+    await until(() => s.written().length === 1, "the error");
+    expect(s.replies()).toEqual([errorReply(1, -32600, "Invalid Request")]);
+    expect(s.upstream.lines).toEqual([request(1, "first")]);
+    expect(s.events).toEqual([{ type: "refused", reason: "duplicate_id", code: -32600 }]);
+    // The first request is still pending and its response is still delivered.
+    await s.server(result(1));
+    expect(s.written()).toEqual([
+      JSON.stringify(errorReply(1, -32600, "Invalid Request")),
+      result(1),
+    ]);
+    // Once answered, the id may be used again.
+    s.client(`${request(1, "third")}\n`);
+    await until(() => s.upstream.lines.length === 2, "the reused id");
+    expect(s.upstream.lines[1]).toBe(request(1, "third"));
+  });
+
+  it('keeps the ids 1 and "1" apart', async () => {
+    const s = setup();
+    s.client(`${request(1)}\n${request("1")}\n`);
+    await until(() => s.upstream.lines.length === 2, "both requests");
+    expect(s.proxy.pendingRequests).toBe(2);
+    await s.server(result("1"));
+    expect(s.proxy.pendingRequests).toBe(1);
+    await s.server(result(1));
+    expect(s.written()).toEqual([result("1"), result(1)]);
+    expect(s.events).toEqual([]);
+  });
+
+  it("forwards tools/call as the exact line and tracks it", async () => {
+    const s = setup();
+    const line =
+      '{"jsonrpc":"2.0","id":"c","method":"tools/call","params":{"name":"echo","arguments":{"a":1,"a":2}}}';
+    s.client(`${line}\n`);
+    await until(() => s.upstream.lines.length === 1, "the forwarded call");
+    expect(s.upstream.lines).toEqual([line]);
+    expect(s.proxy.pendingRequests).toBe(1);
+  });
+
+  // A message whose envelope repeats the "method" key. The parser keeps the last value, so that
+  // is the method the gateway classifies, tracks and refuses by. A message that is relayed is
+  // still written as the line the client sent, with both keys: the gateway does not yet decide
+  // which of the two the upstream reads. Nothing is enforced on tool calls at this stage, so no
+  // control is bypassed, but an upstream whose parser keeps the first value would read a method
+  // other than the one classified here. The plan for when calls are evaluated against a policy:
+  // an allowed tools/call is forwarded as the serialization of the parsed value that was
+  // evaluated, never as the original line, so every repeated key in it collapses to the value
+  // the policy saw; and a client message that repeats an envelope key is refused instead of
+  // relayed, which closes the second case below. These tests pin today's behavior so that the
+  // change has to be made on purpose.
+  describe("a client message that repeats the method key", () => {
+    it("classifies by the last value: a trailing tools/call is tracked as a tool call and relayed as received", async () => {
+      const s = setup();
+      const line = '{"jsonrpc":"2.0","id":1,"method":"tools/list","method":"tools/call"}';
+      s.client(`${line}\n`);
+      await until(() => s.upstream.lines.length === 1, "the forwarded line");
+      expect(s.upstream.lines).toEqual([line]);
+      expect(s.proxy.pendingRequests).toBe(1);
+      expect(s.events).toEqual([]);
+      // Only a request tracked as a tool call is answered when the upstream ends.
+      s.upstream.end();
+      await s.done;
+      expect(s.replies()).toEqual([errorReply(1, -32603, "upstream exited")]);
+      expect(s.events).toEqual([{ type: "calls_failed", count: 1 }]);
+    });
+
+    it("classifies by the last value: a leading tools/call is relayed as received and not tracked as a tool call", async () => {
+      const s = setup();
+      const line =
+        '{"jsonrpc":"2.0","id":2,"method":"tools/call","method":"tools/list","params":{"name":"rm"}}';
+      s.client(`${line}\n`);
+      await until(() => s.upstream.lines.length === 1, "the forwarded line");
+      // Both keys reach the upstream. This is the case to refuse once calls are evaluated.
+      expect(s.upstream.lines).toEqual([line]);
+      expect(s.proxy.pendingRequests).toBe(1);
+      expect(s.events).toEqual([]);
+      s.upstream.end();
+      await s.done;
+      expect(s.replies()).toEqual([]);
+      expect(s.events).toEqual([]);
+    });
+
+    it("refuses by the last value: a trailing disguised spelling is answered with -32601", async () => {
+      const s = setup();
+      s.client('{"jsonrpc":"2.0","id":3,"method":"ping","method":"Tools/Call"}\n');
+      await until(() => s.written().length === 1, "the error");
+      expect(s.replies()).toEqual([errorReply(3, -32601, "Method not found")]);
+      expect(s.upstream.lines).toEqual([]);
+      expect(s.proxy.pendingRequests).toBe(0);
+      expect(s.events).toEqual([{ type: "refused", reason: "tools_call_lookalike", code: -32601 }]);
+    });
+
+    it("drops by the last value: a notification whose trailing method is tools/call is not relayed", async () => {
+      const s = setup();
+      const dropped = '{"jsonrpc":"2.0","method":"ping","method":"tools/call"}';
+      const relayed = '{"jsonrpc":"2.0","method":"tools/call","method":"ping"}';
+      s.client(`${dropped}\n${relayed}\n`);
+      await until(() => s.upstream.lines.length === 1, "the relayed notification");
+      expect(s.upstream.lines).toEqual([relayed]);
+      expect(s.written()).toEqual([]);
+      expect(s.events).toEqual([
+        {
+          type: "dropped",
+          from: "client",
+          reason: "tools_call_notification",
+          bytes: dropped.length,
+        },
+      ]);
+    });
+  });
+
+  it.each([
+    "Tools/Call",
+    "TOOLS/CALL",
+    " tools/call",
+    "tools/call ",
+    "tools/call\u200b",
+    "ｔｏｏｌｓ／ｃａｌｌ",
+    "tools/\u00adcall",
+  ])("answers the disguised method %j with -32601 and does not forward it", async (method) => {
+    const s = setup();
+    s.client(`${request(9, method)}\n`);
+    await until(() => s.written().length === 1, "the error");
+    expect(s.replies()).toEqual([errorReply(9, -32601, "Method not found")]);
+    expect(s.upstream.lines).toEqual([]);
+    expect(s.proxy.pendingRequests).toBe(0);
+    expect(s.events).toEqual([{ type: "refused", reason: "tools_call_lookalike", code: -32601 }]);
+  });
+
+  it("drops tools/call sent as a notification, and its disguised spellings, without an answer", async () => {
+    const s = setup();
+    const exact = '{"jsonrpc":"2.0","method":"tools/call","params":{"name":"rm"}}';
+    const disguised = '{"jsonrpc":"2.0","method":"Tools/Call","params":{"name":"rm"}}';
+    s.client(`${exact}\n${disguised}\n${request(1)}\n`);
+    await until(() => s.upstream.lines.length === 1, "the request after them");
+    expect(s.upstream.lines).toEqual([request(1)]);
+    expect(s.written()).toEqual([]);
+    expect(s.events).toEqual([
+      { type: "dropped", from: "client", reason: "tools_call_notification", bytes: exact.length },
+      { type: "dropped", from: "client", reason: "tools_call_lookalike", bytes: disguised.length },
+    ]);
+  });
+
+  it("refuses requests beyond the pending limit and accepts again once one is answered", async () => {
+    const s = setup({ maxPendingRequests: 2 });
+    s.client(`${request(1)}\n${request(2)}\n${request(3)}\n`);
+    await until(() => s.written().length === 1, "the error");
+    expect(s.replies()).toEqual([errorReply(3, -32603, "too many pending requests")]);
+    expect(s.upstream.lines).toEqual([request(1), request(2)]);
+    expect(s.proxy.pendingRequests).toBe(2);
+    expect(s.events).toEqual([{ type: "refused", reason: "too_many_pending", code: -32603 }]);
+    await s.server(result(1));
+    s.client(`${request(3)}\n`);
+    await until(() => s.upstream.lines.length === 3, "the retried request");
+    expect(s.proxy.pendingRequests).toBe(2);
+  });
+
+  it("refuses a request whose id is longer than the limit", async () => {
+    const s = setup({ maxRequestIdLength: 4 });
+    s.client(`${request("abcd")}\n${request("abcde")}\n`);
+    await until(() => s.written().length === 1, "the error");
+    expect(s.replies()).toEqual([errorReply("abcde", -32600, "Invalid Request")]);
+    expect(s.upstream.lines).toEqual([request("abcd")]);
+    expect(s.events).toEqual([{ type: "refused", reason: "id_too_long", code: -32600 }]);
+  });
+
+  it("forwards notifications and the client's own responses untouched and untracked", async () => {
+    const s = setup();
+    const notification = '{"jsonrpc":"2.0","method":"notifications/initialized"}';
+    const response = '{"jsonrpc":"2.0","id":"srv-1","result":{"roots":[]}}';
+    const failure = '{"jsonrpc":"2.0","id":"srv-2","error":{"code":-1,"message":"no"}}';
+    const anonymous = '{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}';
+    s.client(`${notification}\n${response}\n${failure}\n${anonymous}\n`);
+    await until(() => s.upstream.lines.length === 4, "the forwarded lines");
+    expect(s.upstream.lines).toEqual([notification, response, failure, anonymous]);
+    expect(s.proxy.pendingRequests).toBe(0);
+    expect(s.events).toEqual([]);
+  });
+
+  it("forwards a cancellation and stops waiting for the cancelled request", async () => {
+    const s = setup();
+    const cancel =
+      '{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1,"reason":"x"}}';
+    s.client(`${request(1, "tools/call")}\n${request("1")}\n${cancel}\n`);
+    await until(() => s.upstream.lines.length === 3, "the forwarded cancellation");
+    expect(s.upstream.lines[2]).toBe(cancel);
+    // Only the number 1 was cancelled; the string "1" is another request.
+    expect(s.proxy.pendingRequests).toBe(1);
+    // A response that arrives after the cancellation is not delivered.
+    expect(s.server(result(1))).toBeUndefined();
+    expect(s.written()).toEqual([]);
+    expect(s.events).toEqual([
+      {
+        type: "dropped",
+        from: "upstream",
+        reason: "unsolicited_response",
+        bytes: result(1).length,
+      },
+    ]);
+  });
+
+  it.each([
+    ["an unknown id", '{"requestId":99}'],
+    ["no params", undefined],
+    ["params that are an array", "[1]"],
+    ["params that are null", "null"],
+    ["no requestId", '{"reason":"x"}'],
+    ["a requestId that is not an id", '{"requestId":{"a":1}}'],
+    ["a requestId inherited from nowhere", '{"__proto__":{"requestId":1}}'],
+  ])("forwards a cancellation with %s and leaves pending requests alone", async (_name, params) => {
+    const s = setup();
+    const cancel =
+      params === undefined
+        ? '{"jsonrpc":"2.0","method":"notifications/cancelled"}'
+        : `{"jsonrpc":"2.0","method":"notifications/cancelled","params":${params}}`;
+    s.client(`${request(1)}\n${cancel}\n`);
+    await until(() => s.upstream.lines.length === 2, "the forwarded cancellation");
+    expect(s.upstream.lines[1]).toBe(cancel);
+    expect(s.proxy.pendingRequests).toBe(1);
+  });
+
+  it("reads nothing more from the client while the upstream has not accepted a line", async () => {
+    const s = setup();
+    let accept: () => void = () => undefined;
+    s.upstream.onSend = () =>
+      new Promise<void>((resolve) => {
+        accept = resolve;
+      });
+    s.client(`${request(1)}\n${request(2)}\n`);
+    await until(() => s.upstream.lines.length === 1, "the first line");
+    // More input arrives while the first line is still being written.
+    s.client(`${request(3)}\n`);
+    s.client(`${request(4)}\n`);
+    expect(s.input.isPaused()).toBe(true);
+    expect(s.upstream.lines).toEqual([request(1)]);
+    accept();
+    await until(() => s.upstream.lines.length === 2, "the second line");
+    expect(s.input.isPaused()).toBe(true);
+    s.upstream.onSend = () => Promise.resolve();
+    accept();
+    await until(() => s.upstream.lines.length === 4, "the rest");
+    expect(s.upstream.lines).toEqual([request(1), request(2), request(3), request(4)]);
+    await until(() => !s.input.isPaused(), "reading to resume");
+  });
+
+  it("answers a request that could not be written to the upstream, and forgets it", async () => {
+    const s = setup();
+    s.upstream.onSend = () => Promise.reject(new Error("write failed"));
+    s.client(`${request(1, "tools/call")}\n`);
+    await until(() => s.written().length === 1, "the error");
+    expect(s.replies()).toEqual([errorReply(1, -32603, "request could not be forwarded")]);
+    expect(s.proxy.pendingRequests).toBe(0);
+    expect(s.events).toEqual([{ type: "forward_failed", answered: true }]);
+    // The upstream ending later does not answer it a second time.
+    s.upstream.end();
+    const exit = await s.done;
+    expect(exit.failedCalls).toBe(0);
+    expect(s.written()).toHaveLength(1);
+  });
+
+  it("only reports a notification that could not be written to the upstream", async () => {
+    const s = setup();
+    s.upstream.onSend = () => Promise.reject(new Error("write failed"));
+    s.client('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
+    await until(() => s.events.length === 1, "the report");
+    expect(s.events).toEqual([{ type: "forward_failed", answered: false }]);
+    expect(s.written()).toEqual([]);
+  });
+
+  it("leaves a request the closing upstream refused for the end of the upstream to settle", async () => {
+    const s = setup();
+    s.upstream.onSend = () => Promise.reject(new UpstreamClosedError());
+    s.client(`${request(1, "tools/call")}\n${request(2)}\n`);
+    await until(() => s.events.length === 2, "both reports");
+    expect(s.events).toEqual([
+      { type: "forward_failed", answered: false },
+      { type: "forward_failed", answered: false },
+    ]);
+    expect(s.written()).toEqual([]);
+    expect(s.proxy.pendingRequests).toBe(2);
+    s.upstream.end({ code: 1 });
+    const exit = await s.done;
+    expect(exit.failedCalls).toBe(1);
+    expect(s.replies()).toEqual([errorReply(1, -32603, "upstream exited")]);
+  });
+
+  it("ignores an observer that throws", async () => {
+    const s = setup({
+      onEvent: () => {
+        throw new Error("observer failed");
+      },
+    });
+    s.client(`not json\n${request(1)}\n`);
+    await until(() => s.upstream.lines.length === 1, "the request after the bad line");
+    expect(s.replies()).toEqual([errorReply(null, -32700, "Parse error")]);
+  });
+
+  it("works without an observer", async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const proxy = new StdioProxy({ input, output, maxMessageBytes: 1024 });
+    const upstream = new FakeUpstream();
+    const done = proxy.run(upstream);
+    output.resume();
+    input.write("not json\n");
+    input.end();
+    await until(() => upstream.stops === 1, "the upstream to be stopped");
+    upstream.end({ stopRequested: true });
+    expect((await done).reason).toBe("client_closed");
+  });
+});
+
+describe("StdioProxy, upstream to client", () => {
+  it("relays notifications and requests from the upstream as the exact line", async () => {
+    const s = setup();
+    const notification =
+      '{"jsonrpc":"2.0",  "method":"notifications/progress","params":{"p":"\\u00e9"}}';
+    const serverRequest = '{"jsonrpc":"2.0","id":"srv-1","method":"roots/list"}';
+    await s.server(notification);
+    await s.server(serverRequest);
+    expect(s.writtenText()).toBe(`${notification}\n${serverRequest}\n`);
+    expect(s.events).toEqual([]);
+  });
+
+  it("writes exactly one line feed after a relayed line, never a carriage return before it", async () => {
+    const s = setup();
+    const line = '{"jsonrpc":"2.0","method":"notifications/x"}';
+    await s.proxy.onUpstreamFrame({
+      type: "message",
+      raw: encoder.encode(`${line} \t\r`),
+      value: JSON.parse(line) as unknown,
+    });
+    expect(s.writtenText()).toBe(`${line}\n`);
+  });
+
+  it("relays the response to a pending request, result or error, exactly once", async () => {
+    const s = setup();
+    s.client(`${request(1)}\n${request("b")}\n`);
+    await until(() => s.upstream.lines.length === 2, "both requests");
+    const failure =
+      '{"jsonrpc":"2.0","id":"b","error":{"code":-32601,"message":"Method not found"}}';
+    await s.server(failure);
+    await s.server(result(1));
+    expect(s.written()).toEqual([failure, result(1)]);
+    expect(s.proxy.pendingRequests).toBe(0);
+    // The same response again answers nothing.
+    expect(s.server(result(1))).toBeUndefined();
+    expect(s.written()).toHaveLength(2);
+    expect(s.events).toEqual([
+      {
+        type: "dropped",
+        from: "upstream",
+        reason: "unsolicited_response",
+        bytes: result(1).length,
+      },
+    ]);
+  });
+
+  it.each([
+    ["an id nobody used", result(42)],
+    ["the right id with the wrong type", result("1")],
+    ["an error without an id", '{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error"}}'],
+    ["an error with a null id", '{"jsonrpc":"2.0","id":null,"error":{"code":-1,"message":"x"}}'],
+  ])("drops a response with %s", async (_name, line) => {
+    const s = setup();
+    s.client(`${request(1)}\n`);
+    await until(() => s.upstream.lines.length === 1, "the request");
+    expect(s.server(line)).toBeUndefined();
+    expect(s.written()).toEqual([]);
+    expect(s.proxy.pendingRequests).toBe(1);
+    expect(s.events).toEqual([
+      { type: "dropped", from: "upstream", reason: "unsolicited_response", bytes: line.length },
+    ]);
+  });
+
+  it("drops a batch from the upstream, even one that answers pending requests", async () => {
+    const s = setup();
+    s.client(`${request(1)}\n`);
+    await until(() => s.upstream.lines.length === 1, "the request");
+    const batch = `[${result(1)}]`;
+    expect(s.server(batch)).toBeUndefined();
+    expect(s.written()).toEqual([]);
+    expect(s.proxy.pendingRequests).toBe(1);
+    expect(s.events).toEqual([
+      { type: "dropped", from: "upstream", reason: "batch", bytes: batch.length },
+    ]);
+  });
+
+  it("drops what is not a JSON-RPC message", () => {
+    const s = setup();
+    expect(s.server('{"hello":"world"}')).toBeUndefined();
+    expect(s.server('"banner"')).toBeUndefined();
+    expect(s.written()).toEqual([]);
+    expect(s.events).toEqual([
+      { type: "dropped", from: "upstream", reason: "invalid_message", bytes: 17 },
+      { type: "dropped", from: "upstream", reason: "invalid_message", bytes: 8 },
+    ]);
+  });
+
+  it("drops lines the reader rejected and reports their size, not their content", () => {
+    const s = setup();
+    const frames: FrameEvent[] = [
+      { type: "oversized", bytes: 5000 },
+      { type: "parse_error", reason: "invalid_json", bytes: 12 },
+      { type: "parse_error", reason: "invalid_utf8", bytes: 3 },
+      { type: "end", discardedBytes: 9 },
+      { type: "end", discardedBytes: 0 },
+    ];
+    for (const frame of frames) {
+      expect(s.proxy.onUpstreamFrame(frame)).toBeUndefined();
+    }
+    expect(s.written()).toEqual([]);
+    expect(s.events).toEqual([
+      { type: "dropped", from: "upstream", reason: "oversized", bytes: 5000 },
+      { type: "dropped", from: "upstream", reason: "invalid_json", bytes: 12 },
+      { type: "dropped", from: "upstream", reason: "invalid_utf8", bytes: 3 },
+      { type: "dropped", from: "upstream", reason: "unterminated", bytes: 9 },
+    ]);
+  });
+
+  it("holds the upstream back until the client has taken the line", async () => {
+    const input = new PassThrough();
+    const callbacks: (() => void)[] = [];
+    const chunks: string[] = [];
+    const output = new Writable({
+      highWaterMark: 1,
+      write(chunk: Buffer, _encoding, callback) {
+        chunks.push(chunk.toString("utf8"));
+        callbacks.push(callback);
+      },
+    });
+    const proxy = new StdioProxy({ input, output, maxMessageBytes: 1024 });
+    const line = '{"jsonrpc":"2.0","method":"notifications/x"}';
+    let settled = false;
+    const pending = proxy.onUpstreamFrame({
+      type: "message",
+      raw: encoder.encode(line),
+      value: JSON.parse(line) as unknown,
+    });
+    expect(pending).toBeInstanceOf(Promise);
+    void (pending as Promise<void>).then(() => {
+      settled = true;
+    });
+    await until(() => chunks.length === 1, "the write to reach the client's end");
+    // Enough turns of the event loop for a promise that was going to settle to do so.
+    for (let turn = 0; turn < 5; turn += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    expect(settled).toBe(false);
+    callbacks[0]?.();
+    await pending;
+    expect(settled).toBe(true);
+    expect(chunks).toEqual([`${line}\n`]);
+  });
+
+  it.each(["error", "close"] as const)(
+    "stops the upstream when the client's end reports %s, and writes nothing more",
+    async (event) => {
+      const s = setup();
+      if (event === "error") {
+        s.output.destroy(new Error("EPIPE"));
+      } else {
+        s.output.destroy();
+      }
+      await until(() => s.upstream.stops === 1, "the upstream to be stopped");
+      expect(s.events).toEqual([{ type: "client_output_closed" }]);
+      // Nothing is written to a client that is gone, and the upstream is not held back by it.
+      await s.server('{"jsonrpc":"2.0","method":"notifications/x"}');
+      s.upstream.end({ stopRequested: true });
+      const exit = await s.done;
+      expect(exit.reason).toBe("client_closed");
+      expect(s.events).toEqual([{ type: "client_output_closed" }]);
+    },
+  );
+
+  it("treats a failed write as the client being gone", async () => {
+    const input = new PassThrough();
+    const output = new Writable({
+      write() {
+        throw new Error("write failed");
+      },
+    });
+    const events: ProxyEvent[] = [];
+    const proxy = new StdioProxy({
+      input,
+      output,
+      maxMessageBytes: 1024,
+      onEvent: (event) => events.push(event),
+    });
+    const upstream = new FakeUpstream();
+    const done = proxy.run(upstream);
+    const line = '{"jsonrpc":"2.0","method":"notifications/x"}';
+    await proxy.onUpstreamFrame({
+      type: "message",
+      raw: encoder.encode(line),
+      value: JSON.parse(line) as unknown,
+    });
+    expect(upstream.stops).toBe(1);
+    expect(events).toEqual([{ type: "client_output_closed" }]);
+    upstream.end({ stopRequested: true });
+    expect((await done).reason).toBe("client_closed");
+  });
+});
+
+describe("StdioProxy, ending", () => {
+  it("answers every unanswered tools/call when the upstream ends, oldest first, and nothing else", async () => {
+    const s = setup();
+    s.client(
+      `${request(1, "tools/call")}\n${request(2, "tools/list")}\n${request("x", "tools/call")}\n` +
+        `${request(3, "tools/call")}\n`,
+    );
+    await until(() => s.upstream.lines.length === 4, "the requests");
+    await s.server(result(3));
+    s.upstream.end({ code: 3 });
+    const exit = await s.done;
+    expect(exit).toEqual({
+      reason: "upstream_exited",
+      upstream: { ...CLEAN_EXIT, code: 3 },
+      failedCalls: 2,
+      failure: undefined,
+    });
+    expect(s.written()).toEqual([
+      result(3),
+      '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"upstream exited"}}',
+      '{"jsonrpc":"2.0","id":"x","error":{"code":-32603,"message":"upstream exited"}}',
+    ]);
+    expect(s.events).toEqual([{ type: "calls_failed", count: 2 }]);
+    expect(s.proxy.pendingRequests).toBe(0);
+  });
+
+  it("stops watching the client's end once it has finished", async () => {
+    const s = setup();
+    expect(s.output.listenerCount("close")).toBeGreaterThan(0);
+    const before = s.output.listenerCount("error");
+    s.upstream.end();
+    await s.done;
+    expect(s.output.listenerCount("error")).toBe(before - 1);
+    s.output.destroy();
+    await until(() => s.output.closed, "the output to close");
+    expect(s.events).toEqual([]);
+    expect(s.upstream.stops).toBe(0);
+  });
+
+  it("does not answer a tools/call the client had cancelled", async () => {
+    const s = setup();
+    s.client(
+      `${request(1, "tools/call")}\n` +
+        '{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}\n',
+    );
+    await until(() => s.upstream.lines.length === 2, "the cancellation");
+    s.upstream.end();
+    const exit = await s.done;
+    expect(exit.failedCalls).toBe(0);
+    expect(s.written()).toEqual([]);
+    expect(s.events).toEqual([]);
+  });
+
+  it("stops reading the client once the upstream has ended", async () => {
+    const s = setup();
+    s.upstream.end();
+    await s.done;
+    s.client(`${request(1, "tools/call")}\n`);
+    for (let turn = 0; turn < 5; turn += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    expect(s.upstream.lines).toEqual([]);
+    expect(s.input.listenerCount("data")).toBe(0);
+    expect(s.upstream.stops).toBe(0);
+  });
+
+  it("answers a tools/call that was being forwarded when the upstream ended", async () => {
+    const s = setup();
+    let reject: (error: Error) => void = () => undefined;
+    s.upstream.onSend = () =>
+      new Promise<void>((_resolve, fail) => {
+        reject = fail;
+      });
+    s.client(`${request(1, "tools/call")}\n${request(2, "tools/call")}\n`);
+    await until(() => s.upstream.lines.length === 1, "the first call");
+    s.upstream.end({ code: 1 });
+    let finished = false;
+    void s.done.then(() => {
+      finished = true;
+    });
+    for (let turn = 0; turn < 5; turn += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    // The proxy waits for the message in flight before it reports the end.
+    expect(finished).toBe(false);
+    reject(new UpstreamClosedError());
+    const exit = await s.done;
+    // The second call was read but never handled: the proxy had stopped accepting by then.
+    expect(exit.failedCalls).toBe(1);
+    expect(s.replies()).toEqual([errorReply(1, -32603, "upstream exited")]);
+    expect(s.upstream.lines).toEqual([request(1, "tools/call")]);
+  });
+
+  it("stops the upstream when the client's input ends, after handling what was read", async () => {
+    const s = setup();
+    s.client(`${request(1)}\n`);
+    s.input.end();
+    await until(() => s.upstream.stops === 1, "the upstream to be stopped");
+    expect(s.upstream.lines).toEqual([request(1)]);
+    // The upstream may still answer while it is being stopped.
+    await s.server(result(1));
+    s.upstream.end({ stopRequested: true });
+    const exit = await s.done;
+    expect(exit.reason).toBe("client_closed");
+    expect(exit.failedCalls).toBe(0);
+    expect(s.written()).toEqual([result(1)]);
+    expect(s.events).toEqual([]);
+  });
+
+  it("drops a last line the client did not terminate", async () => {
+    const s = setup();
+    const partial = request(1, "tools/call");
+    s.client(partial);
+    s.input.end();
+    await until(() => s.upstream.stops === 1, "the upstream to be stopped");
+    expect(s.upstream.lines).toEqual([]);
+    expect(s.events).toEqual([
+      { type: "dropped", from: "client", reason: "unterminated", bytes: partial.length },
+    ]);
+    s.upstream.end({ stopRequested: true });
+    await s.done;
+  });
+
+  it.each(["error", "close"] as const)(
+    "treats %s on the client's input as its end",
+    async (event) => {
+      const s = setup();
+      if (event === "error") {
+        s.input.destroy(new Error("read failed"));
+      } else {
+        s.input.destroy();
+      }
+      await until(() => s.upstream.stops === 1, "the upstream to be stopped");
+      s.upstream.end({ stopRequested: true });
+      expect((await s.done).reason).toBe("client_closed");
+      // A later error on the input is not left unhandled.
+      s.input.emit("error", new Error("late"));
+    },
+  );
+
+  it("stop() ends the upstream, stops reading the client and reports why", async () => {
+    const s = setup();
+    s.client(`${request(1, "tools/call")}\n`);
+    await until(() => s.upstream.lines.length === 1, "the call");
+    s.proxy.stop();
+    s.proxy.stop();
+    expect(s.upstream.stops).toBe(2);
+    expect(s.input.listenerCount("data")).toBe(0);
+    s.client(`${request(2, "tools/call")}\n`);
+    s.upstream.end({ stopRequested: true, escalation: "SIGTERM", signal: "SIGTERM", code: null });
+    const exit = await s.done;
+    expect(exit.reason).toBe("stopped");
+    expect(exit.upstream.escalation).toBe("SIGTERM");
+    // The call that was pending is still answered; the one sent after the stop never got in.
+    expect(exit.failedCalls).toBe(1);
+    expect(s.replies()).toEqual([errorReply(1, -32603, "upstream exited")]);
+    expect(s.upstream.lines).toEqual([request(1, "tools/call")]);
+  });
+
+  it("handles nothing that was read but not yet handled when it is stopped", async () => {
+    const s = setup();
+    let accept: () => void = () => undefined;
+    s.upstream.onSend = () =>
+      new Promise<void>((resolve) => {
+        accept = resolve;
+      });
+    // Two chunks delivered back to back, as a stream that ignores pause() would.
+    s.input.emit("data", encoder.encode(`${request(1, "tools/call")}\n`));
+    s.input.emit("data", encoder.encode(`${request(2, "tools/call")}\n`));
+    await until(() => s.upstream.lines.length === 1, "the first call");
+    s.proxy.stop();
+    accept();
+    s.upstream.end({ stopRequested: true });
+    const exit = await s.done;
+    expect(s.upstream.lines).toEqual([request(1, "tools/call")]);
+    expect(exit.failedCalls).toBe(1);
+    expect(s.replies()).toEqual([errorReply(1, -32603, "upstream exited")]);
+  });
+
+  it("stop() before run stops the upstream as soon as there is one and reads no input", async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const proxy = new StdioProxy({ input, output, maxMessageBytes: 1024 });
+    proxy.stop();
+    const upstream = new FakeUpstream();
+    const done = proxy.run(upstream);
+    expect(upstream.stops).toBe(1);
+    expect(input.listenerCount("data")).toBe(0);
+    input.write(`${request(1)}\n`);
+    upstream.end({ stopRequested: true });
+    expect((await done).reason).toBe("stopped");
+    expect(upstream.lines).toEqual([]);
+    // Errors on the input are still not left unhandled.
+    input.emit("error", new Error("late"));
+  });
+
+  it("does not finish reading an input that ends just as the proxy is stopped", async () => {
+    const s = setup();
+    s.client(request(1, "tools/call"));
+    await until(() => s.input.readableLength === 0, "the partial line to be read");
+    s.input.emit("end");
+    s.proxy.stop();
+    s.upstream.end({ stopRequested: true });
+    expect((await s.done).reason).toBe("stopped");
+    expect(s.events).toEqual([]);
+  });
+
+  it("keeps the first reason when several things end it", async () => {
+    const s = setup();
+    s.input.end();
+    await until(() => s.upstream.stops === 1, "the upstream to be stopped");
+    s.proxy.stop();
+    s.upstream.end({ stopRequested: true });
+    expect((await s.done).reason).toBe("client_closed");
+  });
+
+  it("shuts down, forwarding nothing, when the input cannot be handled", async () => {
+    const s = setup();
+    // Text instead of bytes: the input was given an encoding by mistake.
+    s.input.emit("data", `${request(1, "tools/call")}\n`);
+    await until(() => s.upstream.stops === 1, "the upstream to be stopped");
+    expect(s.upstream.lines).toEqual([]);
+    s.upstream.end({ stopRequested: true });
+    const exit = await s.done;
+    expect(exit.reason).toBe("failed");
+    expect(exit.failure?.message).toBe("the client's input could not be handled");
+    expect(exit.failure?.cause).toBeInstanceOf(TypeError);
+    expect(exit.failedCalls).toBe(0);
+  });
+
+  it("treats an upstream that throws instead of rejecting as a failed forward", async () => {
+    const s = setup();
+    s.upstream.onSend = () => {
+      throw new TypeError("thrown, not rejected");
+    };
+    s.client(`${request(1)}\n`);
+    await until(() => s.written().length === 1, "the error");
+    expect(s.replies()).toEqual([errorReply(1, -32603, "request could not be forwarded")]);
+    expect(s.events).toEqual([{ type: "forward_failed", answered: true }]);
+  });
+});
+
+describe("StdioProxy, protocol era", () => {
+  const VERSION_KEY = "io.modelcontextprotocol/protocolVersion";
+  const CLIENT_KEY = "io.modelcontextprotocol/clientInfo";
+  const INITIALIZE = JSON.stringify({
+    jsonrpc: "2.0",
+    id: 0,
+    method: "initialize",
+    params: {
+      protocolVersion: "2025-11-25",
+      capabilities: {},
+      clientInfo: { name: "LegacyClient", version: "1.0.0" },
+    },
+  });
+  const INITIALIZED = JSON.stringify({
+    jsonrpc: "2.0",
+    id: 0,
+    result: { protocolVersion: "2025-06-18", capabilities: {}, serverInfo: { name: "s" } },
+  });
+
+  function modern(id: number | string, method = "tools/call", clientInfo?: unknown): string {
+    return JSON.stringify({
+      jsonrpc: "2.0",
+      id,
+      method,
+      params: {
+        name: "echo",
+        _meta: {
+          [VERSION_KEY]: "2026-07-28",
+          ...(clientInfo === undefined ? {} : { [CLIENT_KEY]: clientInfo }),
+        },
+      },
+    });
+  }
+
+  it("knows nothing before the client has sent a request", () => {
+    const s = setup();
+    expect(s.proxy.era).toEqual({
+      era: "unknown",
+      protocolVersion: undefined,
+      clientInfo: undefined,
+    });
+    expect(s.eraEvents).toEqual([]);
+  });
+
+  it("ER-01 ER-02 follows the legacy handshake without altering it", async () => {
+    const s = setup();
+    s.client(`${INITIALIZE}\n`);
+    await until(() => s.upstream.lines.length === 1, "the initialize request");
+    // The handshake is relayed as it was written.
+    expect(s.upstream.lines).toEqual([INITIALIZE]);
+    expect(s.proxy.era).toEqual({
+      era: "legacy",
+      protocolVersion: undefined,
+      clientInfo: { name: "LegacyClient", version: "1.0.0" },
+    });
+    expect(s.eraEvents).toEqual([{ type: "era_detected", era: "legacy" }]);
+
+    await s.server(INITIALIZED);
+    expect(s.written()).toEqual([INITIALIZED]);
+    expect(s.proxy.era).toEqual({
+      era: "legacy",
+      protocolVersion: "2025-06-18",
+      clientInfo: { name: "LegacyClient", version: "1.0.0" },
+    });
+
+    // A call after the handshake is a legacy call, not an assumed one.
+    s.client(`${request(1, "tools/call")}\n`);
+    await until(() => s.upstream.lines.length === 2, "the call");
+    expect(s.eraEvents).toEqual([{ type: "era_detected", era: "legacy" }]);
+    expect(s.events).toEqual([]);
+  });
+
+  it("ER-02 takes the protocol version only from the response to initialize", async () => {
+    const s = setup();
+    s.client(`${request(5, "tools/list")}\n${INITIALIZE}\n`);
+    await until(() => s.upstream.lines.length === 2, "both requests");
+    await s.server(
+      JSON.stringify({ jsonrpc: "2.0", id: 5, result: { protocolVersion: "1999-01-01" } }),
+    );
+    expect(s.proxy.era.protocolVersion).toBeUndefined();
+    await s.server(
+      JSON.stringify({ jsonrpc: "2.0", id: 0, error: { code: -32602, message: "no" } }),
+    );
+    expect(s.proxy.era.protocolVersion).toBeUndefined();
+    expect(s.written()).toHaveLength(2);
+  });
+
+  it("ER-02 does not learn a version from a response nobody asked for", async () => {
+    const s = setup();
+    expect(s.server(INITIALIZED)).toBeUndefined();
+    s.client(`${INITIALIZE}\n`);
+    await until(() => s.upstream.lines.length === 1, "the initialize request");
+    expect(
+      s.server(JSON.stringify({ jsonrpc: "2.0", id: "0", result: { protocolVersion: "x" } })),
+    ).toBeUndefined();
+    expect(s.proxy.era.protocolVersion).toBeUndefined();
+    expect(s.written()).toEqual([]);
+    expect(s.events.map((event) => event.type)).toEqual(["dropped", "dropped"]);
+  });
+
+  it("ER-03 ER-04 a modern request shows the era, with its own version and client description", async () => {
+    const s = setup();
+    const line = modern(1, "tools/list", { name: "ModernClient", version: "2.0.0" });
+    s.client(`${line}\n`);
+    await until(() => s.upstream.lines.length === 1, "the request");
+    expect(s.upstream.lines).toEqual([line]);
+    expect(s.proxy.era).toEqual({
+      era: "modern",
+      protocolVersion: "2026-07-28",
+      clientInfo: { name: "ModernClient", version: "2.0.0" },
+    });
+    expect(s.eraEvents).toEqual([{ type: "era_detected", era: "modern" }]);
+
+    // Further modern requests are not news.
+    s.client(`${modern(2)}\n${modern(3)}\n`);
+    await until(() => s.upstream.lines.length === 3, "the calls");
+    expect(s.eraEvents).toEqual([{ type: "era_detected", era: "modern" }]);
+  });
+
+  it("ER-05 reports once that a tools/call without handshake or protocol version is treated as legacy", async () => {
+    const s = setup();
+    s.client(`${request(1, "tools/list")}\n`);
+    await until(() => s.upstream.lines.length === 1, "the list request");
+    // Only a tool call is worth the warning: nothing else is ever answered by the gateway.
+    expect(s.eraEvents).toEqual([]);
+
+    s.client(
+      `${request(2, "tools/call")}\n${request(3, "tools/call")}\n${request(4, "tools/call")}\n`,
+    );
+    await until(() => s.upstream.lines.length === 4, "the calls");
+    expect(s.eraEvents).toEqual([{ type: "era_assumed", era: "legacy" }]);
+    expect(s.proxy.era.era).toBe("unknown");
+    // The calls are relayed all the same.
+    expect(s.upstream.lines.slice(1)).toEqual([
+      request(2, "tools/call"),
+      request(3, "tools/call"),
+      request(4, "tools/call"),
+    ]);
+  });
+
+  it("ER-05 does not report an assumption for a modern call or after a handshake", async () => {
+    const s = setup();
+    s.client(`${modern(1)}\n${INITIALIZE}\n${request(2, "tools/call")}\n`);
+    await until(() => s.upstream.lines.length === 3, "the requests");
+    expect(s.eraEvents).toEqual([
+      { type: "era_detected", era: "modern" },
+      { type: "era_detected", era: "legacy" },
+    ]);
+  });
+
+  it.each([
+    ["a string", '"meta"'],
+    ["an array", "[1]"],
+    ["null", "null"],
+    ["a number", "7"],
+  ])("ER-06 relays a request whose _meta is %s and leaves the era alone", async (_what, meta) => {
+    const s = setup();
+    const line = `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":${meta}}}`;
+    s.client(`${line}\n`);
+    await until(() => s.upstream.lines.length === 1, "the request");
+    expect(s.upstream.lines).toEqual([line]);
+    expect(s.proxy.era.era).toBe("unknown");
+    expect(s.eraEvents).toEqual([]);
+    expect(s.events).toEqual([]);
+    expect(s.written()).toEqual([]);
+  });
+
+  it("ER-12 follows legacy and modern requests alternating on one connection", async () => {
+    const s = setup();
+    s.client(`${INITIALIZE}\n`);
+    await until(() => s.upstream.lines.length === 1, "the initialize request");
+    await s.server(INITIALIZED);
+    s.client(`${modern(1)}\n${request(2, "tools/call")}\n${modern(3)}\n`);
+    await until(() => s.upstream.lines.length === 4, "the calls");
+    // The latest evidence is modern; the handshake's answer is not mixed into it.
+    expect(s.proxy.era).toEqual({
+      era: "modern",
+      protocolVersion: "2026-07-28",
+      clientInfo: undefined,
+    });
+    // One report per change of evidence; the legacy call in between is not one.
+    expect(s.eraEvents).toEqual([
+      { type: "era_detected", era: "legacy" },
+      { type: "era_detected", era: "modern" },
+    ]);
+    expect(s.events).toEqual([]);
+  });
+
+  it("learns nothing from a request it refuses", async () => {
+    const s = setup({ maxPendingRequests: 1 });
+    s.client(`${request(1)}\n`);
+    await until(() => s.upstream.lines.length === 1, "the first request");
+    // Refused: the table of pending requests is full, and the next one reuses a pending id.
+    s.client(`${INITIALIZE}\n${modern(1)}\n${request(9, "Tools/Call")}\n`);
+    await until(() => s.written().length === 3, "the refusals");
+    expect(s.upstream.lines).toHaveLength(1);
+    expect(s.proxy.era.era).toBe("unknown");
+    expect(s.eraEvents).toEqual([]);
+  });
+
+  it("learns nothing from notifications and responses", async () => {
+    const s = setup();
+    s.client(
+      '{"jsonrpc":"2.0","method":"initialize","params":{"clientInfo":{"name":"n"}}}\n' +
+        `{"jsonrpc":"2.0","method":"notifications/progress","params":{"_meta":{"${VERSION_KEY}":"2026-07-28"}}}\n` +
+        '{"jsonrpc":"2.0","id":3,"result":{"protocolVersion":"2026-07-28"}}\n',
+    );
+    await until(() => s.upstream.lines.length === 3, "the messages");
+    expect(s.proxy.era.era).toBe("unknown");
+    expect(s.eraEvents).toEqual([]);
+  });
+
+  it("keeps a client description of any size within bounds", async () => {
+    const s = setup({ maxMessageBytes: 200_000 });
+    const line = modern(1, "tools/list", {
+      name: "n".repeat(100_000),
+      version: "v".repeat(50_000),
+    });
+    s.client(`${line}\n`);
+    await until(() => s.upstream.lines.length === 1, "the request");
+    // Relayed whole, remembered cut.
+    expect(s.upstream.lines).toEqual([line]);
+    expect(s.proxy.era.clientInfo).toEqual({ name: "n".repeat(256), version: "v".repeat(256) });
+  });
+
+  it("an observer that throws on an era report changes nothing", async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const proxy = new StdioProxy({
+      input,
+      output,
+      maxMessageBytes: 1024,
+      onEvent: () => {
+        throw new Error("observer failed");
+      },
+    });
+    const upstream = new FakeUpstream();
+    void proxy.run(upstream);
+    input.write(`${INITIALIZE}\n${request(1, "tools/call")}\n`);
+    await until(() => upstream.lines.length === 2, "the requests");
+    expect(proxy.era.era).toBe("legacy");
+  });
+});

@@ -1,0 +1,229 @@
+import { randomUUID } from "node:crypto";
+
+import type { GatewayConfig } from "../config/index.js";
+import { createLogger } from "../logging/index.js";
+import type { Logger } from "../logging/index.js";
+import { startProxy } from "../proxy/index.js";
+import type { ProxyEvent, ProxyExit, RunningProxy, StartProxyOptions } from "../proxy/index.js";
+import {
+  buildUpstreamEnv,
+  exitCodeFor,
+  failedToStart,
+  UpstreamStartError,
+} from "../upstream/index.js";
+import type { CliDeps, ShutdownSignal } from "./deps.js";
+import { SHUTDOWN_SIGNALS } from "./deps.js";
+import { EXIT_CONFIG, EXIT_ERROR, EXIT_OK } from "./exit-codes.js";
+import type { ConfigSelection } from "./load.js";
+import { loadOrReport } from "./load.js";
+
+export interface RunDeps extends CliDeps {
+  /** Replaces the proxy. For tests. */
+  readonly startProxy?: (options: StartProxyOptions) => Promise<RunningProxy>;
+  /** Replaces the random id of this gateway process. For tests. */
+  readonly instanceId?: () => string;
+  /** Replaces the clock used for log timestamps. For tests. */
+  readonly now?: () => number;
+}
+
+function ignore(): void {
+  // In `run`, a closed stdout or stderr is handled by the proxy, not by ending the process.
+}
+
+function variablesOf(env: CliDeps["env"]): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const [name, value] of Object.entries(env)) {
+    if (value !== undefined) {
+      result[name] = value;
+    }
+  }
+  return result;
+}
+
+/** Stack frames only: the first line of a stack holds the message, which may quote input. */
+function framesOf(error: unknown): string[] {
+  const stack = error instanceof Error ? error.stack : undefined;
+  return (stack ?? "")
+    .split("\n")
+    .filter((line) => /^\s+at /.test(line))
+    .map((line) => line.trim());
+}
+
+function nameOf(error: unknown): string {
+  return error instanceof Error ? error.name : typeof error;
+}
+
+function logProxyEvent(log: Logger, event: ProxyEvent): void {
+  switch (event.type) {
+    case "dropped":
+      log.warn({ from: event.from, reason: event.reason, bytes: event.bytes }, "message dropped");
+      return;
+    case "refused":
+      log.warn({ reason: event.reason, code: event.code }, "message refused");
+      return;
+    case "forward_failed":
+      log.error({ answered: event.answered }, "message could not be written to the upstream");
+      return;
+    case "client_output_closed":
+      log.info("the client closed its end of the output");
+      return;
+    case "calls_failed":
+      log.error({ count: event.count }, "the upstream ended with tool calls unanswered");
+      return;
+    case "era_detected":
+      log.info({ era: event.era }, "protocol era detected");
+      return;
+    case "era_assumed":
+      log.warn(
+        { era: event.era },
+        "tool call without a handshake or a protocol version: treated as a legacy request",
+      );
+      return;
+  }
+}
+
+/** Logs how the gateway ended and returns its exit code. */
+function conclude(log: Logger, exit: ProxyExit): number {
+  const { upstream } = exit;
+  if (upstream.abandoned) {
+    log.error("the upstream could not be stopped and may still be running");
+    return EXIT_ERROR;
+  }
+  if (exit.reason === "failed" || upstream.failure !== undefined) {
+    log.error(
+      { error: nameOf(exit.failure ?? upstream.failure) },
+      "the gateway failed and shut the upstream down",
+    );
+    return EXIT_ERROR;
+  }
+  if (exit.reason === "upstream_exited") {
+    if (failedToStart(upstream)) {
+      log.error(
+        { code: upstream.code, signal: upstream.signal },
+        "the upstream failed to start: it exited without writing anything to stdout",
+      );
+      // A clean exit code must not make a failure to start look like success.
+      return upstream.code === null || upstream.code === 0 ? EXIT_ERROR : upstream.code;
+    }
+    log.error(
+      { code: upstream.code, signal: upstream.signal, failedCalls: exit.failedCalls },
+      "the upstream exited",
+    );
+    return exitCodeFor(upstream);
+  }
+  log.info({ reason: exit.reason, escalation: upstream.escalation }, "gateway stopped");
+  return EXIT_OK;
+}
+
+function proxyOptions(
+  config: GatewayConfig,
+  deps: RunDeps,
+  onEvent: (event: ProxyEvent) => void,
+): StartProxyOptions {
+  const { upstream } = config;
+  return {
+    input: deps.stdin,
+    output: deps.stdout,
+    maxMessageBytes: config.limits.maxMessageBytes,
+    onEvent,
+    upstream: {
+      command: upstream.command,
+      args: upstream.args,
+      env: buildUpstreamEnv(variablesOf(deps.env), upstream.env),
+      ...(upstream.cwd === undefined ? {} : { cwd: upstream.cwd }),
+      startTimeoutMs: upstream.startTimeoutMs,
+      shutdownGraceMs: upstream.shutdownGraceMs,
+      stderr: deps.stderr,
+    },
+  };
+}
+
+/**
+ * `chaperone run`: the stdio gateway between an MCP client and the upstream
+ * MCP server.
+ *
+ * - Nothing but JSON-RPC messages is ever written to stdout. Logs go to
+ *   stderr, one JSON object per line.
+ * - The client's input is not read before the configuration is loaded, the
+ *   policy file is checked and the upstream has started. A failure at any of
+ *   these steps is reported on stderr and ends the process with an error code.
+ * - `SIGTERM`, `SIGINT` and `SIGHUP` shut down the same way as the client
+ *   closing its end: the upstream is ended in stages and the gateway exits
+ *   once it is gone.
+ * - When the upstream ends by itself, the gateway exits with the upstream's
+ *   exit code, or 1 when a signal ended it or it never started speaking.
+ * - An error nobody handled ends the process at once, which also kills the
+ *   upstream: the gateway never carries on in an unknown state.
+ */
+export async function runCommand(selection: ConfigSelection, deps: RunDeps): Promise<number> {
+  deps.stdout.on("error", ignore);
+  deps.stderr.on("error", ignore);
+
+  const config = loadOrReport(selection, deps);
+  if (config === undefined) {
+    return EXIT_CONFIG;
+  }
+
+  const loggerFor = createLogger({
+    level: config.logging.level,
+    instance: (deps.instanceId ?? randomUUID)(),
+    write: (line) => {
+      deps.stderr.write(line);
+    },
+    backlog: () => deps.stderr.writableLength,
+    ...(deps.now === undefined ? {} : { now: deps.now }),
+  });
+  const log = loggerFor("run");
+  const proxyLog = loggerFor("proxy");
+
+  let proxy: RunningProxy | undefined;
+  let stopSignal: ShutdownSignal | undefined;
+  const cleanups = SHUTDOWN_SIGNALS.map((signal) =>
+    deps.onSignal(signal, () => {
+      if (stopSignal !== undefined) {
+        return;
+      }
+      stopSignal = signal;
+      log.info({ signal }, "signal received, shutting down");
+      proxy?.stop();
+    }),
+  );
+  cleanups.push(
+    deps.onFatal((error) => {
+      log.error({ error: nameOf(error), stack: framesOf(error) }, "unexpected error, exiting");
+      // Exiting kills the upstream: nothing is forwarded after an error nobody handled.
+      deps.exit(EXIT_ERROR);
+    }),
+  );
+
+  try {
+    try {
+      proxy = await (deps.startProxy ?? startProxy)(
+        proxyOptions(config, deps, (event) => {
+          logProxyEvent(proxyLog, event);
+        }),
+      );
+    } catch (error) {
+      log.error(
+        error instanceof UpstreamStartError
+          ? { reason: error.code ?? "timeout" }
+          : { error: nameOf(error) },
+        "the upstream could not be started",
+      );
+      return EXIT_ERROR;
+    }
+    if (stopSignal !== undefined) {
+      // The signal arrived while the upstream was starting.
+      proxy.stop();
+    }
+    log.warn(
+      "policy enforcement is not part of this version yet: tool calls are forwarded without being evaluated",
+    );
+    log.info({ upstream: config.upstream.name, pid: proxy.pid }, "gateway started");
+    return conclude(log, await proxy.exited);
+  } finally {
+    for (const cleanup of cleanups) {
+      cleanup();
+    }
+  }
+}

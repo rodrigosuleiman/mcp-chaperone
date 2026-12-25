@@ -11,7 +11,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Project scaffold: strict TypeScript (ESM), ESLint, Prettier, Vitest with fast-check, and
   coverage gates that fail the build.
-- Placeholder `chaperone` executable that only answers `--version` and `--help`.
+- `chaperone` executable with `--version` and `--help`.
 - Contribution guide, security policy, ADR template and pull request template.
 - Continuous integration on Linux and macOS with Node.js 24 and 26: lint, typecheck, unit,
   property, integration and end-to-end tests, and coverage gates.
@@ -32,6 +32,42 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   stages (close stdin, `SIGTERM`, `SIGKILL`) so that it cannot outlive the gateway. On POSIX
   systems it runs in a process group of its own and the signals go to the whole group, so
   that a server launched through a wrapper such as `npx` is ended too.
+
+- Transparent stdio proxy: messages are relayed between the client and the upstream as the
+  original line, byte for byte and in order, with backpressure in both directions. Malformed
+  input from the client is answered with standard JSON-RPC errors (`-32700`, `-32600`); batches,
+  responses to requests that were never forwarded, requests that reuse a pending id,
+  `tools/call` sent as a notification and disguised spellings of `tools/call` (`-32601`) never
+  get through. Forwarded requests are tracked in a bounded table, and every `tools/call` still
+  unanswered when the upstream exits is answered with `-32603` (`upstream exited`).
+- ADR-0001: message-level proxy without the MCP SDK in the core.
+- Configuration file (`chaperone.config.yaml`), named by `--config` or `CHAPERONE_CONFIG`:
+  strict validation in which an unknown key is an error, defaults, `${VAR}` and
+  `${VAR:-default}` interpolation that is never recursive and never executes anything, and
+  errors that name the file, line, column and key without ever repeating a value. YAML tags
+  and recursive aliases are refused, and file size, depth and alias expansion are bounded.
+- `chaperone run`: the stdio gateway as a command. It starts the configured upstream, or the
+  command given after `--`, relays until either side goes away, writes nothing but protocol
+  messages to stdout and logs JSON lines to stderr. `SIGTERM`, `SIGINT` and `SIGHUP` end the
+  upstream in stages before the gateway exits. The exit code is the upstream's own, 1 when a
+  signal ended it or it never started speaking, and 78 when the configuration or the policy
+  file cannot be used. Tool calls are relayed without being evaluated: policy enforcement is
+  not implemented yet, and the gateway says so when it starts.
+- `chaperone validate`: checks the configuration and that the policy file is readable YAML,
+  without starting anything. Exit code 0 or 78.
+- The upstream supervisor gives up on a process that is still running after `SIGKILL` (a
+  signal that could not be delivered) and reports it, so that the gateway exits with an error
+  instead of waiting forever.
+- ADR-0008: one connection, one upstream; processes coordinate only through the database.
+- Protocol era detection: the gateway follows which family of protocol revisions the client
+  speaks without taking part in the handshake. An `initialize` request makes the connection
+  legacy, with the client's name and version from the request and the protocol revision from the
+  upstream's answer; a request whose `_meta` names a protocol revision is modern on its own,
+  so both kinds can alternate on one connection. A `tools/call` with neither is treated as
+  legacy, with a warning logged once. Client name, client version and protocol revision are
+  cut at 256 characters, and the trace id is read from a well-formed W3C `traceparent`.
+- Tool-result builder for the answers the gateway will produce itself: a text block with
+  `isError: true`, plus `resultType: "complete"` only when the request was modern.
 
 ### Fixed
 

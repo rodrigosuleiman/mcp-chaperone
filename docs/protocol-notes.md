@@ -283,8 +283,9 @@ The example error is `-32602` with message `Unsupported protocol version` and th
 
 **Consequence for the gateway.** The gateway is a pass-through for version negotiation: it does
 not answer `server/discover` or `initialize` itself and never produces a version error. The
-range rule matters for the errors it does produce; see
-[open design point](#open-design-points) 1.
+range rule matters for the errors it does produce: it only ever answers with the standard
+JSON-RPC codes `-32700`, `-32600`, `-32601`, `-32602` and `-32603`, and never with a code from
+`-32000` to `-32099`. See [open design point](#open-design-points) 1 for the decision.
 
 ## 8. TypeScript SDK packages, for tests only
 
@@ -346,15 +347,19 @@ waiting call alive.
 ## Open design points
 
 Places where the specification disagrees with, or leaves a gap in, the behavior planned for the
-gateway. Each one needs a decision before the code that depends on it is written.
+gateway. Each one needs a decision before the code that depends on it is written; a point that
+has been decided says so.
 
-1. **Error code for "the server process exited".** The plan was to answer in-flight calls with
-   JSON-RPC error `-32000` when the server dies. The modern revision says new implementations
-   should not use `-32000` to `-32019` at all ([item 7](#7-unsupported-protocol-version)). It is
-   a "should not", and the 1.x SDK itself uses `-32000` for a closed connection, so clients
-   tolerate it. Options: keep `-32000` and record why; use `-32603` (internal error); or
-   allocate an application code outside the reserved range. Suggested: `-32603`, which is
-   standard in both eras and makes no claim on a range the specification asks to leave alone.
+1. **Error code for "the server process exited". Decided: `-32603`.** The original plan was to
+   answer in-flight calls with JSON-RPC error `-32000` when the server dies. The modern revision
+   says new implementations should not use `-32000` to `-32019` at all
+   ([item 7](#7-unsupported-protocol-version)). It is a "should not", and the 1.x SDK itself
+   uses `-32000` for a closed connection, so clients tolerate it. The options were to keep
+   `-32000` and record why, to use `-32603` (internal error), or to allocate an application code
+   outside the reserved range. The gateway answers every forwarded `tools/call` that is still
+   unanswered when the server exits with `-32603` and the fixed message `upstream exited`,
+   without `data`: the code is standard in both eras and makes no claim on a range the
+   specification asks to leave alone.
 
 2. **Results of a forwarded `tools/call` that are not tool results.** The server may answer
    with a task handle (legacy `CreateTaskResult`, modern `resultType: "task"`) or with

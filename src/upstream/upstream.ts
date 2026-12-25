@@ -97,7 +97,21 @@ export interface UpstreamExit {
   readonly producedOutput: boolean;
   /** What `onFrame` threw or rejected with, when that is why the upstream was killed. */
   readonly failure: Error | undefined;
+  /**
+   * Whether the supervisor gave up on the process: it was still running a
+   * while after `SIGKILL` had been sent, which means the signal could not be
+   * delivered. `code` and `signal` are `null` then, and the process may
+   * still exist.
+   */
+  readonly abandoned: boolean;
 }
+
+/**
+ * Shortest time the supervisor waits, after sending `SIGKILL`, for the
+ * process to be reported as ended before giving up on it. The wait is the
+ * shutdown grace period when that is longer.
+ */
+export const MIN_KILL_WAIT_MS = 2000;
 
 /** The upstream process could not be started. */
 export class UpstreamStartError extends Error {
@@ -334,6 +348,8 @@ export class Upstream {
   #stopRequested = false;
   #escalation: UpstreamExit["escalation"] = "none";
   #stopTimer: NodeJS.Timeout | undefined;
+  #killTimer: NodeJS.Timeout | undefined;
+  #abandoned = false;
 
   #status: { code: number | null; signal: NodeJS.Signals | null } | undefined;
   #closeTimer: NodeJS.Timeout | undefined;
@@ -386,8 +402,14 @@ export class Upstream {
     });
 
     child.once("exit", (code, signal) => {
-      this.#status = { code, signal };
       clearTimeout(this.#stopTimer);
+      clearTimeout(this.#killTimer);
+      if (this.#abandoned) {
+        // Already reported as impossible to stop. All that is left to do is clean up after it.
+        this.#signalLeftovers(child);
+        return;
+      }
+      this.#status = { code, signal };
       // Whatever the upstream started must not outlive it: with the upstream
       // gone nothing supervises those processes any more.
       this.#signalLeftovers(child);
@@ -436,6 +458,7 @@ export class Upstream {
           this.#stopTimer = setTimeout(() => {
             this.#escalation = "SIGKILL";
             signalUpstream(this.#options, child, "SIGKILL");
+            this.#expectEnd(child);
           }, grace);
         }, grace);
       }
@@ -451,7 +474,34 @@ export class Upstream {
     const child = this.#child;
     if (this.#status === undefined && child !== undefined) {
       signalUpstream(this.#options, child, "SIGKILL");
+      this.#expectEnd(child);
     }
+  }
+
+  /**
+   * Called once `SIGKILL` has been sent. A process that is still not reported
+   * as ended some time later cannot be stopped from here (the signal was not
+   * delivered, for instance because the process changed owner). Waiting for
+   * it any longer would leave the gateway hanging, so the supervisor lets go
+   * of its pipes and reports it as abandoned.
+   */
+  #expectEnd(child: ChildProcessWithoutNullStreams): void {
+    if (this.#killTimer !== undefined) {
+      return;
+    }
+    this.#killTimer = setTimeout(
+      () => {
+        this.#abandoned = true;
+        this.#status = { code: null, signal: null };
+        clearTimeout(this.#stopTimer);
+        child.stdin.destroy();
+        child.stdout.destroy();
+        child.stderr.destroy();
+        this.#closed = true;
+        this.#finalize();
+      },
+      Math.max(this.#options.shutdownGraceMs, MIN_KILL_WAIT_MS),
+    );
   }
 
   /** Kills what is left of the upstream's process group after the upstream itself has ended. */
@@ -613,6 +663,7 @@ export class Upstream {
       escalation: this.#escalation,
       producedOutput: this.#producedOutput,
       failure: this.#failure,
+      abandoned: this.#abandoned,
     });
   }
 }
