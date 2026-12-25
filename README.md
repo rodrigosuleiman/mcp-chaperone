@@ -80,6 +80,10 @@ store:
   credentials do not reach it.
 - Exit codes: `0` ok, `1` error, `64` wrong usage, `78` configuration or policy error. When the
   upstream exits by itself, `run` exits with the upstream's code.
+- Shutting down never depends on the client. A client that stops reading the gateway's output
+  holds the upstream back while the gateway is relaying, but once the gateway is shutting down
+  or the upstream is gone, output the client leaves unread for `upstream.shutdown_grace_ms` is
+  discarded and the gateway exits.
 
 ## Development
 

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { USAGE_ERROR_TEXT } from "../../../src/cli/main.js";
+import { FLUSH_TIMEOUT_MS } from "../../../src/cli/pipes.js";
 import { VERSION } from "../../../src/version.js";
 
 interface Run {
@@ -46,6 +47,7 @@ describe("bin", () => {
   const originalExitCode = process.exitCode;
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     process.argv = originalArgv;
     process.exitCode = originalExitCode;
@@ -95,6 +97,34 @@ describe("bin", () => {
     expect(exit).not.toHaveBeenCalled();
     callbacks[1]?.();
     expect(exit.mock.calls).toEqual([[0]]);
+  });
+
+  it("exits anyway when stdout or stderr have not taken everything in time", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    // Readers that never take what is written: the callbacks are never called.
+    const never = (): boolean => true;
+    vi.spyOn(process.stdout, "write").mockImplementation(never);
+    vi.spyOn(process.stderr, "write").mockImplementation(never);
+    const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never);
+    process.argv = ["node", "chaperone", "--nope"];
+    vi.resetModules();
+    await import("../../../src/cli/bin.js");
+
+    expect(process.exitCode).toBe(64);
+    vi.advanceTimersByTime(FLUSH_TIMEOUT_MS - 1);
+    expect(exit).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(exit.mock.calls).toEqual([[64]]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("stops waiting for the streams once they have taken everything", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const run = await runBin(["--version"]);
+
+    expect(run.exits).toEqual([0]);
+    // Nothing is left behind that could end the process a second time.
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("gives the commands the environment, the working directory and the standard streams", async () => {

@@ -32,6 +32,9 @@ const SPACE = 0x20;
 const TAB = 0x09;
 const CR = 0x0d;
 
+/** Default for {@link ProxyOptions.clientGraceMs}, in milliseconds. */
+export const DEFAULT_CLIENT_GRACE_MS = 3000;
+
 /** Why a line was discarded without an answer. */
 export type DropReason =
   /** Longer than the message size limit. */
@@ -79,7 +82,16 @@ export type ProxyEvent =
   | { readonly type: "forward_failed"; readonly answered: boolean }
   /** The client stopped reading: its end of the output is closed or broken. */
   | { readonly type: "client_output_closed" }
-  /** The upstream ended with this many `tools/call` requests unanswered; each got an error. */
+  /**
+   * The proxy was ending and the client took nothing of what was being
+   * written to it for the whole grace period. What was still owed to it was
+   * discarded and the client is treated as gone.
+   */
+  | { readonly type: "client_stalled" }
+  /**
+   * The upstream ended with this many `tools/call` requests unanswered. Each
+   * got an error, unless the client was gone by then.
+   */
   | { readonly type: "calls_failed"; readonly count: number }
   /** The client showed which protocol era it speaks, and it is not the one last seen on the connection. */
   | { readonly type: "era_detected"; readonly era: Era }
@@ -93,6 +105,12 @@ export type ProxyEvent =
 /** The part of a running upstream the proxy uses. `Upstream` satisfies it. */
 export interface ProxyUpstream {
   readonly exited: Promise<UpstreamExit>;
+  /**
+   * Resolves as soon as the process is gone, which may be before the last of
+   * its output has been delivered. Without it, the proxy only learns that the
+   * upstream ended from `exited`.
+   */
+  readonly processEnded?: Promise<void>;
   sendRaw(line: Uint8Array): Promise<void>;
   stop(): Promise<UpstreamExit>;
 }
@@ -108,6 +126,15 @@ export interface ProxyOptions {
   readonly maxPendingRequests?: number;
   /** Longest string id, in UTF-16 code units, a request may have. Longer ones are refused. */
   readonly maxRequestIdLength?: number;
+  /**
+   * How long, once the proxy is ending, the client may take nothing of what
+   * is being written to it before it is treated as gone. Counted from the
+   * last write it accepted, so a client that is slow but still reading is
+   * never cut off. It does not apply while the proxy is relaying normally:
+   * there, a client that stops reading holds the upstream back for as long as
+   * it likes. Defaults to {@link DEFAULT_CLIENT_GRACE_MS}.
+   */
+  readonly clientGraceMs?: number;
   /** Told about everything that is not a plain relay. An observer that throws is ignored. */
   readonly onEvent?: (event: ProxyEvent) => void;
 }
@@ -201,6 +228,12 @@ function cancelledRequestId(message: JsonObject): RequestId | undefined {
  * the error `-32603` with the message `upstream exited`. When the client
  * closes its end, or {@link StdioProxy.stop} is called, the upstream is ended
  * in stages and the proxy finishes once it is gone.
+ *
+ * Ending never depends on the client. Once the upstream is gone or is being
+ * stopped, a client that takes nothing of what is written to it for the grace
+ * period is treated as gone: what was still owed to it is discarded, so that
+ * a client that stopped reading without closing its end cannot keep the proxy
+ * from finishing.
  */
 export class StdioProxy {
   readonly #input: Readable;
@@ -210,6 +243,7 @@ export class StdioProxy {
   readonly #pending: PendingRequests;
   readonly #era = new EraTracker();
   readonly #observer: ((event: ProxyEvent) => void) | undefined;
+  readonly #clientGraceMs: number;
 
   /** Set by `run`. No input is read, and so nothing is forwarded, before that. */
   #upstream: ProxyUpstream | undefined;
@@ -222,6 +256,16 @@ export class StdioProxy {
   #accepting = false;
   #inputEnded = false;
   #clientGone = false;
+  /** Whether the upstream is gone or being stopped: from then on the client's patience is bounded. */
+  #ending = false;
+  /**
+   * Releases each write to the client that has not settled yet. Each side
+   * writes one line at a time, so this holds a handful of entries at most,
+   * and never more than the writer's own queue accepts.
+   */
+  readonly #clientWrites = new Set<() => void>();
+  /** Runs while the proxy is ending and a write to the client has not settled. */
+  #stallTimer: NodeJS.Timeout | undefined;
   #eraAssumptionReported = false;
   #reason: ProxyEndReason | undefined;
   #failure: Error | undefined;
@@ -230,6 +274,11 @@ export class StdioProxy {
     this.#input = options.input;
     this.#output = options.output;
     this.#observer = options.onEvent;
+    const clientGraceMs = options.clientGraceMs ?? DEFAULT_CLIENT_GRACE_MS;
+    if (!Number.isSafeInteger(clientGraceMs) || clientGraceMs < 0) {
+      throw new RangeError("clientGraceMs must be a non-negative integer");
+    }
+    this.#clientGraceMs = clientGraceMs;
     // Created first: they validate the limits, so that invalid ones start nothing.
     this.#reader = new FrameReader({
       maxMessageBytes: options.maxMessageBytes,
@@ -319,6 +368,9 @@ export class StdioProxy {
       // Stopped, or the client went away, before there was an upstream to stop.
       void upstream.stop();
     }
+    void upstream.processEnded?.then(() => {
+      this.#beginEnding();
+    });
     return upstream.exited.then((exit) => this.#finish(exit));
   }
 
@@ -368,21 +420,70 @@ export class StdioProxy {
     return this.#writeToClient(() => this.#writer.write(errorResponse(id, error)));
   }
 
-  /** Writes to the client's end. A write that fails means the client is gone; it never rejects. */
+  /**
+   * Writes to the client's end. A write that fails means the client is gone.
+   * The returned promise never rejects, and it also settles when the client
+   * is given up on while the write is still waiting for it.
+   */
   #writeToClient(write: () => Promise<void>): Promise<void> {
     if (this.#clientGone) {
       return Promise.resolve();
     }
-    return write().catch(() => {
-      this.#onOutputGone();
+    return new Promise<void>((resolve) => {
+      this.#clientWrites.add(resolve);
+      this.#watchClient();
+      void write()
+        .catch(() => {
+          this.#onOutputGone();
+        })
+        .then(() => {
+          this.#clientWrites.delete(resolve);
+          // The client took something: its grace period starts again.
+          this.#watchClient();
+          resolve();
+        });
     });
   }
+
+  /** From here on, a client that takes nothing for the grace period is given up on. */
+  #beginEnding(): void {
+    if (!this.#ending) {
+      this.#ending = true;
+      this.#watchClient();
+    }
+  }
+
+  /** Starts, restarts or cancels the grace period of a client that is being waited for. */
+  #watchClient(): void {
+    clearTimeout(this.#stallTimer);
+    this.#stallTimer = undefined;
+    if (this.#ending && !this.#clientGone && this.#clientWrites.size > 0) {
+      this.#stallTimer = setTimeout(this.#onClientStalled, this.#clientGraceMs);
+    }
+  }
+
+  /**
+   * The client is not reading and the proxy is ending: waiting any longer
+   * would keep the gateway alive for as long as the client pleases. Whatever
+   * waits on a write to it is let go, and nothing more is written.
+   */
+  readonly #onClientStalled = (): void => {
+    this.#stallTimer = undefined;
+    this.#clientGone = true;
+    this.#report({ type: "client_stalled" });
+    for (const release of this.#clientWrites) {
+      release();
+    }
+    this.#clientWrites.clear();
+  };
 
   readonly #onOutputGone = (): void => {
     if (this.#clientGone) {
       return;
     }
     this.#clientGone = true;
+    // Nothing is owed to a client that is gone, so there is nothing left to wait for.
+    this.#watchClient();
     this.#report({ type: "client_output_closed" });
     this.#shutDown("client_closed");
   };
@@ -587,6 +688,7 @@ export class StdioProxy {
   #shutDown(reason: ProxyEndReason): void {
     this.#reason ??= reason;
     this.#detachInput();
+    this.#beginEnding();
     void this.#upstream?.stop();
   }
 
@@ -605,6 +707,7 @@ export class StdioProxy {
   async #finish(exit: UpstreamExit): Promise<ProxyExit> {
     this.#reason ??= "upstream_exited";
     this.#detachInput();
+    this.#beginEnding();
     // Lets the message being handled, if any, finish: it may still be tracked or answered.
     await this.#work;
     const calls = this.#pending.drain().filter((request) => request.kind === "tools_call");

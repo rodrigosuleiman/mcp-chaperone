@@ -67,6 +67,9 @@ function logProxyEvent(log: Logger, event: ProxyEvent): void {
     case "client_output_closed":
       log.info("the client closed its end of the output");
       return;
+    case "client_stalled":
+      log.warn("the client stopped reading: output still owed to it was discarded");
+      return;
     case "calls_failed":
       log.error({ count: event.count }, "the upstream ended with tool calls unanswered");
       return;
@@ -125,6 +128,8 @@ function proxyOptions(
     input: deps.stdin,
     output: deps.stdout,
     maxMessageBytes: config.limits.maxMessageBytes,
+    // A client that stopped reading gets as long as the upstream gets to end.
+    clientGraceMs: upstream.shutdownGraceMs,
     onEvent,
     upstream: {
       command: upstream.command,
@@ -152,6 +157,9 @@ function proxyOptions(
  *   once it is gone.
  * - When the upstream ends by itself, the gateway exits with the upstream's
  *   exit code, or 1 when a signal ended it or it never started speaking.
+ * - Exiting does not depend on the client reading stdout. Once the gateway
+ *   is shutting down, output the client leaves unread for the shutdown grace
+ *   period is discarded.
  * - An error nobody handled ends the process at once, which also kills the
  *   upstream: the gateway never carries on in an unknown state.
  */

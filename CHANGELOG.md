@@ -77,3 +77,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - The executable exits quietly when its output pipe is closed instead of printing a stack trace.
+- The gateway no longer hangs when the client stops reading its output without closing it.
+  Once the gateway is shutting down, or the upstream is gone, a client that takes nothing for
+  the shutdown grace period (`upstream.shutdown_grace_ms`) is treated as gone: the output still
+  owed to it, including the `-32603` answers to pending tool calls, is discarded, a warning is
+  logged, and the gateway exits. Before that, the gateway waited for the client indefinitely
+  and did not exit even on `SIGTERM`. While the gateway is relaying normally nothing changes:
+  a client that stops reading still holds the upstream back for as long as it likes. The
+  executable also bounds its final flush of stdout and stderr to two seconds.

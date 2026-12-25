@@ -616,6 +616,37 @@ describe("Upstream: output", () => {
     expect(state.frames.map((frame) => frame.type)).toEqual(["message", "end"]);
   });
 
+  it("says that the process has ended before its remaining output has been delivered", async () => {
+    let release: () => void = () => undefined;
+    const state = setup({
+      onFrame: (event) => {
+        state.frames.push(event);
+        return event.type === "message"
+          ? new Promise<void>((resolve) => {
+              release = resolve;
+            })
+          : undefined;
+      },
+    });
+    const upstream = await started(state);
+    const order: string[] = [];
+    void upstream.processEnded.then(() => order.push("processEnded"));
+    void upstream.exited.then(() => order.push("exited"));
+
+    state.child.stdout.write(line({ last: true }));
+    await settle();
+    expect(order).toEqual([]);
+
+    state.child.ends(0);
+    await settle();
+    // The consumer still holds a frame: the process is known to be gone, its exit is not reported yet.
+    expect(order).toEqual(["processEnded"]);
+
+    release();
+    await settle();
+    expect(order).toEqual(["processEnded", "exited"]);
+  });
+
   it("waits for the handler of the final end event too", async () => {
     let release: () => void = () => undefined;
     const state = setup({
@@ -1086,6 +1117,24 @@ describe("Upstream: a process that cannot be killed", () => {
     expect(exitCodeFor(exit as unknown as UpstreamExit)).toBe(1);
     expect(state.hookRemoved).toBe(true);
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("counts a process it gave up on as ended", async () => {
+    const state = setup();
+    const upstream = await started(state);
+    let ended = false;
+    void upstream.processEnded.then(() => {
+      ended = true;
+    });
+    void upstream.stop();
+    vi.advanceTimersByTime(3 * GRACE_MS - 1);
+    await settle();
+    expect(ended).toBe(false);
+
+    vi.advanceTimersByTime(1);
+    await settle();
+    expect(ended).toBe(true);
+    expect((await upstream.exited).abandoned).toBe(true);
   });
 
   it("lets go of the pipes of an abandoned process", async () => {
