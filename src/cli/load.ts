@@ -1,7 +1,8 @@
 import type { Writable } from "node:stream";
 
-import { checkPolicyFile, ConfigError, loadConfig } from "../config/index.js";
+import { ConfigError, loadConfig } from "../config/index.js";
 import type { GatewayConfig } from "../config/index.js";
+import { loadPolicy } from "../policy/index.js";
 import type { CliDeps } from "./deps.js";
 import { configPath, NO_CONFIG_TEXT } from "./deps.js";
 
@@ -19,7 +20,7 @@ function report(stderr: Writable, error: ConfigError): void {
 }
 
 /**
- * Loads the configuration and checks the policy file it names. Problems are
+ * Loads the configuration and validates the policy file it names. Problems are
  * written to stderr, one per line, and `undefined` is returned.
  */
 export function loadOrReport(
@@ -40,7 +41,7 @@ export function loadOrReport(
         ? {}
         : { upstreamCommand: selection.upstreamCommand }),
     });
-    checkPolicyFile(config.policy.path);
+    loadPolicy(config.policy.path);
     return config;
   } catch (error) {
     if (error instanceof ConfigError) {

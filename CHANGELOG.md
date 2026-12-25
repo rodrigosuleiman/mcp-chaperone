@@ -53,8 +53,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   signal ended it or it never started speaking, and 78 when the configuration or the policy
   file cannot be used. Tool calls are relayed without being evaluated: policy enforcement is
   not implemented yet, and the gateway says so when it starts.
-- `chaperone validate`: checks the configuration and that the policy file is readable YAML,
-  without starting anything. Exit code 0 or 78.
+- `chaperone validate`: checks the configuration and the policy file without starting
+  anything. Exit code 0 or 78.
 - The upstream supervisor gives up on a process that is still running after `SIGKILL` (a
   signal that could not be delivered) and reports it, so that the gateway exits with an error
   instead of waiting forever.
@@ -94,3 +94,20 @@ test:security` runs them against the compiled gateway and writes `docs/security-
   and did not exit even on `SIGTERM`. While the gateway is relaying normally nothing changes:
   a client that stops reading still holds the upstream back for as long as it likes. The
   executable also bounds its final flush of stdout and stderr to two seconds.
+- Policy file loader: the policy is validated strictly before anything starts, by `run` and by
+  `validate`. `default: deny` is required and is the only default accepted; an unknown key, a
+  rule id that is malformed, reserved or used twice, an unknown action, operator or normalizer,
+  a condition without exactly one operator, an operator given the wrong kind of value, an empty
+  `all` or `any`, `message` outside a `deny` rule or `approval` outside a `require_approval`
+  rule each reject the whole file. Limits: 500 rules, combinators nested 8 deep, patterns of
+  1,000 characters, messages of 500, an approval wait of 86,400 seconds (one day), which also
+  bounds `approval.wait_seconds` in the configuration. Every problem is reported at once with file, line, column
+  and the id of the rule it is in, and no message repeats a value from the file. The loaded
+  policy is immutable and carries the SHA-256 of the file's bytes. Regular expressions are not
+  compiled yet, and rules are not enforced yet.
+- Argument paths: `arg` is parsed when the policy is loaded (keys separated by dots, `[n]`,
+  `[*]`, and quoted keys such as `headers."x.custom"`), and a malformed path or one with more
+  than 16 segments rejects the file, with the character where it goes wrong. A path is resolved
+  against the arguments of a call using own data properties only, so `__proto__`, `constructor`
+  and inherited names are plain keys and no accessor is ever called. The wildcards of one path
+  go through at most 10,000 elements; above that the result is indeterminate.

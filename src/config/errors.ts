@@ -8,6 +8,8 @@ export interface ConfigIssue {
   readonly line?: number;
   /** 1-based column in the file, when known. */
   readonly column?: number;
+  /** Id of the policy rule the issue is in, when it is in one whose id is usable. */
+  readonly rule?: string;
 }
 
 /**
@@ -27,8 +29,9 @@ export class ConfigError extends Error {
   }
 
   /**
-   * One line per issue: `file:line:column: path: message`. Each is a single
-   * line whatever the file name or the keys contain.
+   * One line per issue: `file:line:column: path: message`, followed by
+   * ` (rule <id>)` when the issue is in a policy rule. Each is a single line
+   * whatever the file name or the keys contain.
    */
   lines(): string[] {
     return formatIssues(this.file, this.issues);
@@ -62,6 +65,7 @@ function formatIssues(file: string, issues: readonly ConfigIssue[]): string[] {
       }
     }
     const what = issue.path === undefined ? issue.message : `${issue.path}: ${issue.message}`;
-    return printable(`${where}: ${what}`);
+    const rule = issue.rule === undefined ? "" : ` (rule ${issue.rule})`;
+    return printable(`${where}: ${what}${rule}`);
   });
 }

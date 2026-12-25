@@ -158,6 +158,18 @@ describe("main: validate", () => {
     ["missing", null, "policy file not found"],
     ["not valid YAML", "rules: [\n", "invalid YAML: "],
     ["not a mapping", "- deny\n", "policy file must contain a mapping"],
+    ["empty", "", "policy.yaml:1:1: policy file is empty"],
+    ["without default: deny", "version: 1\nrules: []\n", "policy.yaml:1:1: default: is required"],
+    [
+      "permissive by default",
+      "version: 1\ndefault: allow\nrules: []\n",
+      "policy.yaml:2:1: default: must be deny",
+    ],
+    [
+      "invalid inside a rule",
+      "version: 1\ndefault: deny\nrules:\n  - id: r\n    tool: q\n    action: allow\n    when: {arg: a}\n",
+      "policy.yaml:7:5: rules[0].when: a condition needs exactly one operator (rule r)",
+    ],
   ])("CL-05 exits 78 when the policy file is %s", async (_label, policy, text) => {
     const outcome = await run(["validate", "--config", files.config(CONFIG_TEXT, policy)]);
     expect(outcome).toMatchObject({ code: EXIT_CONFIG, stdout: "" });

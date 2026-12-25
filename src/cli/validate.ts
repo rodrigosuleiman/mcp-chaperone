@@ -6,7 +6,7 @@ import { loadOrReport } from "./load.js";
 export const VALID_TEXT = "chaperone: the configuration is valid.\n";
 
 /**
- * `chaperone validate`: loads the configuration and checks the policy file,
+ * `chaperone validate`: loads the configuration and the policy file,
  * without starting anything. Exit code 0 when both can be used, 78 otherwise.
  */
 export function validateCommand(
