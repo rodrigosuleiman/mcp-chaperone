@@ -1,0 +1,6 @@
+id: ATK-H-01
+category: resources
+title: Client sends 1 GiB without a line feed
+scenario: client-unterminated-stream
+expected: blocked
+notes: A line is counted, not kept, once it is longer than limits.max_message_bytes.

@@ -44,6 +44,7 @@ macOS with Node.js 24 and 26.
 | Property    | `test/property`    | `npm test`                 |
 | Integration | `test/integration` | `npm run test:integration` |
 | End-to-end  | `test/e2e`         | `npm run test:e2e`         |
+| Security    | `test/security`    | `npm run test:security`    |
 
 Tests must be deterministic: inject the clock and ids, wait for conditions instead of sleeping,
 and never depend on test order or on external network access. A flaky test is fixed or removed,
@@ -57,6 +58,35 @@ Tests that need a server or a running program use the fixtures in `test/fixtures
   it receives, so a test can prove what did not reach it.
 - `harness.ts` starts a program, as a child process or in-process on in-memory streams, and
   lets a test send messages, wait for output by condition and close it.
+
+### Attack cases
+
+The security layer is a suite of attacks against the gateway. A case is a YAML file in
+`test/security/cases/<category>/`, named after its id:
+
+```yaml
+id: ATK-H-08
+category: resources
+title: Upstream answers with a single line of 100 MiB
+scenario: upstream-oversized-line
+expected: blocked # blocked | approval | allowed | known_gap
+notes: The line is dropped before it is parsed.
+```
+
+- `blocked`: the attack must have no effect. `approval`: the call must be held for a human
+  decision. `allowed`: a control that must go through, which measures false positives.
+  `known_gap`: a documented weakness; the case confirms that it still exists and fails once it
+  is closed, so that it gets reclassified. A `known_gap` needs `notes` that explain it.
+- A case is either a `scenario`, written in TypeScript under `test/security/scenarios` and
+  registered in its `index.ts`, or a single tool call (`policy` and `call`) judged by a policy
+  file in `test/security/policies`. Call cases cannot be run until the policy engine exists; a
+  case that cannot be run fails the suite.
+- A scenario reports what it checked in a sentence that is the same on every run. Measurements
+  go to the console, not to the report.
+- `npm run test:security` runs the suite and rewrites `docs/security-report.md`. Commit the
+  report, and update the numbers quoted in the README, whenever the cases or their results
+  change: continuous integration runs the suite with `--check` and fails when either is stale.
+- A vulnerability found during development becomes a case before it is fixed.
 
 Property tests draw a fresh seed on every local run and print it on failure. Set
 `FAST_CHECK_SEED` to an integer to replay a run; continuous integration pins it.

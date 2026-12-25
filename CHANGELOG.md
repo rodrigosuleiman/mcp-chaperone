@@ -73,6 +73,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   listing and calling tools, resources and prompts, progress notifications, cancellation, the
   2.x client's version negotiation against either server, and shutdown without leftover
   processes. The SDKs are development dependencies only.
+- Attack suite: cases are YAML files under `test/security/cases`, each naming an attack and
+  what must happen to it (`blocked`, `approval`, `allowed` or `known_gap`). `npm run
+test:security` runs them against the compiled gateway and writes `docs/security-report.md`
+  with the totals per category, the block rate, the false positive rate and the known gaps. A
+  case that does not have the result it expects, or cannot be run, fails the run. A workflow
+  runs the suite on every push and pull request and publishes the report as an artifact.
+- First attack cases, on resource exhaustion: 1 GiB without a line feed from the client and
+  from the upstream, a single line of 100 MiB from the upstream, and a client that stops
+  reading while the upstream keeps sending.
 
 ### Fixed
 

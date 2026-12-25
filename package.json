@@ -42,6 +42,7 @@
     "test": "vitest run --project unit --project property",
     "test:integration": "npm run build && vitest run --project integration",
     "test:e2e": "npm run build && vitest run --project e2e",
+    "test:security": "npm run build && node --expose-gc test/security/runner.ts",
     "test:coverage": "npm run build && vitest run --project unit --project property --project integration --coverage",
     "check": "npm run lint && npm run typecheck && npm test && npm run test:integration && npm run test:e2e && npm run test:coverage"
   },
