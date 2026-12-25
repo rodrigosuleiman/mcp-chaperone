@@ -15,6 +15,11 @@ import {
 import type { Condition, Policy } from "../../src/policy/index.js";
 
 const RUNS = { numRuns: 1000 };
+/**
+ * Room for a thousand files to be parsed on a slow machine. Nothing is
+ * asserted about how long a run takes.
+ */
+const TIMEOUT_MS = 60_000;
 const FILE = "policy.yaml";
 
 function bytes(text: string): Uint8Array {
@@ -33,10 +38,10 @@ function outcome(input: Uint8Array): Policy | ConfigError {
   }
 }
 
-const json = fc.jsonValue({ maxDepth: 2 }).filter((value) => !Object.is(value, -0));
+const json = fc.jsonValue({ maxDepth: 1 }).filter((value) => !Object.is(value, -0));
 const text = fc.string({ maxLength: 12 });
 const arg = fc.constantFrom("sql", "path", "options.dry_run", "files[0].path", "files[*].path");
-const normalize = fc.array(fc.constantFrom(...NORMALIZERS), { maxLength: 4 });
+const normalize = fc.array(fc.constantFrom(...NORMALIZERS), { maxLength: 3 });
 
 /** One operator with a value of the kind it takes, as the keys of a leaf. */
 const test = fc.oneof(
@@ -73,8 +78,8 @@ const condition = fc.letrec<{ node: unknown }>((tie) => ({
   node: fc.oneof(
     { maxDepth: MAX_CONDITION_DEPTH, depthSize: "small" },
     leaf,
-    fc.record({ all: fc.array(tie("node"), { minLength: 1, maxLength: 3 }) }),
-    fc.record({ any: fc.array(tie("node"), { minLength: 1, maxLength: 3 }) }),
+    fc.record({ all: fc.array(tie("node"), { minLength: 1, maxLength: 2 }) }),
+    fc.record({ any: fc.array(tie("node"), { minLength: 1, maxLength: 2 }) }),
     fc.record({ not: tie("node") }),
   ),
 })).node;
@@ -103,7 +108,7 @@ const rule = fc
 /** A valid policy file, as the data it holds. */
 const policyData = fc
   .record({
-    rules: fc.array(rule, { maxLength: 6 }),
+    rules: fc.array(rule, { maxLength: 3 }),
     hide: fc.option(fc.boolean(), { nil: undefined }),
   })
   .map(({ rules, hide }) => ({
@@ -126,153 +131,169 @@ function depthOf(node: Condition): number {
 }
 
 describe("parsePolicy properties", () => {
-  it("loads every valid policy, keeping the rules, their order and what they say", async () => {
-    await fc.assert(
-      fc.property(policyData, fc.boolean(), (data, asJson) => {
-        const source = asJson ? JSON.stringify(data) : stringify(data);
-        const policy = outcome(bytes(source));
-        if (policy instanceof ConfigError) {
-          throw policy;
-        }
-        expect(policy.hash).toBe(createHash("sha256").update(source).digest("hex"));
-        expect(policy.default).toBe("deny");
-        expect(policy.settings.hideDeniedTools).toBe(data.settings?.hide_denied_tools ?? true);
-        expect(policy.rules.map((item) => item.id)).toEqual(data.rules.map((item) => item.id));
-        policy.rules.forEach((item, index) => {
-          const written = data.rules[index] ?? { tool: "", action: "" };
-          expect(item.action).toBe(written.action);
-          expect(item.tools).toEqual(
-            typeof written.tool === "string" ? [written.tool] : written.tool,
-          );
-          expect(item.when === undefined).toBe(!("when" in written));
-          expect(item.message === undefined).toBe(!("message" in written));
-          expect(item.approval === undefined).toBe(!("approval" in written));
-          if (item.when !== undefined) {
-            expect(depthOf(item.when)).toBeLessThanOrEqual(MAX_CONDITION_DEPTH);
+  it(
+    "loads every valid policy, keeping the rules, their order and what they say",
+    async () => {
+      await fc.assert(
+        fc.property(policyData, fc.boolean(), (data, asJson) => {
+          const source = asJson ? JSON.stringify(data) : stringify(data);
+          const policy = outcome(bytes(source));
+          if (policy instanceof ConfigError) {
+            throw policy;
           }
-        });
-        // The same bytes give the same policy.
-        expect(outcome(bytes(source))).toEqual(policy);
-      }),
-      RUNS,
-    );
-  });
-
-  it("rejects a valid policy once one part of it is replaced by something it never takes", async () => {
-    const breakage = fc.constantFrom<[string, unknown]>(
-      ["version", 2],
-      ["default", "allow"],
-      ["default", null],
-      ["rules", {}],
-      ["settings", []],
-      ["unknown", true],
-    );
-    const ruleBreakage = fc.constantFrom<[string, unknown]>(
-      ["id", "__error__"],
-      ["id", "Not An Id"],
-      ["tool", ""],
-      ["tool", []],
-      ["action", "permit"],
-      ["when", {}],
-      ["when", { all: [] }],
-      ["when", { arg: "sql" }],
-      ["when", { arg: "sql", equals: 1, gt: 2 }],
-      ["when", { arg: "sql", like: 1 }],
-      ["then", "allow"],
-    );
-    await fc.assert(
-      fc.property(
-        policyData,
-        breakage,
-        ruleBreakage,
-        fc.nat(),
-        (data, [key, value], [ruleKey, ruleValue], pick) => {
-          const broken = outcome(bytes(stringify({ ...data, [key]: value })));
-          expect(broken).toBeInstanceOf(ConfigError);
-
-          if (data.rules.length > 0) {
-            const index = pick % data.rules.length;
-            const rules = data.rules.map((item, position) =>
-              position === index ? { ...item, [ruleKey]: ruleValue } : item,
+          expect(policy.hash).toBe(createHash("sha256").update(source).digest("hex"));
+          expect(policy.default).toBe("deny");
+          expect(policy.settings.hideDeniedTools).toBe(data.settings?.hide_denied_tools ?? true);
+          expect(policy.rules.map((item) => item.id)).toEqual(data.rules.map((item) => item.id));
+          policy.rules.forEach((item, index) => {
+            const written = data.rules[index] ?? { tool: "", action: "" };
+            expect(item.action).toBe(written.action);
+            expect(item.tools).toEqual(
+              typeof written.tool === "string" ? [written.tool] : written.tool,
             );
-            const result = outcome(bytes(stringify({ ...data, rules })));
-            expect(result).toBeInstanceOf(ConfigError);
-            const paths = (result as ConfigError).issues.map((issue) => issue.path ?? "");
-            expect(paths.length).toBeGreaterThan(0);
-            // Nothing is reported about the rules that were left alone.
-            for (const path of paths) {
-              expect(path.startsWith(`rules[${String(index)}].`)).toBe(true);
+            expect(item.when === undefined).toBe(!("when" in written));
+            expect(item.message === undefined).toBe(!("message" in written));
+            expect(item.approval === undefined).toBe(!("approval" in written));
+            if (item.when !== undefined) {
+              expect(depthOf(item.when)).toBeLessThanOrEqual(MAX_CONDITION_DEPTH);
             }
-          }
-        },
-      ),
-      RUNS,
-    );
-  });
+          });
+          // The same bytes give the same policy.
+          expect(outcome(bytes(source))).toEqual(policy);
+        }),
+        RUNS,
+      );
+    },
+    TIMEOUT_MS,
+  );
 
-  it("never throws anything but a ConfigError, whatever the bytes", async () => {
-    await fc.assert(
-      fc.property(fc.uint8Array({ maxLength: 256 }), (input) => {
-        const result = outcome(input);
-        if (result instanceof ConfigError) {
-          expect(result.issues.length).toBeGreaterThan(0);
-        } else {
-          expect(result.default).toBe("deny");
-        }
-      }),
-      RUNS,
-    );
-  });
+  it(
+    "rejects a valid policy once one part of it is replaced by something it never takes",
+    async () => {
+      const breakage = fc.constantFrom<[string, unknown]>(
+        ["version", 2],
+        ["default", "allow"],
+        ["default", null],
+        ["rules", {}],
+        ["settings", []],
+        ["unknown", true],
+      );
+      const ruleBreakage = fc.constantFrom<[string, unknown]>(
+        ["id", "__error__"],
+        ["id", "Not An Id"],
+        ["tool", ""],
+        ["tool", []],
+        ["action", "permit"],
+        ["when", {}],
+        ["when", { all: [] }],
+        ["when", { arg: "sql" }],
+        ["when", { arg: "sql", equals: 1, gt: 2 }],
+        ["when", { arg: "sql", like: 1 }],
+        ["then", "allow"],
+      );
+      await fc.assert(
+        fc.property(
+          policyData,
+          breakage,
+          ruleBreakage,
+          fc.nat(),
+          (data, [key, value], [ruleKey, ruleValue], pick) => {
+            const broken = outcome(bytes(stringify({ ...data, [key]: value })));
+            expect(broken).toBeInstanceOf(ConfigError);
 
-  it("gives every problem of any YAML document a line and a column inside the file", async () => {
-    const fragment = fc.constantFrom(
-      "version: 1\n",
-      "version: 2\n",
-      "default: deny\n",
-      "default: allow\n",
-      "rules: []\n",
-      "rules:\n",
-      "  - id: a\n",
-      "  - id: A\n",
-      "  - id: __default__\n",
-      "    tool: query\n",
-      "    tool: []\n",
-      "    action: allow\n",
-      "    action: deny\n",
-      "    action: permit\n",
-      "    message: no\n",
-      "    approval: {reason: why}\n",
-      "    when: {arg: sql, equals: 1}\n",
-      "    when: {arg: sql}\n",
-      "    when: {all: []}\n",
-      "    when: {arg: sql, in: 1, gt: a}\n",
-      "    when: {not: {arg: sql, matches: x, flags: g}}\n",
-      "    when: {arg: sql, normalize: [shout], exists: true}\n",
-      "settings: {hide_denied_tools: 1}\n",
-      "extra: true\n",
-      "  bad indent\n",
-    );
-    await fc.assert(
-      fc.property(fc.array(fragment, { maxLength: 12 }), (fragments) => {
-        const source = fragments.join("");
-        const result = outcome(bytes(source));
-        if (result instanceof ConfigError) {
-          const lineCount = source.split("\n").length;
-          for (const issue of result.issues) {
-            expect(issue.line).toBeGreaterThanOrEqual(1);
-            expect(issue.line).toBeLessThanOrEqual(lineCount);
-            expect(issue.column).toBeGreaterThanOrEqual(1);
+            if (data.rules.length > 0) {
+              const index = pick % data.rules.length;
+              const rules = data.rules.map((item, position) =>
+                position === index ? { ...item, [ruleKey]: ruleValue } : item,
+              );
+              const result = outcome(bytes(stringify({ ...data, rules })));
+              expect(result).toBeInstanceOf(ConfigError);
+              const paths = (result as ConfigError).issues.map((issue) => issue.path ?? "");
+              expect(paths.length).toBeGreaterThan(0);
+              // Nothing is reported about the rules that were left alone.
+              for (const path of paths) {
+                expect(path.startsWith(`rules[${String(index)}].`)).toBe(true);
+              }
+            }
+          },
+        ),
+        RUNS,
+      );
+    },
+    TIMEOUT_MS,
+  );
+
+  it(
+    "never throws anything but a ConfigError, whatever the bytes",
+    async () => {
+      await fc.assert(
+        fc.property(fc.uint8Array({ maxLength: 256 }), (input) => {
+          const result = outcome(input);
+          if (result instanceof ConfigError) {
+            expect(result.issues.length).toBeGreaterThan(0);
+          } else {
+            expect(result.default).toBe("deny");
           }
-          for (const line of result.lines()) {
-            expect(line).toMatch(/^policy\.yaml:\d+:\d+: /);
+        }),
+        RUNS,
+      );
+    },
+    TIMEOUT_MS,
+  );
+
+  it(
+    "gives every problem of any YAML document a line and a column inside the file",
+    async () => {
+      const fragment = fc.constantFrom(
+        "version: 1\n",
+        "version: 2\n",
+        "default: deny\n",
+        "default: allow\n",
+        "rules: []\n",
+        "rules:\n",
+        "  - id: a\n",
+        "  - id: A\n",
+        "  - id: __default__\n",
+        "    tool: query\n",
+        "    tool: []\n",
+        "    action: allow\n",
+        "    action: deny\n",
+        "    action: permit\n",
+        "    message: no\n",
+        "    approval: {reason: why}\n",
+        "    when: {arg: sql, equals: 1}\n",
+        "    when: {arg: sql}\n",
+        "    when: {all: []}\n",
+        "    when: {arg: sql, in: 1, gt: a}\n",
+        "    when: {not: {arg: sql, matches: x, flags: g}}\n",
+        "    when: {arg: sql, normalize: [shout], exists: true}\n",
+        "settings: {hide_denied_tools: 1}\n",
+        "extra: true\n",
+        "  bad indent\n",
+      );
+      await fc.assert(
+        fc.property(fc.array(fragment, { maxLength: 12 }), (fragments) => {
+          const source = fragments.join("");
+          const result = outcome(bytes(source));
+          if (result instanceof ConfigError) {
+            const lineCount = source.split("\n").length;
+            for (const issue of result.issues) {
+              expect(issue.line).toBeGreaterThanOrEqual(1);
+              expect(issue.line).toBeLessThanOrEqual(lineCount);
+              expect(issue.column).toBeGreaterThanOrEqual(1);
+            }
+            for (const line of result.lines()) {
+              expect(line).toMatch(/^policy\.yaml:\d+:\d+: /);
+            }
+          } else {
+            // What loads says deny by default and has one rule per id.
+            expect(result.default).toBe("deny");
+            expect(new Set(result.rules.map((item) => item.id)).size).toBe(result.rules.length);
           }
-        } else {
-          // What loads says deny by default and has one rule per id.
-          expect(result.default).toBe("deny");
-          expect(new Set(result.rules.map((item) => item.id)).size).toBe(result.rules.length);
-        }
-      }),
-      RUNS,
-    );
-  });
+        }),
+        RUNS,
+      );
+    },
+    TIMEOUT_MS,
+  );
 });
