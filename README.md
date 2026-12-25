@@ -97,7 +97,7 @@ npm run check   # lint, typecheck, every test layer and the coverage gates
 | `npm run typecheck`        | `tsc --noEmit`                                           |
 | `npm test`                 | unit and property tests                                  |
 | `npm run test:integration` | integration tests against the compiled binary            |
-| `npm run test:e2e`         | end-to-end tests                                         |
+| `npm run test:e2e`         | end-to-end tests with the official MCP SDKs              |
 | `npm run test:coverage`    | unit, property and integration tests with coverage gates |
 | `npm run check`            | everything above; must be green before a pull request    |
 

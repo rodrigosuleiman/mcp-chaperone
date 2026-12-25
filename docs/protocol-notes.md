@@ -313,8 +313,26 @@ Notes for whoever writes the end-to-end tests:
   ([Backward Compatibility](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio#backward-compatibility)).
   The gateway must therefore relay `server/discover` and its error untouched, or the client
   will pick the wrong era.
-- Both packages are installed at exact versions when the first end-to-end test is added, and
-  re-checked then.
+- Both packages were installed at the exact versions above when the first end-to-end tests
+  were added (re-checked on 2026-12-24: still the `latest` tags).
+
+Observed while writing those tests, with the versions above:
+
+- On stdio the 2.x client sends its `server/discover` probe to a **second process** that it
+  starts from the same command and discards, in `auto` mode and when pinned to a revision
+  alike, and only then starts the process it will keep. A client that launches the gateway
+  therefore launches it twice per connection, and each gateway starts its own server. The
+  probe's stderr is discarded.
+- A 2.x server built with `serveStdio` serves both eras from one definition unless it is told
+  to reject legacy openings; it then answers `initialize` with `-32022`.
+- A 1.x server answers `server/discover` with `-32601`, which the 2.x client in `auto` mode
+  takes as a legacy server.
+- The 1.x client hands notifications to its handlers one turn of the event loop later than
+  responses. A progress notification that arrives in the same read as the response to its
+  request can therefore be reported as belonging to an unknown token and never reach the
+  caller. This happens with the client connected directly to a server, so it is the client's
+  behavior and not an effect of relaying. A test that counts progress notifications must not
+  let the result follow the last one immediately.
 
 ## 9. Default request timeouts
 

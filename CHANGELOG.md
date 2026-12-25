@@ -68,6 +68,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   cut at 256 characters, and the trace id is read from a well-formed W3C `traceparent`.
 - Tool-result builder for the answers the gateway will produce itself: a text block with
   `isError: true`, plus `resultType: "complete"` only when the request was modern.
+- End-to-end tests with the official MCP SDKs: a 1.x client and server (legacy era) and a 2.x
+  client and server (modern era) talk through the compiled gateway. They cover connecting,
+  listing and calling tools, resources and prompts, progress notifications, cancellation, the
+  2.x client's version negotiation against either server, and shutdown without leftover
+  processes. The SDKs are development dependencies only.
 
 ### Fixed
 

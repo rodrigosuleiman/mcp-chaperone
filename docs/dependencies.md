@@ -27,3 +27,12 @@ Development dependencies are pinned to exact versions and never ship in the publ
 | `typescript-eslint`      | Type-aware lint rules (strict preset).                                                      |
 | `eslint-config-prettier` | Turns off lint rules that conflict with the formatter.                                      |
 | `prettier`               | Formatting, checked as part of linting.                                                     |
+
+The official MCP SDKs are used by the end-to-end tests only, to put a real client and a real
+server on either side of the compiled gateway. The gateway itself never imports them (see
+[ADR-0001](adr/0001-message-level-proxy.md)).
+
+| Package                                                        | Why                                                                                       |
+| -------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `@modelcontextprotocol/sdk` (1.x)                              | Client and server of the legacy era (`initialize` handshake) for the end-to-end tests.    |
+| `@modelcontextprotocol/client`, `@modelcontextprotocol/server` | Client and server of the modern era (`2026-07-28`), and the client's version negotiation. |
