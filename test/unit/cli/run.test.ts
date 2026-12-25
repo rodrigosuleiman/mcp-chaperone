@@ -96,9 +96,11 @@ describe("run: before anything starts", () => {
   it("exits 78 when the policy file is missing or malformed", async () => {
     const missing = files.config(CONFIG_TEXT, null);
     const malformed = files.config(CONFIG_TEXT, "- not\n- a mapping\n");
+    const invalid = files.config(CONFIG_TEXT, "version: 1\ndefault: deny\nrules: [{id: r}]\n");
     for (const [file, text] of [
       [missing, "policy file not found"],
       [malformed, "policy file must contain a mapping"],
+      [invalid, "policy.yaml:3:9: rules[0].tool: is required (rule r)"],
     ] as const) {
       const proxy = fakeProxy();
       const process = fakeProcess({ startProxy: proxy.start });

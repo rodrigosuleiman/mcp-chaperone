@@ -104,11 +104,11 @@ export interface FileReader {
 const NODE_FS: FileReader = { openSync, fstatSync, readSync, closeSync };
 
 /**
- * Reads a whole file as UTF-8 text, refusing anything that is not a regular
- * file of at most {@link MAX_FILE_BYTES} bytes. `what` names the file in
- * error messages (`configuration`, `policy`).
+ * Reads a whole file, refusing anything that is not a regular file of at most
+ * {@link MAX_FILE_BYTES} bytes. `what` names the file in error messages
+ * (`configuration`, `policy`).
  */
-export function readTextFile(file: string, what: string, fs: FileReader = NODE_FS): string {
+export function readFileBytes(file: string, what: string, fs: FileReader = NODE_FS): Uint8Array {
   let descriptor: number;
   try {
     descriptor = fs.openSync(file, "r");
@@ -143,11 +143,7 @@ export function readTextFile(file: string, what: string, fs: FileReader = NODE_F
         ]);
       }
     }
-    try {
-      return new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, length));
-    } catch {
-      throw new ConfigError(file, [{ message: `${what} file is not valid UTF-8` }]);
-    }
+    return buffer.subarray(0, length);
   } catch (error) {
     if (error instanceof ConfigError) {
       throw error;
@@ -158,6 +154,25 @@ export function readTextFile(file: string, what: string, fs: FileReader = NODE_F
   } finally {
     fs.closeSync(descriptor);
   }
+}
+
+/**
+ * Decodes the bytes of a file as UTF-8 text. A byte order mark at the start
+ * is not part of the text.
+ *
+ * @throws ConfigError when the bytes are not valid UTF-8.
+ */
+export function decodeText(bytes: Uint8Array, file: string, what: string): string {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new ConfigError(file, [{ message: `${what} file is not valid UTF-8` }]);
+  }
+}
+
+/** Reads a whole file as UTF-8 text, within the limits of {@link readFileBytes}. */
+export function readTextFile(file: string, what: string, fs: FileReader = NODE_FS): string {
+  return decodeText(readFileBytes(file, what, fs), file, what);
 }
 
 function formatPath(path: readonly PropertyKey[]): string | undefined {
@@ -175,7 +190,12 @@ function formatPath(path: readonly PropertyKey[]): string | undefined {
     .join("");
 }
 
-function issueAt(document: ParsedYaml, path: readonly PropertyKey[], message: string): ConfigIssue {
+/** An issue about the key at `path`, with the position of that key in the file. */
+export function issueAt(
+  document: ParsedYaml,
+  path: readonly PropertyKey[],
+  message: string,
+): ConfigIssue {
   const formatted = formatPath(path);
   return {
     message,
@@ -247,11 +267,14 @@ function valueAt(root: YamlValue, path: readonly PropertyKey[]): YamlValue | und
 /**
  * Turns schema issues into messages of our own wording. The schema library's
  * default texts are not used, so that no message can ever repeat a value.
+ *
+ * @param annotate Given the path of an issue, what else to record about it.
  */
-function describeIssues(
+export function describeIssues(
   issues: readonly z.core.$ZodIssue[],
   data: YamlValue,
   document: ParsedYaml,
+  annotate: (path: readonly PropertyKey[]) => Partial<ConfigIssue> = () => ({}),
 ): ConfigIssue[] {
   const result: ConfigIssue[] = [];
   // One message per key: the first problem found with it.
@@ -260,7 +283,7 @@ function describeIssues(
     const key = JSON.stringify(path.map(String));
     if (!seen.has(key)) {
       seen.add(key);
-      result.push(issueAt(document, path, message));
+      result.push({ ...issueAt(document, path, message), ...annotate(path) });
     }
   };
   for (const issue of issues) {

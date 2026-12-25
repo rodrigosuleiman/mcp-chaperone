@@ -52,7 +52,7 @@ store:
 /** Writes a configuration file and, unless `policy` is `null`, a policy file next to it. */
 function configFile(
   config = CONFIG,
-  policy: string | null = "version: 1\ndefault: deny\n",
+  policy: string | null = "version: 1\ndefault: deny\nrules: []\n",
 ): string {
   counter += 1;
   const directory = join(scratch, `case-${String(counter)}`);
@@ -177,6 +177,30 @@ describe("compiled binary", () => {
     const malformed = runBin(["validate", "--config", configFile(CONFIG, "rules: [\n")]);
     expect(malformed).toMatchObject({ status: 78, stdout: "" });
     expect(malformed.stderr).toMatch(/^chaperone: .*policy\.yaml:\d+:\d+: invalid YAML: /);
+
+    const invalid = runBin([
+      "validate",
+      "--config",
+      configFile(
+        CONFIG,
+        "version: 1\ndefault: deny\nrules:\n" +
+          "  - {id: reads, tool: query, action: allow, when: {arg: sql, matches: 7}}\n" +
+          "  - {id: reads, tool: query, action: deny, approval: {}}\n",
+      ),
+    ]);
+    expect(invalid).toMatchObject({ status: 78, stdout: "" });
+    expect(invalid.stderr.split("\n")).toEqual([
+      expect.stringMatching(
+        /^chaperone: .*policy\.yaml:4:62: rules\[0\]\.when\.matches: must be a string \(rule reads\)$/,
+      ) as string,
+      expect.stringMatching(
+        /^chaperone: .*policy\.yaml:5:44: rules\[1\]\.approval: is only allowed when action is require_approval \(rule reads\)$/,
+      ) as string,
+      expect.stringMatching(
+        /^chaperone: .*policy\.yaml:5:6: rules\[1\]\.id: duplicate rule id, first used on line 4 \(rule reads\)$/,
+      ) as string,
+      "",
+    ]);
   });
 
   it("CL-33 run exits 78 without a configuration file, with nothing on stdout", () => {

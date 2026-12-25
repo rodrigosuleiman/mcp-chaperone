@@ -8,9 +8,10 @@ Security gateway for MCP tool calls: declarative allow/deny policy, human approv
 actions, and a tamper-evident audit trail. Sits between any MCP client and server.
 
 > **Status: early development.** Do not rely on it to protect anything yet. What exists today is
-> the transparent stdio proxy (`chaperone run`) and configuration loading. **Policy enforcement,
-> approvals and the audit trail are not implemented yet: tool calls are relayed without being
-> evaluated.** The gateway is being built in small, reviewed pull requests.
+> the transparent stdio proxy (`chaperone run`) and the loading of the configuration and policy
+> files. **Policy enforcement, approvals and the audit trail are not implemented yet: tool calls
+> are relayed without being evaluated.** The gateway is being built in small, reviewed pull
+> requests.
 
 ## What it will do
 
@@ -84,6 +85,59 @@ store:
   holds the upstream back while the gateway is relaying, but once the gateway is shutting down
   or the upstream is gone, output the client leaves unread for `upstream.shutdown_grace_ms` is
   discarded and the gateway exits.
+
+## Policy file
+
+The policy is a YAML file of ordered rules. `default: deny` is required and is the only default
+there is: what no rule allows does not pass.
+
+```yaml
+version: 1
+default: deny
+
+rules:
+  - id: read-only-sql # unique; a-z, 0-9 and -
+    tool: query # a name, a glob (* and ?) or a list of them
+    when:
+      all:
+        - arg: sql
+          normalize: [strip_sql_comments, collapse_whitespace, trim, lower]
+          matches: '^select\s'
+        - arg: sql
+          normalize: [strip_sql_comments]
+          not_contains: ";"
+    action: allow
+
+  - id: writes-need-approval
+    tool: query
+    when:
+      arg: sql
+      normalize: [strip_sql_comments, collapse_whitespace, trim, lower]
+      matches: '^(insert|update|delete)\s'
+    action: require_approval
+    approval:
+      reason: Data modification requires sign-off.
+
+  - id: no-ddl
+    tool: query
+    action: deny
+    message: Schema changes are not allowed through the agent.
+```
+
+- A condition is `all`, `any`, `not`, or a test on one argument: `arg`, optionally `normalize`,
+  and exactly one operator among `equals`, `not_equals`, `in`, `not_in`, `matches`,
+  `not_matches` (with optional `flags`: `i`, `m`, `s`), `contains`, `not_contains`,
+  `starts_with`, `ends_with`, `gt`, `gte`, `lt`, `lte`, `exists`, `type`, `max_length` and
+  `min_length`.
+- The file is validated strictly by `run` and `validate` before anything starts. An unknown key,
+  operator or normalizer, a duplicate rule id, an operator given the wrong kind of value, or
+  `message` outside a `deny` rule rejects the whole file; nothing is ignored and nothing falls
+  back to a more permissive reading. Errors name the file, line, column and rule, and never
+  repeat a value.
+- Limits: 500 rules, conditions nested 8 levels deep, patterns of 1,000 characters, messages of
+  500 characters.
+- Not implemented yet: argument paths and regular expressions are not parsed when the file is
+  loaded, and rules are not evaluated.
 
 ## Security suite
 

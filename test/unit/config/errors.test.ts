@@ -40,6 +40,19 @@ describe("ConfigError", () => {
     expect(error.issues[0]?.path).toBe("a\r\nb.\u2028c\u0085\t");
   });
 
+  it("names the policy rule an issue is in, after the message", () => {
+    const error = new ConfigError("policy.yaml", [
+      { message: "must be a list", path: "rules[2].when.in", line: 9, column: 7, rule: "no-ddl" },
+      { message: "is required", path: "rules[3].id", line: 12, column: 5 },
+      { message: "odd", rule: "a\nb" },
+    ]);
+    expect(error.lines()).toEqual([
+      "policy.yaml:9:7: rules[2].when.in: must be a list (rule no-ddl)",
+      "policy.yaml:12:5: rules[3].id: is required",
+      "policy.yaml: odd (rule a\\x0ab)",
+    ]);
+  });
+
   it("ignores a column without a line", () => {
     expect(new ConfigError("f", [{ message: "m", column: 4 }]).lines()).toEqual(["f: m"]);
   });

@@ -2,9 +2,17 @@ export { ConfigError } from "./errors.js";
 export type { ConfigIssue } from "./errors.js";
 export { interpolate } from "./interpolate.js";
 export type { Environment, InterpolationResult } from "./interpolate.js";
-export { describeExpected, loadConfig, MAX_FILE_BYTES, readTextFile } from "./load.js";
+export {
+  decodeText,
+  describeExpected,
+  describeIssues,
+  issueAt,
+  loadConfig,
+  MAX_FILE_BYTES,
+  readFileBytes,
+  readTextFile,
+} from "./load.js";
 export type { FileReader, GatewayConfig, LoadConfigOptions } from "./load.js";
-export { checkPolicyFile } from "./policy-file.js";
 export { configFileSchema, LOG_LEVELS } from "./schema.js";
 export type { ConfigFile, LogLevel } from "./schema.js";
 export { MAX_YAML_DEPTH, MAX_YAML_VALUES, parseYaml } from "./yaml.js";

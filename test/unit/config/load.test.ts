@@ -6,11 +6,12 @@ import { afterAll, describe, expect, it } from "vitest";
 
 import type { ConfigIssue, FileReader, GatewayConfig } from "../../../src/config/index.js";
 import {
-  checkPolicyFile,
   ConfigError,
   describeExpected,
   loadConfig,
+  decodeText,
   MAX_FILE_BYTES,
+  readFileBytes,
   readTextFile,
 } from "../../../src/config/index.js";
 
@@ -814,6 +815,20 @@ describe("readTextFile", () => {
     expect(fs.closed).toEqual([7]);
   });
 
+  it("hands out the bytes as they are, and the text without a byte order mark", () => {
+    const marked = Uint8Array.of(0xef, 0xbb, 0xbf, ...text);
+    expect([...readFileBytes("/f", "policy", reader(marked, {}, 2))]).toEqual([...marked]);
+    expect(readTextFile("/f", "policy", reader(marked))).toBe("version: 1\n");
+    expect(decodeText(marked, "/f", "policy")).toBe("version: 1\n");
+    expect(decodeText(new Uint8Array(0), "/f", "policy")).toBe("");
+    expect(failure(() => decodeText(Uint8Array.of(0xc3, 0x28), "/f", "policy")).issues).toEqual([
+      { message: "policy file is not valid UTF-8" },
+    ]);
+    expect(failure(() => readTextFile("/f", "policy", reader(Uint8Array.of(0xff)))).issues).toEqual(
+      [{ message: "policy file is not valid UTF-8" }],
+    );
+  });
+
   it("stops reading, and closes the file, as soon as it is above the size limit", () => {
     // The file reports no size at all: only what is read counts.
     const fs = reader(new Uint8Array(MAX_FILE_BYTES + 5000), {}, 65_536);
@@ -865,58 +880,5 @@ describe("describeExpected", () => {
     expect(describeExpected("record")).toBe("must be a mapping");
     expect(describeExpected("something new")).toBe("has the wrong type");
     expect(describeExpected("constructor")).toBe("has the wrong type");
-  });
-});
-
-describe("checkPolicyFile", () => {
-  it("accepts a file that holds a YAML mapping", () => {
-    expect(() => {
-      checkPolicyFile(write("version: 1\ndefault: deny\nrules: []\n", "policy.yaml"));
-    }).not.toThrow();
-  });
-
-  it("reports a file that does not exist", () => {
-    const missing = join(scratch, "nowhere", "policy.yaml");
-    expect(
-      failure(() => {
-        checkPolicyFile(missing);
-      }).lines(),
-    ).toEqual([`${missing}: policy file not found`]);
-  });
-
-  it("reports invalid YAML with its position", () => {
-    const file = write("version: 1\nrules: [\n", "policy.yaml");
-    const error = failure(() => {
-      checkPolicyFile(file);
-    });
-    expect(error.file).toBe(file);
-    expect(error.issues).toEqual([
-      {
-        message: expect.stringMatching(/^invalid YAML: /) as string,
-        line: expect.any(Number) as number,
-        column: expect.any(Number) as number,
-      },
-    ]);
-  });
-
-  it.each([
-    ["an empty file", ""],
-    ["a list", "- id: rule\n"],
-    ["a scalar", "deny\n"],
-  ])("rejects %s", (_label, text) => {
-    expect(
-      failure(() => {
-        checkPolicyFile(write(text, "policy.yaml"));
-      }).issues,
-    ).toEqual([{ message: "policy file must contain a mapping", line: 1, column: 1 }]);
-  });
-
-  it("rejects custom tags and recursive aliases like the configuration loader does", () => {
-    expect(() => {
-      checkPolicyFile(write("rules: !include other.yaml\n", "policy.yaml"));
-    }).toThrow(ConfigError);
-    expect(() => {
-      checkPolicyFile(write("rules: &r [*r]\n", "policy.yaml"));
-    }).toThrow(ConfigError);
   });
 });
