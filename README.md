@@ -138,6 +138,37 @@ rules:
   `__proto__`, `constructor` and `toString` are keys like any other, and nothing is taken from
   a prototype. A key does not reach into a list and an index does not reach into a mapping. A
   path has at most 16 segments, counting each key, index and wildcard.
+- A test is about the value its path leads to, and nothing is ever converted: `1` is not `"1"`,
+  `0` is not `false`, and `""` is not `null`.
+
+  | Operator                   | Value it takes | Satisfied when                                    |
+  | -------------------------- | -------------- | ------------------------------------------------- |
+  | `equals`, `not_equals`     | any            | it is (or is not) deeply equal to the operand     |
+  | `in`, `not_in`             | any            | it is equal to some item of the list (or to none) |
+  | `contains`, `not_contains` | string or list | the substring, or an equal item, is (not) there   |
+  | `starts_with`, `ends_with` | string         | it has the prefix or the suffix                   |
+  | `gt`, `gte`, `lt`, `lte`   | number         | the comparison holds                              |
+  | `max_length`, `min_length` | string or list | its length is within the bound                    |
+  | `type`                     | any            | its JSON type is the one named                    |
+  | `exists`                   | none           | `true`: the path resolves; `false`: it does not   |
+
+  Objects are equal when they have the same keys and values in any order; lists when they have
+  the same items in the same order. A string is measured in Unicode code points, a list in
+  items. `contains` looks for a substring only when the value and the operand are both strings,
+  and compares the items of a list whole.
+
+- **A test is false when its path does not resolve, or when the value has a type the operator
+  does not take, and that includes the negated operators.** `not_contains: ";"` is false when
+  the argument is missing or is a number. The only test that is true of a missing argument is
+  `exists: false`. So write `allow` rules narrowly and let the default deny the rest, and use
+  `exists: false` to deny a call for leaving a field out.
+- With `[*]` a test is true when **some** element satisfies it. That holds for the negated
+  operators too: `files[*].path` with `not_equals: /tmp` is true when some path is not `/tmp`,
+  not when none is. To say "no element is `/tmp`", wrap the positive test in `not`.
+- A test whose answer cannot be established is indeterminate, never true or false: that is a
+  string of more than 262,144 UTF-16 code units given to `contains` or `not_contains`, even as
+  one element among many. An indeterminate test is a reason to deny the call, never to move on
+  to the next rule.
 - The file is validated strictly by `run` and `validate` before anything starts. An unknown key,
   operator or normalizer, a duplicate rule id, an operator given the wrong kind of value, a
   malformed argument path, or `message` outside a `deny` rule rejects the whole file; nothing is
@@ -147,8 +178,9 @@ rules:
   characters, messages of 500 characters, an approval wait of at most 86,400 seconds (one
   day). The wildcards of one path go through at most 10,000 elements of a call's arguments;
   above that the path is not resolved and the result is indeterminate.
-- Not implemented yet: regular expressions are not compiled when the file is loaded, and rules
-  are not evaluated.
+- Not implemented yet: regular expressions are not compiled when the file is loaded and are
+  not matched (`matches` and `not_matches` are indeterminate on any string), normalizers are
+  not applied, and rules are not evaluated against calls.
 
 ## Security suite
 

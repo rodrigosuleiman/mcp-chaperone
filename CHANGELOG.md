@@ -82,18 +82,6 @@ test:security` runs them against the compiled gateway and writes `docs/security-
 - First attack cases, on resource exhaustion: 1 GiB without a line feed from the client and
   from the upstream, a single line of 100 MiB from the upstream, and a client that stops
   reading while the upstream keeps sending.
-
-### Fixed
-
-- The executable exits quietly when its output pipe is closed instead of printing a stack trace.
-- The gateway no longer hangs when the client stops reading its output without closing it.
-  Once the gateway is shutting down, or the upstream is gone, a client that takes nothing for
-  the shutdown grace period (`upstream.shutdown_grace_ms`) is treated as gone: the output still
-  owed to it, including the `-32603` answers to pending tool calls, is discarded, a warning is
-  logged, and the gateway exits. Before that, the gateway waited for the client indefinitely
-  and did not exit even on `SIGTERM`. While the gateway is relaying normally nothing changes:
-  a client that stops reading still holds the upstream back for as long as it likes. The
-  executable also bounds its final flush of stdout and stderr to two seconds.
 - Policy file loader: the policy is validated strictly before anything starts, by `run` and by
   `validate`. `default: deny` is required and is the only default accepted; an unknown key, a
   rule id that is malformed, reserved or used twice, an unknown action, operator or normalizer,
@@ -111,3 +99,25 @@ test:security` runs them against the compiled gateway and writes `docs/security-
   against the arguments of a call using own data properties only, so `__proto__`, `constructor`
   and inherited names are plain keys and no accessor is ever called. The wildcards of one path
   go through at most 10,000 elements; above that the result is indeterminate.
+- Policy operators: `equals`, `not_equals`, `in`, `not_in`, `contains`, `not_contains`,
+  `starts_with`, `ends_with`, `gt`, `gte`, `lt`, `lte`, `exists`, `type`, `max_length` and
+  `min_length` are applied to what an argument path leads to, without any type coercion.
+  Equality is deep, ignores the order of object keys and reads own data properties only; string
+  length is counted in Unicode code points. A test is false when the path does not resolve or
+  the value has a type the operator does not take, negated operators included, and only
+  `exists: false` is true of a missing argument. With a wildcard a test is true when some
+  element satisfies it. A string longer than 262,144 code units given to `contains` or
+  `not_contains` makes the test indeterminate, as does every pattern test for now: patterns
+  are not matched yet.
+
+### Fixed
+
+- The executable exits quietly when its output pipe is closed instead of printing a stack trace.
+- The gateway no longer hangs when the client stops reading its output without closing it.
+  Once the gateway is shutting down, or the upstream is gone, a client that takes nothing for
+  the shutdown grace period (`upstream.shutdown_grace_ms`) is treated as gone: the output still
+  owed to it, including the `-32603` answers to pending tool calls, is discarded, a warning is
+  logged, and the gateway exits. Before that, the gateway waited for the client indefinitely
+  and did not exit even on `SIGTERM`. While the gateway is relaying normally nothing changes:
+  a client that stops reading still holds the upstream back for as long as it likes. The
+  executable also bounds its final flush of stdout and stderr to two seconds.

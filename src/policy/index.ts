@@ -1,4 +1,12 @@
 export { loadPolicy, parsePolicy } from "./loader.js";
+export {
+  jsonEquals,
+  jsonTypeOf,
+  MAX_TESTED_STRING_LENGTH,
+  testValue,
+  testValues,
+} from "./operators.js";
+export type { Verdict } from "./operators.js";
 export { MAX_PATH_SEGMENTS, MAX_WILDCARD_ELEMENTS, parsePath, resolvePath } from "./path.js";
 export type { ParsedPath, Resolution, Segment } from "./path.js";
 export {
