@@ -120,8 +120,9 @@ test:security` runs them against the compiled gateway and writes `docs/security-
   listed, and never change what is forwarded. White space is the Unicode `White_Space`
   property plus U+FEFF, so `collapse_whitespace` turns every Unicode space into the plain space
   that `\s` matches. `strip_sql_comments` follows the lexical rules of PostgreSQL (nested block
-  comments, quoted and dollar-quoted text left alone) and keeps the rest of the text as it is
-  where servers disagree about where a string ends. `path` resolves `.`, `..`, `//` and `\`
+  comments, quoted and dollar-quoted text left alone) with its default settings: a backslash
+  is an ordinary character in `'...'` and an escape in `E'...'`. It keeps the rest of the text
+  as it is where even that server has no single reading of it. `path` resolves `.`, `..`, `//` and `\`
   without touching the disk and keeps a `..` that goes above the root. `url_decode` decodes
   once, as UTF-8, and an invalid sequence makes the test false. A value that is not a string
   makes the test false; a string of more than 262,144 code units before or after any

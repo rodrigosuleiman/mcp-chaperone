@@ -239,11 +239,24 @@ rules:
       such as `^select\s`. The exception is a comment between two characters that would mean
       something else joined than apart (`-/**/-`, `/` and `*`, the parts of a `$tag$`): it
       leaves one space, so that the result never holds a comment that was not in the text.
-    - Where servers disagree about where a string ends, it stops and keeps the rest of the
-      text as it is, comments included: at a backslash inside `'...'` (an escape in
-      `E'...'` strings, an ordinary character otherwise) and at a `$tag$` glued to a letter,
-      a digit, an underscore or a dollar sign. A test then sees more than the server runs,
-      never less.
+      The same goes for a comment right before an `E` that opens an escape string, or
+      between that `E` and its quote.
+    - Strings are read as PostgreSQL reads them by default
+      (`standard_conforming_strings = on`). In `'...'` a backslash is an ordinary character:
+      `'\'` is a whole string, and in `SELECT '\'; DE/**/LETE FROM users` the comment is
+      code and is removed. In `E'...'` a backslash takes the character after it: `E'\''` is
+      a whole string and `E'\'` is not. **A server with `standard_conforming_strings = off`
+      reads a backslash as an escape in every string, ends some strings elsewhere, and can
+      run text that this normalizer took for a comment. Do not rely on it for such a
+      server.**
+    - Where it cannot tell what the text means, it stops and keeps the rest of the text as
+      it is, comments included: at a backslash in a string that follows an `E` glued to a
+      number or a dollar sign (`1e'...'`, which older servers read as an escape string and
+      newer ones reject) and at a `$tag$` glued to a letter, a digit, an underscore or a
+      dollar sign. That is the cautious side for an `allow` rule, which then sees more than
+      the server runs. It is not for a `deny` or `require_approval` rule that looks for a
+      word: a comment left in can split the word or hide what follows it. Such rules are a
+      second line; the first is an `allow` rule narrow enough that this text does not pass.
     - It is not an SQL parser, and other servers read comments differently: MySQL does not
       nest block comments, runs the text inside `/*! ... */`, and has `#` comments and
       backslash escapes in every string. Do not rely on it for a server that is not

@@ -497,18 +497,131 @@ describe("strip_sql_comments", () => {
     expect(strip("a/**/$$ -- x $$ -- y")).toBe("a $$ -- x $$ ");
   });
 
-  it("stops at a backslash inside single quotes, where servers disagree on where the string ends", () => {
-    // Read as an escape string the first statement ends after `--'`, and the
-    // rest runs. Nothing after the backslash is taken out.
-    const escape = "select E'\\'--'; delete from t -- x";
-    expect(strip(escape)).toBe(escape);
-    const plain = "select '\\'--'; delete from t /* x */";
-    expect(strip(plain)).toBe(plain);
-    expect(strip("select 1 /* a */, 'c:\\dir' -- b")).toBe("select 1 , 'c:\\dir' -- b");
-    expect(strip("/* a */ select '\\\\' /* b */")).toBe(" select '\\\\' /* b */");
+  it("takes a backslash for an ordinary character in a plain string", () => {
+    // The string is '\' and the rest is code: a comment in it is removed,
+    // so a rule that looks for the word sees it whole.
+    expect(strip("SELECT '\\'; DE/**/LETE FROM users")).toBe("SELECT '\\'; DELETE FROM users");
+    expect(strip("select '\\'; delete /* x */ from users -- y")).toBe(
+      "select '\\'; delete  from users ",
+    );
+    expect(strip("select 1 /* a */, 'c:\\dir' -- b")).toBe("select 1 , 'c:\\dir' ");
+    expect(strip("/* a */ select '\\\\' /* b */")).toBe(" select '\\\\' ");
+    expect(strip("select 'a\\''b' -- x")).toBe("select 'a\\''b' ");
+    // The quote after the backslash ends the string, so this one opens a comment.
+    expect(strip("select '\\'--'; delete from t")).toBe("select '\\'");
+    // Other prefixes do not make a backslash an escape.
+    for (const prefix of ["N", "n", "B", "X", "U&", "u&", "_", "x"]) {
+      expect(strip(`select ${prefix}'\\' /* c */, 1`)).toBe(`select ${prefix}'\\' , 1`);
+    }
     // A backslash anywhere else is a character like any other.
     expect(strip("select \\ -- x")).toBe("select \\ ");
+    expect(strip("select \\' -- x' -- y")).toBe("select \\' -- x' ");
     expect(strip("select $$ \\ $$ -- x")).toBe("select $$ \\ $$ ");
+  });
+
+  it("takes a backslash for an escape in an E'...' string", () => {
+    // E'\'' is a whole string: the backslash takes the quote after it.
+    expect(strip("SELECT E'\\''; DE/**/LETE FROM users")).toBe("SELECT E'\\''; DELETE FROM users");
+    expect(strip("select e'\\'' /* a */, 1 -- b")).toBe("select e'\\'' , 1 ");
+    // E'\' is not: everything after it is inside the string, comments included.
+    const open = "SELECT E'\\'; DE/**/LETE FROM users";
+    expect(strip(open)).toBe(open);
+    // The string is '-- and the statement after it runs: it has to stay.
+    expect(strip("select E'\\'--'; delete from t -- x")).toBe("select E'\\'--'; delete from t ");
+    expect(strip("select e'\\'--'; delete from t /* x */")).toBe("select e'\\'--'; delete from t ");
+    // An escaped backslash does not take the quote.
+    expect(strip("select E'\\\\' /* a */ -- b")).toBe("select E'\\\\'  ");
+    expect(strip("select E'\\\\\\'' /* a */")).toBe("select E'\\\\\\'' ");
+    expect(strip("select E'a\\nb -- c' -- d")).toBe("select E'a\\nb -- c' ");
+    // A doubled quote stays inside the same escape string.
+    expect(strip("select E'a''\\'b' -- x")).toBe("select E'a''\\'b' ");
+    expect(strip("select E'''' -- x")).toBe("select E'''' ");
+    expect(strip("select E'' -- x")).toBe("select E'' ");
+    // Never closed: kept up to the end.
+    expect(strip("select E'a\\' -- x")).toBe("select E'a\\' -- x");
+    expect(strip("select E'a\\")).toBe("select E'a\\");
+    expect(strip("select E'a''")).toBe("select E'a''");
+    // The E is the prefix wherever it is a word of its own.
+    for (const before of ["", "(", ",", "=", "'a'", '"a"', "$$a$$", "1 ", "\n", "||", "é ", ";"]) {
+      expect(strip(`${before}E'\\'--'; delete from t -- x`), before).toBe(
+        `${before}E'\\'--'; delete from t `,
+      );
+    }
+  });
+
+  it("does not take an E inside a name for the prefix of an escape string", () => {
+    // `xE` and `name` are identifiers, and the string after them is a plain one.
+    expect(strip("select xE'\\' /* a */, 1")).toBe("select xE'\\' , 1");
+    expect(strip("select name'\\' -- a")).toBe("select name'\\' ");
+    expect(strip("select _e'\\' -- a")).toBe("select _e'\\' ");
+    expect(strip("select ée'\\' -- a")).toBe("select ée'\\' ");
+    expect(strip("select a1e'\\' -- a")).toBe("select a1e'\\' ");
+    expect(strip("select a$e'\\' -- a")).toBe("select a$e'\\' ");
+    expect(strip("select ee'\\' -- a")).toBe("select ee'\\' ");
+    // An E that is not right before the quote is not a prefix at all.
+    expect(strip("select e '\\' -- a")).toBe("select e '\\' ");
+    expect(strip("select 1e '\\' /* a */")).toBe("select 1e '\\' ");
+    expect(strip("select 1e,'\\' /* a */")).toBe("select 1e,'\\' ");
+    // A word starts again after a string.
+    expect(strip("select e'a'e'\\'--'; delete from t -- x")).toBe(
+      "select e'a'e'\\'--'; delete from t ",
+    );
+    expect(strip("select \"a\"e'\\'--'; delete from t -- x")).toBe(
+      "select \"a\"e'\\'--'; delete from t ",
+    );
+    expect(strip("select x'a'e'\\'--'; delete from t -- x")).toBe(
+      "select x'a'e'\\'--'; delete from t ",
+    );
+  });
+
+  it("keeps an E apart from what a removed comment separated it from", () => {
+    // The server reads `x`, a comment, and an escape string. Without the
+    // space the result would read `xE` and a plain string, and the statement
+    // after it would be taken for a comment.
+    expect(strip("select x/**/E'\\'--'; delete from t -- y")).toBe(
+      "select x E'\\'--'; delete from t ",
+    );
+    expect(strip("select x--\nE'\\'--'; delete from t")).toBe("select x\nE'\\'--'; delete from t");
+    expect(strip("select a/**/b/**/e'\\'--'; delete from t")).toBe(
+      "select ab e'\\'--'; delete from t",
+    );
+    expect(strip("select 1/**/e'\\'' -- y")).toBe("select 1 e'\\'' ");
+    // Only what follows the last comment decides.
+    expect(strip("select a/**/be'\\' -- y")).toBe("select a be'\\' ");
+    expect(strip("select 1/**/be'\\' -- y")).toBe("select 1 be'\\' ");
+    // No space where nothing is joined.
+    expect(strip("select (/**/E'\\'' -- y")).toBe("select (E'\\'' ");
+    expect(strip("/**/E'\\'' -- y")).toBe("E'\\'' ");
+    expect(strip("DE/**/LETE 'x'")).toBe("DELETE 'x'");
+    // And the other way around: an E and a quote that a comment kept apart stay apart.
+    expect(strip("select E/**/'\\' -- y")).toBe("select E '\\' ");
+    expect(strip("select e--\n'\\' -- y")).toBe("select e\n'\\' ");
+    expect(strip("select E /**/'\\' -- y")).toBe("select E '\\' ");
+    for (const text of [
+      "select x/**/E'\\'--'; delete from t -- y",
+      "select E/**/'\\'--'; delete from t -- y",
+      "select 1/**/e'\\'--'; delete from t -- y",
+      "select a/**/1e'\\'--'; delete from t -- y",
+    ]) {
+      expect(strip(strip(text)), text).toBe(strip(text));
+    }
+  });
+
+  it("stops at a backslash in a string after an E glued to a number or a dollar sign", () => {
+    // Older servers read `1e'...'` as a number and an escape string; newer
+    // ones reject it. Nothing after the backslash is taken out.
+    for (const glued of ["1e", "1E", "12e", "$1e", "$e", "1_e", "1ae"]) {
+      const text = `select ${glued}'\\'--'; delete from t -- x`;
+      expect(strip(text), glued).toBe(text);
+      const after = `/* a */ select ${glued}'\\' /* b */`;
+      expect(strip(after), glued).toBe(` select ${glued}'\\' /* b */`);
+    }
+    expect(strip("select a/**/1e'\\'--'; delete from t -- y")).toBe(
+      "select a 1e'\\'--'; delete from t -- y",
+    );
+    // Without a backslash there is nothing to disagree about.
+    expect(strip("select 1e'a' -- x")).toBe("select 1e'a' ");
+    expect(strip("select $1e'a''b' /* x */")).toBe("select $1e'a''b' ");
   });
 
   it("stops at a dollar-quote delimiter glued to an identifier or a number", () => {

@@ -29,6 +29,8 @@ const sqlUnit = fc.constantFrom(
   "\\",
   "a",
   "t",
+  "e",
+  "E",
   "1",
   "_",
   " ",
@@ -82,9 +84,20 @@ const code = fc
   })
   .map((text) => kept(` ${text} `));
 
+/** A plain string, in which a backslash is a character like any other, at its end too. */
 const singleQuoted = fc
-  .array(fc.oneof(inside("'"), fc.constant("''")), { maxLength: 3 })
+  .array(fc.oneof(inside("'"), fc.constant("''"), fc.constant("\\")), { maxLength: 3 })
   .map((parts) => kept(`'${parts.join("")}'`));
+
+/** An escape string, in which a backslash takes the character after it. */
+const escapeString = fc
+  .tuple(
+    fc.constantFrom("E", "e"),
+    fc.array(fc.oneof(inside("'"), fc.constantFrom("''", "\\'", "\\\\", "\\n", "\\-", "\\/")), {
+      maxLength: 3,
+    }),
+  )
+  .map(([prefix, parts]) => kept(`${prefix}'${parts.join("")}'`));
 
 const doubleQuoted = fc
   .array(fc.oneof(inside('"'), fc.constant('""'), fc.constant("\\")), { maxLength: 3 })
@@ -112,7 +125,10 @@ const wellFormedSql = fc
   .tuple(
     code,
     fc.array(
-      fc.tuple(fc.oneof(singleQuoted, doubleQuoted, dollarQuoted, lineComment, blockComment), code),
+      fc.tuple(
+        fc.oneof(singleQuoted, escapeString, doubleQuoted, dollarQuoted, lineComment, blockComment),
+        code,
+      ),
       { maxLength: 8 },
     ),
   )

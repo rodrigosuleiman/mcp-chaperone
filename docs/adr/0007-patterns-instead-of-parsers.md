@@ -46,12 +46,18 @@ Conditions match patterns over arguments. They do not parse them.
   than 262,144 UTF-16 code units, coming in or going out, makes the test indeterminate, and so
   does a run of more than 30 combining marks given to Unicode normalization, whose cost grows
   with the square of the length of such a run.
-- A normalizer that has to guess errs toward showing the test more text, never less.
-  `strip_sql_comments` scans by the lexical rules of one server, PostgreSQL, and where the end
-  of a string depends on who reads it (a backslash inside single quotes, a dollar-quote
-  delimiter glued to an identifier) it stops and leaves the rest of the text as it is,
-  comments included. Removing something the server would run hides it from the policy;
-  leaving a comment in only makes an `allow` rule harder to satisfy.
+- A normalizer follows one reading of the text and says which. `strip_sql_comments` scans by
+  the lexical rules of one server, PostgreSQL, with its default settings: in `'...'` a
+  backslash is an ordinary character, and in `E'...'` it takes the character after it. So
+  `SELECT '\'; DE/**/LETE FROM users` has a comment in code, which is removed, and
+  `SELECT E'\'; ...` is one unterminated string, which is kept.
+- Where the text has no single reading even for that server (a string after an `E` glued to a
+  number, which older versions read as an escape string and newer ones reject; a dollar-quote
+  delimiter glued to an identifier), the scan stops and leaves the rest of the text as it is,
+  comments included. Neither choice is safe for every rule. Removing something the server
+  would run hides it from an `allow` rule; leaving a comment in can hide a word from a `deny`
+  rule that looks for it. Stopping favors the `allow` rule, because a policy is meant to be a
+  narrow allowlist, and the cases left are ones a current server rejects.
 - The documentation says what this does not do. A pattern over SQL is not an SQL parser, and a
   policy built on patterns is to be written as a narrow allowlist with everything else denied,
   backed by least privilege in the system behind the tool.
@@ -103,8 +109,13 @@ needs alternation or a class.
   with very many patterns uses memory in proportion.
 - Removing comments is not parsing. The scan knows one dialect, and a server that reads
   comments or strings differently (block comments that do not nest, comments that are
-  executed, backslash escapes in every string) can be shown text that the policy saw
-  differently. The documentation says which dialect, and that the normalizer is not to be
+  executed, backslash escapes in every string, which PostgreSQL itself does with
+  `standard_conforming_strings = off`) can be shown text that the policy saw differently.
+- An earlier version stopped at every backslash inside single quotes, on the grounds that a
+  comment left in could only make a test see more than the server runs. That was wrong for
+  rules that deny: with the default settings the string ends at the quote after the
+  backslash, the rest is code, and a comment left in it kept a `deny` rule from seeing the
+  word it was looking for. The documentation says which dialect, and that the normalizer is not to be
   relied on for another.
 - The policy can only be as right as a pattern can be. Known ways around pattern-based
   policies are tracked as cases in the security suite and listed with the limitations of the

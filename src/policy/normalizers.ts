@@ -228,6 +228,34 @@ function quotedEnd(text: string, start: number, quote: number, stop: number): nu
 }
 
 /**
+ * Where the escape string (`E'...'`) whose opening quote is at `start` ends,
+ * or `-1` when it never does. In such a string a backslash takes the
+ * character after it, a quote included, and a doubled quote stands for a
+ * quote.
+ */
+function escapeStringEnd(text: string, start: number): number {
+  let index = start + 1;
+  while (index < text.length) {
+    const unit = text.charCodeAt(index);
+    if (unit === BACKSLASH) {
+      index += 2;
+    } else if (unit !== SINGLE_QUOTE) {
+      index += 1;
+    } else if (text.charCodeAt(index + 1) === SINGLE_QUOTE) {
+      index += 2;
+    } else {
+      return index + 1;
+    }
+  }
+  return -1;
+}
+
+/** Whether a code unit is the letter that makes the string after it an escape string. */
+function isEscapePrefix(unit: number): boolean {
+  return unit === 0x45 || unit === 0x65;
+}
+
+/**
  * Where the dollar-quoted string whose opening delimiter is `delimiter` ends,
  * searching from `from`, or `-1` when it never does. Every stretch between
  * two dollar signs is looked at once: a delimiter holds no dollar sign but
@@ -278,13 +306,15 @@ function blockCommentEnd(text: string, start: number): number {
 /**
  * Whether removing the comments between `last` and `unit` would put together
  * two characters that read differently joined than apart: the two halves of
- * a comment opener, or the parts of a dollar-quote delimiter.
+ * a comment opener, the parts of a dollar-quote delimiter, or an `E` and the
+ * quote of a string, which together open an escape string.
  */
 function joinsIntoSomethingElse(last: number, unit: number, tagPending: boolean): boolean {
   return (
     (unit === HYPHEN && last === HYPHEN) ||
     (unit === ASTERISK && last === SLASH) ||
     (unit === DOLLAR && isIdentifierPart(last)) ||
+    (unit === SINGLE_QUOTE && isEscapePrefix(last)) ||
     (tagPending && continuesTag(unit))
   );
 }
@@ -303,15 +333,29 @@ function joinsIntoSomethingElse(last: number, unit: number, tagPending: boolean)
 // string that was not in the text, and stripping twice would not give the
 // same as stripping once.
 //
-// Where servers disagree about what the text means, the scan stops and the
-// rest of the text is kept as it is, comments included. Leaving a comment in
-// can only make a test see more than the server runs; taking out something
-// the server runs would hide it from the policy. That happens at:
+// Strings in single quotes are read as PostgreSQL reads them by default
+// (`standard_conforming_strings = on`):
 //
-// - a backslash inside a string in single quotes. It escapes the character
-//   after it in an `E'...'` string, and in every string of a server set up
-//   that way, and is an ordinary character otherwise, so where the string
-//   ends depends on who reads it;
+// - in `'...'` a backslash is an ordinary character, so `'\'` is a whole
+//   string and what follows it is code, whose comments are removed;
+// - in `E'...'` and `e'...'` a backslash takes the character after it, so
+//   `E'\''` is a whole string and `E'\'` is not. The `E` is that prefix when
+//   it is a word of its own, which it also is right after a comment: a
+//   comment removed in front of it then leaves one space, so that the result
+//   reads the same way.
+//
+// A server set up to read a backslash as an escape in every string
+// (`standard_conforming_strings = off`) ends some strings elsewhere. For that
+// server the result can hide text that it runs. The documentation says so.
+//
+// Where it cannot be told what the text means, the scan stops and the rest
+// of the text is kept as it is, comments included. That is not the safe
+// side for every rule: a rule that looks for a word can miss it when a
+// comment that was left in splits it or follows it. It happens at:
+//
+// - a backslash inside a string in single quotes that follows an `E` glued
+//   to a number or a dollar sign (`1e'...'`, `$1e'...'`), which older servers
+//   read as an escape string and newer ones reject;
 // - a dollar-quote delimiter right after a letter, a digit, an underscore, a
 //   dollar sign or a character outside ASCII, where it is part of an
 //   identifier or the start of a string depending on what came before and on
@@ -328,7 +372,31 @@ function stripSqlComments(text: string): string {
   let joint = false;
   /** What is kept ends in a dollar sign and characters that could go on to be a delimiter. */
   let tagPending = false;
+  /**
+   * The word that what is kept ends in: letters, digits, underscores and
+   * dollar signs since the last other character or removed comment.
+   */
+  const word = {
+    length: 0,
+    /** It starts as an identifier does. */
+    isName: false,
+    last: NOTHING,
+    /** A comment was removed right before it, and what came before the comment is a word too. */
+    joined: false,
+  };
   let index = 0;
+
+  const extendWord = (unit: number): void => {
+    if (word.length === 0) {
+      word.isName = startsTag(unit);
+    }
+    word.length += 1;
+    word.last = unit;
+  };
+  const endWord = (): void => {
+    word.length = 0;
+    word.joined = false;
+  };
 
   while (index < text.length) {
     const unit = text.charCodeAt(index);
@@ -351,20 +419,42 @@ function stripSqlComments(text: string): string {
         pieces.push(" ");
         last = SPACE;
         tagPending = false;
+        endWord();
+      } else {
+        // The server reads what follows the comment as a new word; the
+        // result, with the comment gone, reads it as more of the same one.
+        word.joined = word.length > 0;
+        word.length = 0;
       }
     }
     if (unit === SINGLE_QUOTE || unit === DOUBLE_QUOTE) {
-      const end = quotedEnd(text, index, unit, unit === SINGLE_QUOTE ? BACKSLASH : NOTHING);
+      let end: number;
+      if (unit === SINGLE_QUOTE && word.length > 0 && isEscapePrefix(word.last)) {
+        if (word.joined) {
+          // Nothing was kept since the comment but this word, so the space
+          // lands where the comment was and the word stays one of its own.
+          pieces.push(" ");
+        }
+        if (word.length === 1) {
+          end = escapeStringEnd(text, index);
+        } else {
+          end = quotedEnd(text, index, unit, word.isName ? NOTHING : BACKSLASH);
+        }
+      } else {
+        end = quotedEnd(text, index, unit, NOTHING);
+      }
       if (end === -1) {
         break;
       }
       index = end;
       tagPending = false;
+      endWord();
     } else if (unit === DOLLAR) {
       const open = dollarDelimiterEnd(text, index);
       if (open === -1) {
         index += 1;
         tagPending = true;
+        extendWord(unit);
         continue;
       }
       if (isIdentifierPart(index > kept ? text.charCodeAt(index - 1) : last)) {
@@ -374,11 +464,17 @@ function stripSqlComments(text: string): string {
       if (end === -1) {
         break;
       }
-      // Nothing is pending here: a delimiter after a pending dollar sign stopped the scan.
+      // Nothing is pending here, and no word either: a delimiter after a
+      // pending dollar sign, or glued to a word, stopped the scan.
       index = end;
     } else {
       index += 1;
       tagPending &&= continuesTag(unit);
+      if (isIdentifierPart(unit)) {
+        extendWord(unit);
+      } else {
+        endWord();
+      }
     }
   }
   pieces.push(text.slice(kept));
