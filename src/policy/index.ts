@@ -7,6 +7,12 @@ export {
   testValues,
 } from "./operators.js";
 export type { Verdict } from "./operators.js";
+export {
+  MAX_COMBINING_SEQUENCE,
+  MAX_NORMALIZED_STRING_LENGTH,
+  normalizeValue,
+} from "./normalizers.js";
+export type { Normalization } from "./normalizers.js";
 export { MAX_PATH_SEGMENTS, MAX_WILDCARD_ELEMENTS, parsePath, resolvePath } from "./path.js";
 export type { ParsedPath, Resolution, Segment } from "./path.js";
 export { compilePattern, MAX_PATTERN_PROGRAM_SIZE } from "./regex.js";

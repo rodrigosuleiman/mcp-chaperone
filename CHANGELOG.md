@@ -115,6 +115,17 @@ test:security` runs them against the compiled gateway and writes `docs/security-
   rejects the file, with the line and column of the pattern and without repeating it. A string
   longer than 262,144 code units makes the test indeterminate. `\s`, `\d`, `\w` and `\b` are
   ASCII only; Unicode classes such as `\p{L}` are supported. New runtime dependency: `re2js`.
+- Policy normalizers: `trim`, `lower`, `collapse_whitespace`, `nfkc`, `strip_sql_comments`,
+  `path` and `url_decode` prepare a copy of a string argument for its test, in the order
+  listed, and never change what is forwarded. White space is the Unicode `White_Space`
+  property plus U+FEFF, so `collapse_whitespace` turns every Unicode space into the plain space
+  that `\s` matches. `strip_sql_comments` follows the lexical rules of PostgreSQL (nested block
+  comments, quoted and dollar-quoted text left alone) and keeps the rest of the text as it is
+  where servers disagree about where a string ends. `path` resolves `.`, `..`, `//` and `\`
+  without touching the disk and keeps a `..` that goes above the root. `url_decode` decodes
+  once, as UTF-8, and an invalid sequence makes the test false. A value that is not a string
+  makes the test false; a string of more than 262,144 code units before or after any
+  normalizer, or more than 30 combining marks in a row given to `nfkc`, makes it indeterminate.
 
 ### Fixed
 

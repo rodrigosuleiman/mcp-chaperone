@@ -42,6 +42,16 @@ Conditions match patterns over arguments. They do not parse them.
 - Text is prepared for matching by normalizers named in the condition (lower-casing,
   collapsing white space, removing SQL comments, normalizing a path, and so on), which work on
   a copy: what is forwarded is never what was normalized.
+- A normalizer is a single pass over the text and is bounded like a pattern: a string of more
+  than 262,144 UTF-16 code units, coming in or going out, makes the test indeterminate, and so
+  does a run of more than 30 combining marks given to Unicode normalization, whose cost grows
+  with the square of the length of such a run.
+- A normalizer that has to guess errs toward showing the test more text, never less.
+  `strip_sql_comments` scans by the lexical rules of one server, PostgreSQL, and where the end
+  of a string depends on who reads it (a backslash inside single quotes, a dollar-quote
+  delimiter glued to an identifier) it stops and leaves the rest of the text as it is,
+  comments included. Removing something the server would run hides it from the policy;
+  leaving a comment in only makes an `allow` rule harder to satisfy.
 - The documentation says what this does not do. A pattern over SQL is not an SQL parser, and a
   policy built on patterns is to be written as a narrow allowlist with everything else denied,
   backed by least privilege in the system behind the tool.
@@ -85,11 +95,17 @@ needs alternation or a class.
   separate condition under `not`.
 - Some classes mean something narrower than in JavaScript: `\s`, `\d`, `\w` and `\b` are ASCII
   only, so a no-break space is not `\s`. A policy that must treat Unicode spaces as white space
-  normalizes the text first or names the class (`[\s\p{Z}]`). With `m`, a line ends at a line
+  normalizes the text first (`collapse_whitespace` turns each of them into a plain space) or
+  names the class (`[\s\p{Z}]`). With `m`, a line ends at a line
   feed only.
 - Case-insensitive matching folds one character to one character. `ß` does not match `SS`.
 - Every compiled pattern keeps a cache of automaton states, which the engine bounds; a policy
   with very many patterns uses memory in proportion.
+- Removing comments is not parsing. The scan knows one dialect, and a server that reads
+  comments or strings differently (block comments that do not nest, comments that are
+  executed, backslash escapes in every string) can be shown text that the policy saw
+  differently. The documentation says which dialect, and that the normalizer is not to be
+  relied on for another.
 - The policy can only be as right as a pattern can be. Known ways around pattern-based
   policies are tracked as cases in the security suite and listed with the limitations of the
   project, not hidden.

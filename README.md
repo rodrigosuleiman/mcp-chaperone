@@ -171,12 +171,66 @@ rules:
     one, or that is malformed, rejects the policy file when it is loaded. Write a negative
     lookahead as a separate test under `not`.
   - `\s`, `\d`, `\w` and `\b` are ASCII only. A no-break space or an em space is **not** `\s`:
-    to treat Unicode spaces as white space, name them (`[\s\p{Z}]`). Unicode classes such as
+    to treat Unicode spaces as white space, normalize with `collapse_whitespace` first, which
+    turns every one of them into a plain space, or name them (`[\s\p{Z}]`). Unicode classes such as
     `\p{L}` and `\p{Greek}` work, and a character outside the Basic Multilingual Plane is one
     character.
   - A pattern has at most 1,000 characters and may compile to at most 2,000 instructions,
     which only large counted repetitions such as `(\w+\s*){1,1000}` exceed. Patterns are
     compiled once, when the file is loaded.
+- `normalize` lists normalizers, applied in order to a copy of the argument before the test.
+  The argument itself is never changed: what is forwarded is what was received. Normalizers
+  take strings only; on any other value the test is false.
+
+  | Normalizer            | What it does                                                                     |
+  | --------------------- | -------------------------------------------------------------------------------- |
+  | `trim`                | removes white space at both ends                                                 |
+  | `lower`               | lower case by the Unicode rules, the same in every locale                        |
+  | `collapse_whitespace` | turns every run of white space into one space                                    |
+  | `nfkc`                | Unicode compatibility normalization: `ｓｅｌｅｃｔ` becomes `select`             |
+  | `strip_sql_comments`  | removes `--` and `/* */` comments, leaving quoted text alone                     |
+  | `path`                | `\` becomes `/`, then `//`, `.` and `..` are resolved, without touching the disk |
+  | `url_decode`          | one pass of percent-decoding; an invalid sequence makes the test false           |
+  - White space is every character with the Unicode `White_Space` property (no-break space, em
+    space, ideographic space, line and paragraph separators, vertical tab, U+0085 and the
+    rest) and U+FEFF. Zero-width characters such as U+200B are not white space.
+  - `lower` turns `İ` (U+0130) into `i` followed by a combining dot (U+0307), and leaves `ß` as
+    it is.
+  - `nfkc` also composes a letter with its combining mark and turns Unicode spaces and
+    fullwidth punctuation into their ASCII forms. It does **not** make look-alikes equal: a
+    Cyrillic `а` stays different from a Latin `a`. Put it first, so that the normalizers after
+    it see the plain characters.
+  - `strip_sql_comments` follows the lexical rules of PostgreSQL: `--` runs to the end of the
+    line, block comments nest, and nothing is a comment inside `'...'`, `"..."` or a
+    dollar-quoted string (`$$...$$`, `$tag$...$tag$`). An unterminated comment is removed up to
+    the end; an unterminated string is kept up to the end.
+    - A comment is replaced by nothing, not by a space: `DE/**/LETE` becomes `DELETE` and
+      `SELECT/**/1` becomes `SELECT1`. So pair it with a pattern that asks for white space,
+      such as `^select\s`. The exception is a comment between two characters that would mean
+      something else joined than apart (`-/**/-`, `/` and `*`, the parts of a `$tag$`): it
+      leaves one space, so that the result never holds a comment that was not in the text.
+    - Where servers disagree about where a string ends, it stops and keeps the rest of the
+      text as it is, comments included: at a backslash inside `'...'` (an escape in
+      `E'...'` strings, an ordinary character otherwise) and at a `$tag$` glued to a letter,
+      a digit, an underscore or a dollar sign. A test then sees more than the server runs,
+      never less.
+    - It is not an SQL parser, and other servers read comments differently: MySQL does not
+      nest block comments, runs the text inside `/*! ... */`, and has `#` comments and
+      backslash escapes in every string. Do not rely on it for a server that is not
+      PostgreSQL.
+  - `path` works on the text alone: it does not resolve symbolic links and knows nothing of
+    the directory the server runs in. A `..` with nothing left to go up from stays, at the
+    root too (`/a/../../etc` becomes `/../etc`), so the result does not look like a path inside
+    any directory. A final slash is kept when there was one; the empty string stays empty, and
+    a relative path with nothing left becomes `.`. Only `.` and `..` are special: `...`, `. `
+    and Unicode dots are names like any other.
+  - `url_decode` decodes once: `%252e` becomes `%2e`, not `.`. `+` stays a plus sign. The
+    bytes are read as UTF-8, and a `%` without two hexadecimal digits or bytes that are not
+    well-formed UTF-8 (an overlong encoding of `.` included) make the test false. A server
+    that decodes twice sees something the policy did not.
+  - Order matters: `[url_decode, path]` resolves an encoded `..`, `[path, url_decode]` does
+    not.
+
 - **A test is false when its path does not resolve, or when the value has a type the operator
   does not take, and that includes the negated operators.** `not_contains: ";"` is false when
   the argument is missing or is a number. The only test that is true of a missing argument is
@@ -187,8 +241,11 @@ rules:
   not when none is. To say "no element is `/tmp`", wrap the positive test in `not`.
 - A test whose answer cannot be established is indeterminate, never true or false: that is a
   string of more than 262,144 UTF-16 code units given to `contains`, `not_contains`, `matches`
-  or `not_matches`, even as one element among many. An indeterminate test is a reason to deny
-  the call, never to move on to the next rule.
+  or `not_matches`, even as one element among many; a string of more than 262,144 code units
+  given to a normalizer or produced by one; or more than 30 combining marks in a row given to
+  `nfkc`, which no text of a real language has and which would take normalization a very
+  long time. An indeterminate test is a reason to deny the call, never to move on to the next
+  rule.
 - The file is validated strictly by `run` and `validate` before anything starts. An unknown key,
   operator or normalizer, a duplicate rule id, an operator given the wrong kind of value, a
   pattern that is invalid or needs backtracking, a malformed argument path, or `message` outside
@@ -198,7 +255,8 @@ rules:
   characters and 2,000 compiled instructions, messages of 500 characters, an approval wait of at
   most 86,400 seconds (one day). The wildcards of one path go through at most 10,000 elements of
   a call's arguments; above that the path is not resolved and the result is indeterminate.
-- Not implemented yet: normalizers are not applied, and rules are not evaluated against calls.
+- Not implemented yet: rules are not evaluated against calls, so nothing here is applied to a
+  call yet.
 
 ## Security suite
 
