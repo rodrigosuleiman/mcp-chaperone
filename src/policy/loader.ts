@@ -11,6 +11,8 @@ import {
 import type { ConfigIssue, FileReader, ParsedYaml, YamlValue } from "../config/index.js";
 import { parsePath } from "./path.js";
 import type { Segment } from "./path.js";
+import { compilePattern } from "./regex.js";
+import type { CompiledPattern } from "./regex.js";
 import {
   JSON_TYPES,
   MAX_CONDITION_DEPTH,
@@ -262,10 +264,20 @@ class Builder {
     if (this.issues.length > before) {
       return undefined;
     }
+    let pattern: CompiledPattern | undefined;
+    if (operator === "matches" || operator === "not_matches") {
+      // Checked above: the pattern is a string within the limit, and so are the flags.
+      const compilation = compilePattern(operand as string, (flags ?? "") as string);
+      if (!compilation.ok) {
+        this.#reject([...path, operator], compilation.message);
+        return undefined;
+      }
+      ({ pattern } = compilation);
+    }
     const test =
-      operator === "matches" || operator === "not_matches"
-        ? { operator, value: operand, flags: flags ?? "" }
-        : { operator, value: operand };
+      pattern === undefined
+        ? { operator, value: operand }
+        : { operator, value: operand, flags: flags ?? "", pattern };
     // Every part was checked above against what its operator takes.
     return { kind: "leaf", arg: arg as string, path: segments, normalize, test: test as Test };
   }
@@ -338,7 +350,8 @@ function deepFreeze<T>(value: T): T {
  * unknown key, a missing `default: deny`, a rule id used twice or reserved, a
  * condition without exactly one operator, an argument path that is malformed
  * or too long, an operator given the wrong kind
- * of value, an unknown normalizer, `message` outside a `deny` rule or
+ * of value, a pattern that is not a valid regular expression or that needs
+ * backtracking (lookahead, lookbehind, a backreference), an unknown normalizer, `message` outside a `deny` rule or
  * `approval` outside a `require_approval` rule each reject the whole file.
  * Nothing about a policy is ever guessed or defaulted to something more
  * permissive.

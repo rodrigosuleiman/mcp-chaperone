@@ -82,6 +82,63 @@ test:security` runs them against the compiled gateway and writes `docs/security-
 - First attack cases, on resource exhaustion: 1 GiB without a line feed from the client and
   from the upstream, a single line of 100 MiB from the upstream, and a client that stops
   reading while the upstream keeps sending.
+- Policy file loader: the policy is validated strictly before anything starts, by `run` and by
+  `validate`. `default: deny` is required and is the only default accepted; an unknown key, a
+  rule id that is malformed, reserved or used twice, an unknown action, operator or normalizer,
+  a condition without exactly one operator, an operator given the wrong kind of value, an empty
+  `all` or `any`, `message` outside a `deny` rule or `approval` outside a `require_approval`
+  rule each reject the whole file. Limits: 500 rules, combinators nested 8 deep, patterns of
+  1,000 characters, messages of 500, an approval wait of 86,400 seconds (one day), which also
+  bounds `approval.wait_seconds` in the configuration. Every problem is reported at once with file, line, column
+  and the id of the rule it is in, and no message repeats a value from the file. The loaded
+  policy is immutable and carries the SHA-256 of the file's bytes. Rules are not enforced yet.
+- Argument paths: `arg` is parsed when the policy is loaded (keys separated by dots, `[n]`,
+  `[*]`, and quoted keys such as `headers."x.custom"`), and a malformed path or one with more
+  than 16 segments rejects the file, with the character where it goes wrong. A path is resolved
+  against the arguments of a call using own data properties only, so `__proto__`, `constructor`
+  and inherited names are plain keys and no accessor is ever called. The wildcards of one path
+  go through at most 10,000 elements; above that the result is indeterminate.
+- Policy operators: `equals`, `not_equals`, `in`, `not_in`, `contains`, `not_contains`,
+  `starts_with`, `ends_with`, `gt`, `gte`, `lt`, `lte`, `exists`, `type`, `max_length` and
+  `min_length` are applied to what an argument path leads to, without any type coercion.
+  Equality is deep, ignores the order of object keys and reads own data properties only; string
+  length is counted in Unicode code points. A test is false when the path does not resolve or
+  the value has a type the operator does not take, negated operators included, and only
+  `exists: false` is true of a missing argument. With a wildcard a test is true when some
+  element satisfies it. A string longer than 262,144 code units given to `contains` or
+  `not_contains` makes the test indeterminate.
+- Policy patterns: `matches` and `not_matches` take a regular expression in the RE2 syntax,
+  with the flags `i`, `m` and `s`, and are matched in time linear in the length of the text,
+  without backtracking, so that no argument can stall the gateway. There is no implicit anchor.
+  Patterns are compiled once, when the policy is loaded: a pattern that is malformed, that uses
+  lookahead, lookbehind or a backreference, or that compiles to more than 2,000 instructions
+  rejects the file, with the line and column of the pattern and without repeating it. A string
+  longer than 262,144 code units makes the test indeterminate. `\s`, `\d`, `\w` and `\b` are
+  ASCII only; Unicode classes such as `\p{L}` are supported. New runtime dependency: `re2js`.
+- Policy normalizers: `trim`, `lower`, `collapse_whitespace`, `nfkc`, `strip_sql_comments`,
+  `path` and `url_decode` prepare a copy of a string argument for its test, in the order
+  listed, and never change what is forwarded. White space is the Unicode `White_Space`
+  property plus U+FEFF, so `collapse_whitespace` turns every Unicode space into the plain space
+  that `\s` matches. `strip_sql_comments` follows the lexical rules of PostgreSQL (nested block
+  comments, quoted and dollar-quoted text left alone) with its default settings: a backslash
+  is an ordinary character in `'...'` and an escape in `E'...'`. It keeps the rest of the text
+  as it is where even that server has no single reading of it. `path` resolves `.`, `..`, `//` and `\`
+  without touching the disk and keeps a `..` that goes above the root. `url_decode` decodes
+  once, as UTF-8, and an invalid sequence makes the test false. A value that is not a string
+  makes the test false; a string of more than 262,144 code units before or after any
+  normalizer, or more than 30 combining marks in a row given to `nfkc`, makes it indeterminate.
+- Policy evaluation: a tool call is decided by the first rule, in file order, that is about
+  the tool and whose `when` is true; a call that no rule decides is denied (`__default__`).
+  Tool names are compared exactly, with `*` and `?` as the only glob characters. `all` and
+  `any` stop at the first condition that settles them. A call that cannot be evaluated (a test
+  that is indeterminate, anything that fails, arguments that are not an object, a tool name of
+  more than 1,024 code units) is denied with `__error__`, and the rule in question is never
+  skipped in favor of a later one. A decision carries the action, the rule id, the rule's
+  message, the approval options (the rule's wait replaces the configured one) and the hash of
+  the policy file. An explanation of a decision lists every rule that was looked at and what
+  each of its conditions came to, without repeating the tool name or any argument. The
+  evaluation is pure; the gateway does not apply it to calls yet.
+- ADR-0002: first matching rule wins; deny by default.
 
 ### Fixed
 
@@ -94,20 +151,3 @@ test:security` runs them against the compiled gateway and writes `docs/security-
   and did not exit even on `SIGTERM`. While the gateway is relaying normally nothing changes:
   a client that stops reading still holds the upstream back for as long as it likes. The
   executable also bounds its final flush of stdout and stderr to two seconds.
-- Policy file loader: the policy is validated strictly before anything starts, by `run` and by
-  `validate`. `default: deny` is required and is the only default accepted; an unknown key, a
-  rule id that is malformed, reserved or used twice, an unknown action, operator or normalizer,
-  a condition without exactly one operator, an operator given the wrong kind of value, an empty
-  `all` or `any`, `message` outside a `deny` rule or `approval` outside a `require_approval`
-  rule each reject the whole file. Limits: 500 rules, combinators nested 8 deep, patterns of
-  1,000 characters, messages of 500, an approval wait of 86,400 seconds (one day), which also
-  bounds `approval.wait_seconds` in the configuration. Every problem is reported at once with file, line, column
-  and the id of the rule it is in, and no message repeats a value from the file. The loaded
-  policy is immutable and carries the SHA-256 of the file's bytes. Regular expressions are not
-  compiled yet, and rules are not enforced yet.
-- Argument paths: `arg` is parsed when the policy is loaded (keys separated by dots, `[n]`,
-  `[*]`, and quoted keys such as `headers."x.custom"`), and a malformed path or one with more
-  than 16 segments rejects the file, with the character where it goes wrong. A path is resolved
-  against the arguments of a call using own data properties only, so `__proto__`, `constructor`
-  and inherited names are plain keys and no accessor is ever called. The wildcards of one path
-  go through at most 10,000 elements; above that the result is indeterminate.

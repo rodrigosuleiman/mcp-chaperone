@@ -124,6 +124,34 @@ rules:
     message: Schema changes are not allowed through the agent.
 ```
 
+- **How a call is decided.** Rules are tried in the order of the file. The first rule that is
+  about the tool and whose `when` is true decides the call, and no rule after it is looked at:
+  put the narrow rules first. A rule without `when` decides every call of its tools. A call
+  that no rule decides is denied.
+  - `tool` is a name, a glob or a list of them. Names are compared exactly: case matters and
+    nothing is trimmed or normalized. In a glob, `*` stands for any run of characters, the
+    empty one included, and `?` for exactly one character. There are no classes, no escapes
+    and no negation, and `.`, `+`, `[` and the like are plain characters.
+  - `all` is true when every condition is, `any` when at least one is, `not` when its
+    condition is false. Conditions are evaluated in the order written, and `all` and `any`
+    stop at the first one that settles them.
+  - **A call that cannot be evaluated is denied.** When a test of the rule being tried is
+    indeterminate (see below) or anything fails, the evaluation stops and the call is denied.
+    The rule is never skipped in favor of a later one, which might allow the call. A rule
+    about another tool is not evaluated at all.
+  - Every decision names what made it: the id of the rule, `__default__` when no rule decided,
+    or `__error__` when the call could not be evaluated. No rule can take those ids.
+    `__error__` means "denied because of where the evaluation stopped", not "denied by that
+    rule": without the rule, the next one would have had its say.
+  - The call is also denied with `__error__` when its arguments are not an object (absent
+    arguments and `null` are evaluated like `{}`) or when the tool name is longer than 1,024
+    UTF-16 code units.
+  - A `require_approval` rule may set `approval.wait_seconds`, which replaces the configured
+    `approval.wait_seconds` for calls it decides (`0` included), `approval.reason` and
+    `approval.approvers`.
+  - The evaluation is a pure function of the policy file and the call: the same file and the
+    same call always give the same decision, and neither is changed
+    ([ADR-0002](docs/adr/0002-first-match-deny-by-default.md)).
 - A condition is `all`, `any`, `not`, or a test on one argument: `arg`, optionally `normalize`,
   and exactly one operator among `equals`, `not_equals`, `in`, `not_in`, `matches`,
   `not_matches` (with optional `flags`: `i`, `m`, `s`), `contains`, `not_contains`,
@@ -138,17 +166,141 @@ rules:
   `__proto__`, `constructor` and `toString` are keys like any other, and nothing is taken from
   a prototype. A key does not reach into a list and an index does not reach into a mapping. A
   path has at most 16 segments, counting each key, index and wildcard.
+- A test is about the value its path leads to, and nothing is ever converted: `1` is not `"1"`,
+  `0` is not `false`, and `""` is not `null`.
+
+  | Operator                   | Value it takes | Satisfied when                                    |
+  | -------------------------- | -------------- | ------------------------------------------------- |
+  | `equals`, `not_equals`     | any            | it is (or is not) deeply equal to the operand     |
+  | `in`, `not_in`             | any            | it is equal to some item of the list (or to none) |
+  | `matches`, `not_matches`   | string         | the pattern is (or is not) found in it            |
+  | `contains`, `not_contains` | string or list | the substring, or an equal item, is (not) there   |
+  | `starts_with`, `ends_with` | string         | it has the prefix or the suffix                   |
+  | `gt`, `gte`, `lt`, `lte`   | number         | the comparison holds                              |
+  | `max_length`, `min_length` | string or list | its length is within the bound                    |
+  | `type`                     | any            | its JSON type is the one named                    |
+  | `exists`                   | none           | `true`: the path resolves; `false`: it does not   |
+
+  Objects are equal when they have the same keys and values in any order; lists when they have
+  the same items in the same order. A string is measured in Unicode code points, a list in
+  items. `contains` looks for a substring only when the value and the operand are both strings,
+  and compares the items of a list whole.
+
+- `matches` and `not_matches` take a regular expression in the
+  [RE2 syntax](https://github.com/google/re2/wiki/Syntax), matched in time linear in the length
+  of the text: the pattern is yours, but the text is chosen by the model, and no text can make
+  a match run away ([ADR-0007](docs/adr/0007-patterns-instead-of-parsers.md)).
+  - There is no implicit anchor: `drop` matches anywhere in the string. Use `^` and `$`, which
+    mean the start and the end of the whole string.
+  - `flags` holds any of `i` (ignore case, by Unicode simple case folding: `é` matches `É`, but
+    `ß` does not match `SS`), `m` (`^` and `$` also match at every line feed) and `s` (`.` also
+    matches a line feed).
+  - Lookahead, lookbehind and backreferences do not exist in this syntax. A pattern that uses
+    one, or that is malformed, rejects the policy file when it is loaded. Write a negative
+    lookahead as a separate test under `not`.
+  - `\s`, `\d`, `\w` and `\b` are ASCII only. A no-break space or an em space is **not** `\s`:
+    to treat Unicode spaces as white space, normalize with `collapse_whitespace` first, which
+    turns every one of them into a plain space, or name them (`[\s\p{Z}]`). Unicode classes such as
+    `\p{L}` and `\p{Greek}` work, and a character outside the Basic Multilingual Plane is one
+    character.
+  - A pattern has at most 1,000 characters and may compile to at most 2,000 instructions,
+    which only large counted repetitions such as `(\w+\s*){1,1000}` exceed. Patterns are
+    compiled once, when the file is loaded.
+- `normalize` lists normalizers, applied in order to a copy of the argument before the test.
+  The argument itself is never changed: what is forwarded is what was received. Normalizers
+  take strings only; on any other value the test is false, negated operators included. The
+  one operator that ignores `normalize` is `exists`, which is about the path and not about
+  the value.
+
+  | Normalizer            | What it does                                                                     |
+  | --------------------- | -------------------------------------------------------------------------------- |
+  | `trim`                | removes white space at both ends                                                 |
+  | `lower`               | lower case by the Unicode rules, the same in every locale                        |
+  | `collapse_whitespace` | turns every run of white space into one space                                    |
+  | `nfkc`                | Unicode compatibility normalization: `ｓｅｌｅｃｔ` becomes `select`             |
+  | `strip_sql_comments`  | removes `--` and `/* */` comments, leaving quoted text alone                     |
+  | `path`                | `\` becomes `/`, then `//`, `.` and `..` are resolved, without touching the disk |
+  | `url_decode`          | one pass of percent-decoding; an invalid sequence makes the test false           |
+  - White space is every character with the Unicode `White_Space` property (no-break space, em
+    space, ideographic space, line and paragraph separators, vertical tab, U+0085 and the
+    rest) and U+FEFF. Zero-width characters such as U+200B are not white space.
+  - `lower` turns `İ` (U+0130) into `i` followed by a combining dot (U+0307), and leaves `ß` as
+    it is.
+  - `nfkc` also composes a letter with its combining mark and turns Unicode spaces and
+    fullwidth punctuation into their ASCII forms. It does **not** make look-alikes equal: a
+    Cyrillic `а` stays different from a Latin `a`. Put it first, so that the normalizers after
+    it see the plain characters.
+  - `strip_sql_comments` follows the lexical rules of PostgreSQL: `--` runs to the end of the
+    line, block comments nest, and nothing is a comment inside `'...'`, `"..."` or a
+    dollar-quoted string (`$$...$$`, `$tag$...$tag$`). An unterminated comment is removed up to
+    the end; an unterminated string is kept up to the end.
+    - A comment is replaced by nothing, not by a space: `DE/**/LETE` becomes `DELETE` and
+      `SELECT/**/1` becomes `SELECT1`. So pair it with a pattern that asks for white space,
+      such as `^select\s`. The exception is a comment between two characters that would mean
+      something else joined than apart (`-/**/-`, `/` and `*`, the parts of a `$tag$`): it
+      leaves one space, so that the result never holds a comment that was not in the text.
+      The same goes for a comment right before an `E` that opens an escape string, or
+      between that `E` and its quote.
+    - Strings are read as PostgreSQL reads them by default
+      (`standard_conforming_strings = on`). In `'...'` a backslash is an ordinary character:
+      `'\'` is a whole string, and in `SELECT '\'; DE/**/LETE FROM users` the comment is
+      code and is removed. In `E'...'` a backslash takes the character after it: `E'\''` is
+      a whole string and `E'\'` is not. **A server with `standard_conforming_strings = off`
+      reads a backslash as an escape in every string, ends some strings elsewhere, and can
+      run text that this normalizer took for a comment. Do not rely on it for such a
+      server.**
+    - Where it cannot tell what the text means, it stops and keeps the rest of the text as
+      it is, comments included: at a backslash in a string that follows an `E` glued to a
+      number or a dollar sign (`1e'...'`, which older servers read as an escape string and
+      newer ones reject) and at a `$tag$` glued to a letter, a digit, an underscore or a
+      dollar sign. That is the cautious side for an `allow` rule, which then sees more than
+      the server runs. It is not for a `deny` or `require_approval` rule that looks for a
+      word: a comment left in can split the word or hide what follows it. Such rules are a
+      second line; the first is an `allow` rule narrow enough that this text does not pass.
+    - It is not an SQL parser, and other servers read comments differently: MySQL does not
+      nest block comments, runs the text inside `/*! ... */`, and has `#` comments and
+      backslash escapes in every string. Do not rely on it for a server that is not
+      PostgreSQL.
+  - `path` works on the text alone: it does not resolve symbolic links and knows nothing of
+    the directory the server runs in. A `..` with nothing left to go up from stays, at the
+    root too (`/a/../../etc` becomes `/../etc`), so the result does not look like a path inside
+    any directory. A final slash is kept when there was one; the empty string stays empty, and
+    a relative path with nothing left becomes `.`. Only `.` and `..` are special: `...`, `. `
+    and Unicode dots are names like any other.
+  - `url_decode` decodes once: `%252e` becomes `%2e`, not `.`. `+` stays a plus sign. The
+    bytes are read as UTF-8, and a `%` without two hexadecimal digits or bytes that are not
+    well-formed UTF-8 (an overlong encoding of `.` included) make the test false. A server
+    that decodes twice sees something the policy did not.
+  - Order matters: `[url_decode, path]` resolves an encoded `..`, `[path, url_decode]` does
+    not.
+
+- **A test is false when its path does not resolve, or when the value has a type the operator
+  does not take, and that includes the negated operators.** `not_contains: ";"` is false when
+  the argument is missing or is a number. The only test that is true of a missing argument is
+  `exists: false`. So write `allow` rules narrowly and let the default deny the rest, and use
+  `exists: false` to deny a call for leaving a field out.
+- With `[*]` a test is true when **some** element satisfies it. That holds for the negated
+  operators too: `files[*].path` with `not_equals: /tmp` is true when some path is not `/tmp`,
+  not when none is. To say "no element is `/tmp`", wrap the positive test in `not`.
+- A test whose answer cannot be established is indeterminate, never true or false: that is a
+  string of more than 262,144 UTF-16 code units given to `contains`, `not_contains`, `matches`
+  or `not_matches`, even as one element among many; a string of more than 262,144 code units
+  given to a normalizer or produced by one; or more than 30 combining marks in a row given to
+  `nfkc`, which no text of a real language has and which would take normalization a very
+  long time. An indeterminate test denies the call with `__error__`; the evaluation never
+  moves on to the next rule. With a wildcard, one such element is enough, even when another
+  element satisfies the test.
 - The file is validated strictly by `run` and `validate` before anything starts. An unknown key,
   operator or normalizer, a duplicate rule id, an operator given the wrong kind of value, a
-  malformed argument path, or `message` outside a `deny` rule rejects the whole file; nothing is
-  ignored and nothing falls back to a more permissive reading. Errors name the file, line,
-  column and rule, and never repeat a value.
+  pattern that is invalid or needs backtracking, a malformed argument path, or `message` outside
+  a `deny` rule rejects the whole file; nothing is ignored and nothing falls back to a more
+  permissive reading. Errors name the file, line, column and rule, and never repeat a value.
 - Limits: 500 rules, conditions nested 8 levels deep, paths of 16 segments, patterns of 1,000
-  characters, messages of 500 characters, an approval wait of at most 86,400 seconds (one
-  day). The wildcards of one path go through at most 10,000 elements of a call's arguments;
-  above that the path is not resolved and the result is indeterminate.
-- Not implemented yet: regular expressions are not compiled when the file is loaded, and rules
-  are not evaluated.
+  characters and 2,000 compiled instructions, messages of 500 characters, an approval wait of at
+  most 86,400 seconds (one day), tool names of 1,024 UTF-16 code units. The wildcards of one path go through at most 10,000 elements of
+  a call's arguments; above that the path is not resolved and the result is indeterminate.
+- Not implemented yet: the gateway does not apply the policy to the calls it relays. The
+  evaluation described here exists and is tested, but `run` still forwards every call.
 
 ## Security suite
 

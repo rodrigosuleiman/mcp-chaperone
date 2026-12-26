@@ -51,14 +51,20 @@ const arg = fc.constantFrom(
 );
 const normalize = fc.array(fc.constantFrom(...NORMALIZERS), { maxLength: 3 });
 
+/** A pattern that compiles: a few real ones, and any text with its special characters escaped. */
+const pattern = fc.oneof(
+  fc.constantFrom("", "^select\\s", "(a|b)+$", "\\p{L}{2,3}", "[^/]+\\.csv$"),
+  text.map((literal) => literal.replace(/[\\^$.|?*+()[\]{}]/g, "\\$&")),
+);
+
 /** One operator with a value of the kind it takes, as the keys of a leaf. */
 const test = fc.oneof(
   fc.record({ equals: json }),
   fc.record({ not_equals: json }),
   fc.record({ in: fc.array(json, { maxLength: 3 }) }),
   fc.record({ not_in: fc.array(json, { maxLength: 3 }) }),
-  fc.record({ matches: text }),
-  fc.record({ not_matches: text, flags: fc.constantFrom("", "i", "ms", "smi") }),
+  fc.record({ matches: pattern }),
+  fc.record({ not_matches: pattern, flags: fc.constantFrom("", "i", "ms", "smi") }),
   fc.record({ contains: json }),
   fc.record({ not_contains: json }),
   fc.record({ starts_with: text }),
@@ -126,6 +132,20 @@ const policyData = fc
     rules: rules.map((item, index) => ({ id: `rule-${String(index)}`, ...item })),
   }));
 
+/**
+ * A policy as text, for comparing two loads. A compiled pattern, the one
+ * thing two loads do not share, is replaced by what it says about a few texts.
+ */
+function comparable(policy: unknown): string {
+  return JSON.stringify(policy, (_key, value: unknown) =>
+    typeof value === "function"
+      ? ["", "a", "ab", "select 1", "É", "x.csv"].map((sample) =>
+          (value as (text: string) => boolean)(sample),
+        )
+      : value,
+  );
+}
+
 function depthOf(node: Condition): number {
   switch (node.kind) {
     case "leaf":
@@ -167,7 +187,7 @@ describe("parsePolicy properties", () => {
             }
           });
           // The same bytes give the same policy.
-          expect(outcome(bytes(source))).toEqual(policy);
+          expect(comparable(outcome(bytes(source)))).toBe(comparable(policy));
         }),
         RUNS,
       );
