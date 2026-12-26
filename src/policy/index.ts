@@ -1,3 +1,22 @@
+export {
+  DEFAULT_RULE_ID,
+  ERROR_RULE_ID,
+  evaluate,
+  explain,
+  matchesGlob,
+  MAX_EVALUATED_TOOL_NAME_LENGTH,
+} from "./evaluator.js";
+export type {
+  ConditionExplanation,
+  Decision,
+  EvaluationError,
+  EvaluationOptions,
+  Explanation,
+  LeafReason,
+  RuleExplanation,
+  ToolCall,
+  Truth,
+} from "./evaluator.js";
 export { loadPolicy, parsePolicy } from "./loader.js";
 export {
   jsonEquals,

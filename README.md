@@ -124,6 +124,34 @@ rules:
     message: Schema changes are not allowed through the agent.
 ```
 
+- **How a call is decided.** Rules are tried in the order of the file. The first rule that is
+  about the tool and whose `when` is true decides the call, and no rule after it is looked at:
+  put the narrow rules first. A rule without `when` decides every call of its tools. A call
+  that no rule decides is denied.
+  - `tool` is a name, a glob or a list of them. Names are compared exactly: case matters and
+    nothing is trimmed or normalized. In a glob, `*` stands for any run of characters, the
+    empty one included, and `?` for exactly one character. There are no classes, no escapes
+    and no negation, and `.`, `+`, `[` and the like are plain characters.
+  - `all` is true when every condition is, `any` when at least one is, `not` when its
+    condition is false. Conditions are evaluated in the order written, and `all` and `any`
+    stop at the first one that settles them.
+  - **A call that cannot be evaluated is denied.** When a test of the rule being tried is
+    indeterminate (see below) or anything fails, the evaluation stops and the call is denied.
+    The rule is never skipped in favor of a later one, which might allow the call. A rule
+    about another tool is not evaluated at all.
+  - Every decision names what made it: the id of the rule, `__default__` when no rule decided,
+    or `__error__` when the call could not be evaluated. No rule can take those ids.
+    `__error__` means "denied because of where the evaluation stopped", not "denied by that
+    rule": without the rule, the next one would have had its say.
+  - The call is also denied with `__error__` when its arguments are not an object (absent
+    arguments and `null` are evaluated like `{}`) or when the tool name is longer than 1,024
+    UTF-16 code units.
+  - A `require_approval` rule may set `approval.wait_seconds`, which replaces the configured
+    `approval.wait_seconds` for calls it decides (`0` included), `approval.reason` and
+    `approval.approvers`.
+  - The evaluation is a pure function of the policy file and the call: the same file and the
+    same call always give the same decision, and neither is changed
+    ([ADR-0002](docs/adr/0002-first-match-deny-by-default.md)).
 - A condition is `all`, `any`, `not`, or a test on one argument: `arg`, optionally `normalize`,
   and exactly one operator among `equals`, `not_equals`, `in`, `not_in`, `matches`,
   `not_matches` (with optional `flags`: `i`, `m`, `s`), `contains`, `not_contains`,
@@ -180,7 +208,9 @@ rules:
     compiled once, when the file is loaded.
 - `normalize` lists normalizers, applied in order to a copy of the argument before the test.
   The argument itself is never changed: what is forwarded is what was received. Normalizers
-  take strings only; on any other value the test is false.
+  take strings only; on any other value the test is false, negated operators included. The
+  one operator that ignores `normalize` is `exists`, which is about the path and not about
+  the value.
 
   | Normalizer            | What it does                                                                     |
   | --------------------- | -------------------------------------------------------------------------------- |
@@ -244,8 +274,9 @@ rules:
   or `not_matches`, even as one element among many; a string of more than 262,144 code units
   given to a normalizer or produced by one; or more than 30 combining marks in a row given to
   `nfkc`, which no text of a real language has and which would take normalization a very
-  long time. An indeterminate test is a reason to deny the call, never to move on to the next
-  rule.
+  long time. An indeterminate test denies the call with `__error__`; the evaluation never
+  moves on to the next rule. With a wildcard, one such element is enough, even when another
+  element satisfies the test.
 - The file is validated strictly by `run` and `validate` before anything starts. An unknown key,
   operator or normalizer, a duplicate rule id, an operator given the wrong kind of value, a
   pattern that is invalid or needs backtracking, a malformed argument path, or `message` outside
@@ -253,10 +284,10 @@ rules:
   permissive reading. Errors name the file, line, column and rule, and never repeat a value.
 - Limits: 500 rules, conditions nested 8 levels deep, paths of 16 segments, patterns of 1,000
   characters and 2,000 compiled instructions, messages of 500 characters, an approval wait of at
-  most 86,400 seconds (one day). The wildcards of one path go through at most 10,000 elements of
+  most 86,400 seconds (one day), tool names of 1,024 UTF-16 code units. The wildcards of one path go through at most 10,000 elements of
   a call's arguments; above that the path is not resolved and the result is indeterminate.
-- Not implemented yet: rules are not evaluated against calls, so nothing here is applied to a
-  call yet.
+- Not implemented yet: the gateway does not apply the policy to the calls it relays. The
+  evaluation described here exists and is tested, but `run` still forwards every call.
 
 ## Security suite
 

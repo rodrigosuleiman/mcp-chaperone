@@ -126,6 +126,18 @@ test:security` runs them against the compiled gateway and writes `docs/security-
   once, as UTF-8, and an invalid sequence makes the test false. A value that is not a string
   makes the test false; a string of more than 262,144 code units before or after any
   normalizer, or more than 30 combining marks in a row given to `nfkc`, makes it indeterminate.
+- Policy evaluation: a tool call is decided by the first rule, in file order, that is about
+  the tool and whose `when` is true; a call that no rule decides is denied (`__default__`).
+  Tool names are compared exactly, with `*` and `?` as the only glob characters. `all` and
+  `any` stop at the first condition that settles them. A call that cannot be evaluated (a test
+  that is indeterminate, anything that fails, arguments that are not an object, a tool name of
+  more than 1,024 code units) is denied with `__error__`, and the rule in question is never
+  skipped in favor of a later one. A decision carries the action, the rule id, the rule's
+  message, the approval options (the rule's wait replaces the configured one) and the hash of
+  the policy file. An explanation of a decision lists every rule that was looked at and what
+  each of its conditions came to, without repeating the tool name or any argument. The
+  evaluation is pure; the gateway does not apply it to calls yet.
+- ADR-0002: first matching rule wins; deny by default.
 
 ### Fixed
 
