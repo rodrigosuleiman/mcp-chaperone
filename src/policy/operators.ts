@@ -1,4 +1,5 @@
 import { MAX_WILDCARD_ELEMENTS } from "./path.js";
+import type { CompiledPattern } from "./regex.js";
 import type { JsonType, JsonValue, Test } from "./schema.js";
 
 /**
@@ -136,6 +137,29 @@ function holds(value: JsonValue, wanted: JsonValue): boolean | "indeterminate" |
 }
 
 /**
+ * Whether a pattern matches somewhere in `value`. `undefined` when `value`
+ * is not a string, which is neither yes nor no. `indeterminate` when the
+ * string is too long to be looked into, and when the engine fails, which it
+ * is not known to do: nothing is concluded from a match that did not finish.
+ */
+function matched(
+  pattern: CompiledPattern,
+  value: JsonValue,
+): boolean | "indeterminate" | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  if (value.length > MAX_TESTED_STRING_LENGTH) {
+    return "indeterminate";
+  }
+  try {
+    return pattern.test(value);
+  } catch {
+    return "indeterminate";
+  }
+}
+
+/**
  * Applies one test to one value that a path led to.
  *
  * A test is unsatisfied when the value has a type its operator does not
@@ -151,12 +175,12 @@ function holds(value: JsonValue, wanted: JsonValue): boolean | "indeterminate" |
  *   an array, counted in items.
  * - `type`: any value.
  * - `exists`: a value that was reached exists.
- * - `matches`, `not_matches`: a string. Patterns are not evaluated yet, so a
- *   string gives `indeterminate`.
+ * - `matches`, `not_matches`: a string, in which the pattern compiled when
+ *   the policy was loaded is searched for. There is no implicit anchor.
  *
- * `indeterminate` also comes from a string longer than
- * {@link MAX_TESTED_STRING_LENGTH} given to `contains` or `not_contains`,
- * and from a value that is not JSON.
+ * `indeterminate` comes from a string longer than
+ * {@link MAX_TESTED_STRING_LENGTH} given to `contains`, `not_contains`,
+ * `matches` or `not_matches`, and from a value that is not JSON.
  *
  * Pure: never throws, never changes its arguments, and never runs code held
  * by them.
@@ -176,8 +200,16 @@ export function testValue(test: Test, value: JsonValue): Verdict {
     case "not_in":
       return verdict(!test.value.some((item) => jsonEquals(value, item)));
     case "matches":
-    case "not_matches":
-      return typeof value === "string" ? "indeterminate" : "unsatisfied";
+    case "not_matches": {
+      const found = matched(test.pattern, value);
+      if (found === undefined) {
+        return "unsatisfied";
+      }
+      if (found === "indeterminate") {
+        return "indeterminate";
+      }
+      return verdict(found === (test.operator === "matches"));
+    }
     case "contains":
     case "not_contains": {
       const found = holds(value, test.value);

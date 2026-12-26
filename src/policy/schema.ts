@@ -3,6 +3,7 @@ import { z } from "zod";
 import { MAX_APPROVAL_WAIT_SECONDS } from "../config/index.js";
 import type { YamlValue } from "../config/index.js";
 import type { Segment } from "./path.js";
+import type { CompiledPattern } from "./regex.js";
 
 /** Most rules a policy may have. */
 export const MAX_RULES = 500;
@@ -58,6 +59,8 @@ export type Test =
       readonly value: string;
       /** Letters from {@link REGEX_FLAGS}, each at most once. Empty when none was given. */
       readonly flags: string;
+      /** The pattern with its flags, compiled once when the policy was loaded. */
+      readonly pattern: CompiledPattern;
     }
   | { readonly operator: "starts_with" | "ends_with"; readonly value: string }
   | { readonly operator: "gt" | "gte" | "lt" | "lte"; readonly value: number }

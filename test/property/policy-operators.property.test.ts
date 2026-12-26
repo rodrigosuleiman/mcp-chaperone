@@ -1,7 +1,13 @@
 import * as fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
-import { jsonEquals, JSON_TYPES, testValue, testValues } from "../../src/policy/index.js";
+import {
+  compilePattern,
+  jsonEquals,
+  JSON_TYPES,
+  testValue,
+  testValues,
+} from "../../src/policy/index.js";
 import type { JsonValue, Test, Verdict } from "../../src/policy/index.js";
 
 const RUNS = { numRuns: 1000 };
@@ -23,21 +29,24 @@ const anyTest: fc.Arbitrary<Test> = fc.oneof(
     value: json,
   }),
   fc.record({ operator: fc.constantFrom("in", "not_in"), value: fc.array(json) }),
-  fc.record({
-    operator: fc.constantFrom("matches", "not_matches"),
-    value: text,
-    flags: fc.constantFrom("", "i", "ms"),
-  }),
+  fc
+    .record({
+      operator: fc.constantFrom("matches", "not_matches"),
+      value: fc.constantFrom("", "a", "^[a-z]+$", "\\d", ".", "(a|b)*c", "\\p{L}", "\\x00"),
+      flags: fc.constantFrom("", "i", "ms"),
+    })
+    .map((test) => {
+      const compilation = compilePattern(test.value, test.flags);
+      if (!compilation.ok) {
+        throw new Error("expected a valid pattern");
+      }
+      return { ...test, pattern: compilation.pattern };
+    }),
   fc.record({ operator: fc.constantFrom("starts_with", "ends_with"), value: text }),
   fc.record({ operator: fc.constantFrom("gt", "gte", "lt", "lte"), value: finite }),
   fc.record({ operator: fc.constant("exists"), value: fc.boolean() }),
   fc.record({ operator: fc.constant("type"), value: fc.constantFrom(...JSON_TYPES) }),
   fc.record({ operator: fc.constantFrom("max_length", "min_length"), value: count }),
-);
-
-/** A test that never gives `indeterminate` on the values generated here. */
-const decidableTest = anyTest.filter(
-  (test) => test.operator !== "matches" && test.operator !== "not_matches",
 );
 
 /** The own enumerable keys of an object and their values, read without calling anything. */
@@ -243,7 +252,7 @@ describe("policy operators", () => {
     "over several values a test is satisfied exactly when one of them satisfies it, in any order",
     async () => {
       await fc.assert(
-        fc.property(decidableTest, fc.array(json, { maxLength: 6 }), (test, values) => {
+        fc.property(anyTest, fc.array(json, { maxLength: 6 }), (test, values) => {
           const expected: Verdict =
             test.operator === "exists"
               ? values.length > 0 === test.value

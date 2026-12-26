@@ -9,6 +9,8 @@ export {
 export type { Verdict } from "./operators.js";
 export { MAX_PATH_SEGMENTS, MAX_WILDCARD_ELEMENTS, parsePath, resolvePath } from "./path.js";
 export type { ParsedPath, Resolution, Segment } from "./path.js";
+export { compilePattern, MAX_PATTERN_PROGRAM_SIZE } from "./regex.js";
+export type { CompiledPattern, PatternCompilation } from "./regex.js";
 export {
   ACTIONS,
   JSON_TYPES,

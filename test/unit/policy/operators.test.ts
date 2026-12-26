@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  compilePattern,
   jsonEquals,
   jsonTypeOf,
   JSON_TYPES,
@@ -47,6 +48,15 @@ const ONE_OF_EACH: readonly Test[] = [
   { operator: "max_length", value: 1 },
   { operator: "min_length", value: 1 },
 ];
+
+/** A pattern test, compiled as the loader compiles it. */
+function pattern(operator: "matches" | "not_matches", source: string, flags = ""): Test {
+  const compilation = compilePattern(source, flags);
+  if (!compilation.ok) {
+    throw new Error(`expected a valid pattern: ${compilation.message}`);
+  }
+  return { operator, value: source, flags, pattern: compilation.pattern };
+}
 
 /** What a path leads to in the arguments of a call. Fails when a limit was exceeded. */
 function reach(path: string, args: JsonValue): readonly JsonValue[] {
@@ -578,25 +588,67 @@ describe("max_length and min_length", () => {
 });
 
 describe("matches and not_matches", () => {
-  it("a pattern is not evaluated yet: a string is indeterminate, never satisfied", () => {
-    for (const operator of ["matches", "not_matches"] as const) {
-      const test: Test = { operator, value: "^select", flags: "" };
-      expect(testValue(test, "select 1")).toBe(UNKNOWN);
-      expect(testValue(test, "drop table t")).toBe(UNKNOWN);
-      expect(testValue(test, "")).toBe(UNKNOWN);
-      expect(check(test, "sql", { sql: "select 1" })).toBe(UNKNOWN);
-      expect(check(test, "q[*]", { q: [1, "select 1"] })).toBe(UNKNOWN);
-    }
+  it("a pattern is searched for in a string, and not_matches is the opposite", () => {
+    const matches = pattern("matches", "^select");
+    const notMatches = pattern("not_matches", "^select");
+    expect(testValue(matches, "select 1")).toBe(YES);
+    expect(testValue(matches, "drop table t")).toBe(NO);
+    expect(testValue(matches, "")).toBe(NO);
+    expect(testValue(notMatches, "select 1")).toBe(NO);
+    expect(testValue(notMatches, "drop table t")).toBe(YES);
+    expect(testValue(notMatches, "")).toBe(YES);
+    expect(check(matches, "sql", { sql: "select 1" })).toBe(YES);
+    expect(check(notMatches, "sql", { sql: "select 1" })).toBe(NO);
+  });
+
+  it("with a wildcard, some element has to match, or some element not to match", () => {
+    const matches = pattern("matches", "^select");
+    const notMatches = pattern("not_matches", "^select");
+    expect(check(matches, "q[*]", { q: [1, "drop", "select 1"] })).toBe(YES);
+    expect(check(matches, "q[*]", { q: [1, "drop"] })).toBe(NO);
+    expect(check(notMatches, "q[*]", { q: ["select 1", "drop"] })).toBe(YES);
+    expect(check(notMatches, "q[*]", { q: ["select 1", "select 2"] })).toBe(NO);
+    // A number is not a string that does not match.
+    expect(check(notMatches, "q[*]", { q: ["select 1", 7] })).toBe(NO);
   });
 
   it("a pattern on a missing path or on a value that is not a string is unsatisfied", () => {
     for (const operator of ["matches", "not_matches"] as const) {
-      const test: Test = { operator, value: ".*", flags: "i" };
+      const test = pattern(operator, ".*", "i");
       for (const value of [1, true, null, ["select"], { sql: "select" }] as JsonValue[]) {
         expect(testValue(test, value)).toBe(NO);
       }
       expect(check(test, "sql", {})).toBe(NO);
       expect(testValues(test, [])).toBe(NO);
+    }
+  });
+
+  it("a string above the size limit is indeterminate, whatever the pattern", () => {
+    const atLimit = "a".repeat(MAX_TESTED_STRING_LENGTH);
+    const above = `${atLimit}a`;
+    for (const operator of ["matches", "not_matches"] as const) {
+      for (const source of ["a", "b", "^", "^$"]) {
+        const test = pattern(operator, source);
+        expect(testValue(test, atLimit)).not.toBe(UNKNOWN);
+        expect(testValue(test, above)).toBe(UNKNOWN);
+        expect(testValues(test, ["a", above])).toBe(UNKNOWN);
+        expect(testValues(test, [above, "a"])).toBe(UNKNOWN);
+      }
+    }
+  });
+
+  it("a pattern that fails while matching is indeterminate, never satisfied", () => {
+    const failing = {
+      test: (): boolean => {
+        throw new Error("engine failure");
+      },
+    };
+    for (const operator of ["matches", "not_matches"] as const) {
+      const test: Test = { operator, value: "x", flags: "", pattern: failing };
+      expect(testValue(test, "x")).toBe(UNKNOWN);
+      expect(testValues(test, ["x"])).toBe(UNKNOWN);
+      // What is not a string is settled before the pattern is tried.
+      expect(testValue(test, 1)).toBe(NO);
     }
   });
 });
@@ -658,7 +710,7 @@ describe("every operator", () => {
         expect(testValue(test, stray)).toBe(UNKNOWN);
         expect(testValues(test, ["x", stray])).toBe(UNKNOWN);
       }
-      expect(testValue({ operator: "matches", value: "x", flags: "" }, stray)).toBe(UNKNOWN);
+      expect(testValue(pattern("matches", "x"), stray)).toBe(UNKNOWN);
       expect(testValue({ operator: "exists", value: true }, stray)).toBe(UNKNOWN);
     }
   });

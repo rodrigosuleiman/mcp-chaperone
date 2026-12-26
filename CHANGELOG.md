@@ -91,8 +91,7 @@ test:security` runs them against the compiled gateway and writes `docs/security-
   1,000 characters, messages of 500, an approval wait of 86,400 seconds (one day), which also
   bounds `approval.wait_seconds` in the configuration. Every problem is reported at once with file, line, column
   and the id of the rule it is in, and no message repeats a value from the file. The loaded
-  policy is immutable and carries the SHA-256 of the file's bytes. Regular expressions are not
-  compiled yet, and rules are not enforced yet.
+  policy is immutable and carries the SHA-256 of the file's bytes. Rules are not enforced yet.
 - Argument paths: `arg` is parsed when the policy is loaded (keys separated by dots, `[n]`,
   `[*]`, and quoted keys such as `headers."x.custom"`), and a malformed path or one with more
   than 16 segments rejects the file, with the character where it goes wrong. A path is resolved
@@ -107,8 +106,15 @@ test:security` runs them against the compiled gateway and writes `docs/security-
   the value has a type the operator does not take, negated operators included, and only
   `exists: false` is true of a missing argument. With a wildcard a test is true when some
   element satisfies it. A string longer than 262,144 code units given to `contains` or
-  `not_contains` makes the test indeterminate, as does every pattern test for now: patterns
-  are not matched yet.
+  `not_contains` makes the test indeterminate.
+- Policy patterns: `matches` and `not_matches` take a regular expression in the RE2 syntax,
+  with the flags `i`, `m` and `s`, and are matched in time linear in the length of the text,
+  without backtracking, so that no argument can stall the gateway. There is no implicit anchor.
+  Patterns are compiled once, when the policy is loaded: a pattern that is malformed, that uses
+  lookahead, lookbehind or a backreference, or that compiles to more than 2,000 instructions
+  rejects the file, with the line and column of the pattern and without repeating it. A string
+  longer than 262,144 code units makes the test indeterminate. `\s`, `\d`, `\w` and `\b` are
+  ASCII only; Unicode classes such as `\p{L}` are supported. New runtime dependency: `re2js`.
 
 ### Fixed
 

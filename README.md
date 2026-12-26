@@ -145,6 +145,7 @@ rules:
   | -------------------------- | -------------- | ------------------------------------------------- |
   | `equals`, `not_equals`     | any            | it is (or is not) deeply equal to the operand     |
   | `in`, `not_in`             | any            | it is equal to some item of the list (or to none) |
+  | `matches`, `not_matches`   | string         | the pattern is (or is not) found in it            |
   | `contains`, `not_contains` | string or list | the substring, or an equal item, is (not) there   |
   | `starts_with`, `ends_with` | string         | it has the prefix or the suffix                   |
   | `gt`, `gte`, `lt`, `lte`   | number         | the comparison holds                              |
@@ -157,6 +158,25 @@ rules:
   items. `contains` looks for a substring only when the value and the operand are both strings,
   and compares the items of a list whole.
 
+- `matches` and `not_matches` take a regular expression in the
+  [RE2 syntax](https://github.com/google/re2/wiki/Syntax), matched in time linear in the length
+  of the text: the pattern is yours, but the text is chosen by the model, and no text can make
+  a match run away ([ADR-0007](docs/adr/0007-patterns-instead-of-parsers.md)).
+  - There is no implicit anchor: `drop` matches anywhere in the string. Use `^` and `$`, which
+    mean the start and the end of the whole string.
+  - `flags` holds any of `i` (ignore case, by Unicode simple case folding: `é` matches `É`, but
+    `ß` does not match `SS`), `m` (`^` and `$` also match at every line feed) and `s` (`.` also
+    matches a line feed).
+  - Lookahead, lookbehind and backreferences do not exist in this syntax. A pattern that uses
+    one, or that is malformed, rejects the policy file when it is loaded. Write a negative
+    lookahead as a separate test under `not`.
+  - `\s`, `\d`, `\w` and `\b` are ASCII only. A no-break space or an em space is **not** `\s`:
+    to treat Unicode spaces as white space, name them (`[\s\p{Z}]`). Unicode classes such as
+    `\p{L}` and `\p{Greek}` work, and a character outside the Basic Multilingual Plane is one
+    character.
+  - A pattern has at most 1,000 characters and may compile to at most 2,000 instructions,
+    which only large counted repetitions such as `(\w+\s*){1,1000}` exceed. Patterns are
+    compiled once, when the file is loaded.
 - **A test is false when its path does not resolve, or when the value has a type the operator
   does not take, and that includes the negated operators.** `not_contains: ";"` is false when
   the argument is missing or is a number. The only test that is true of a missing argument is
@@ -166,21 +186,19 @@ rules:
   operators too: `files[*].path` with `not_equals: /tmp` is true when some path is not `/tmp`,
   not when none is. To say "no element is `/tmp`", wrap the positive test in `not`.
 - A test whose answer cannot be established is indeterminate, never true or false: that is a
-  string of more than 262,144 UTF-16 code units given to `contains` or `not_contains`, even as
-  one element among many. An indeterminate test is a reason to deny the call, never to move on
-  to the next rule.
+  string of more than 262,144 UTF-16 code units given to `contains`, `not_contains`, `matches`
+  or `not_matches`, even as one element among many. An indeterminate test is a reason to deny
+  the call, never to move on to the next rule.
 - The file is validated strictly by `run` and `validate` before anything starts. An unknown key,
   operator or normalizer, a duplicate rule id, an operator given the wrong kind of value, a
-  malformed argument path, or `message` outside a `deny` rule rejects the whole file; nothing is
-  ignored and nothing falls back to a more permissive reading. Errors name the file, line,
-  column and rule, and never repeat a value.
+  pattern that is invalid or needs backtracking, a malformed argument path, or `message` outside
+  a `deny` rule rejects the whole file; nothing is ignored and nothing falls back to a more
+  permissive reading. Errors name the file, line, column and rule, and never repeat a value.
 - Limits: 500 rules, conditions nested 8 levels deep, paths of 16 segments, patterns of 1,000
-  characters, messages of 500 characters, an approval wait of at most 86,400 seconds (one
-  day). The wildcards of one path go through at most 10,000 elements of a call's arguments;
-  above that the path is not resolved and the result is indeterminate.
-- Not implemented yet: regular expressions are not compiled when the file is loaded and are
-  not matched (`matches` and `not_matches` are indeterminate on any string), normalizers are
-  not applied, and rules are not evaluated against calls.
+  characters and 2,000 compiled instructions, messages of 500 characters, an approval wait of at
+  most 86,400 seconds (one day). The wildcards of one path go through at most 10,000 elements of
+  a call's arguments; above that the path is not resolved and the result is indeterminate.
+- Not implemented yet: normalizers are not applied, and rules are not evaluated against calls.
 
 ## Security suite
 

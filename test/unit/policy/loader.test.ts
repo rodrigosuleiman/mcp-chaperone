@@ -22,6 +22,8 @@ import {
 import type { Condition, Policy, Rule } from "../../../src/policy/index.js";
 
 const FILE = "policy.yaml";
+/** Stands for a compiled pattern, which is checked by what it matches elsewhere. */
+const COMPILED: unknown = expect.objectContaining({ test: expect.any(Function) as unknown });
 const HEAD = "version: 1\ndefault: deny\n";
 const MINIMAL = `${HEAD}rules: []\n`;
 
@@ -224,7 +226,15 @@ describe("parsePolicy: document", () => {
 
   it("is deterministic", () => {
     const text = withWhen("{any: [{arg: a, equals: 1}, {arg: b, matches: x, flags: i}]}");
-    expect(parse(text)).toEqual(parse(text));
+    // A compiled pattern is the one thing two loads do not share: it is compared by what it does.
+    const comparable = (policy: Policy): string =>
+      JSON.stringify(policy, (_key, value: unknown) =>
+        typeof value === "function"
+          ? ["x", "X", "y", ""].map((sample) => (value as (text: string) => boolean)(sample))
+          : value,
+      );
+    expect(comparable(parse(text))).toBe(comparable(parse(text)));
+    expect(comparable(parse(text))).toContain('"pattern":{"test":[true,true,false,false]}');
   });
 });
 
@@ -275,7 +285,7 @@ rules:
               arg: "sql",
               path: [{ kind: "key", key: "sql" }],
               normalize: ["strip_sql_comments", "collapse_whitespace", "trim", "lower"],
-              test: { operator: "matches", value: "^select\\s", flags: "" },
+              test: { operator: "matches", value: "^select\\s", flags: "", pattern: COMPILED },
             },
             {
               kind: "leaf",
@@ -300,7 +310,12 @@ rules:
           arg: "sql",
           path: [{ kind: "key", key: "sql" }],
           normalize: ["strip_sql_comments", "collapse_whitespace", "trim", "lower"],
-          test: { operator: "matches", value: "^(insert|update|delete)\\s", flags: "" },
+          test: {
+            operator: "matches",
+            value: "^(insert|update|delete)\\s",
+            flags: "",
+            pattern: COMPILED,
+          },
         },
         action: "require_approval",
         message: undefined,
@@ -541,8 +556,8 @@ describe("parsePolicy: conditions", () => {
       ["not_equals: 1", { operator: "not_equals", value: 1 }],
       ["in: [a, 1, [x]]", { operator: "in", value: ["a", 1, ["x"]] }],
       ["not_in: []", { operator: "not_in", value: [] }],
-      ["matches: '^a'", { operator: "matches", value: "^a", flags: "" }],
-      ["not_matches: b$", { operator: "not_matches", value: "b$", flags: "" }],
+      ["matches: '^a'", { operator: "matches", value: "^a", flags: "", pattern: COMPILED }],
+      ["not_matches: b$", { operator: "not_matches", value: "b$", flags: "", pattern: COMPILED }],
       ["contains: 1", { operator: "contains", value: 1 }],
       ["not_contains: ;", { operator: "not_contains", value: ";" }],
       ["starts_with: /srv/", { operator: "starts_with", value: "/srv/" }],
