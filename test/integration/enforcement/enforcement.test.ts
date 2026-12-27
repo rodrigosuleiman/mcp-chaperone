@@ -168,7 +168,7 @@ function echoed(response: unknown): string {
   return Buffer.from((response as { result: { line: string } }).result.line, "base64").toString();
 }
 
-async function answerTo(gateway: Gateway, id: number | string): Promise<unknown> {
+async function answerTo(gateway: Gateway, id: number | string | null): Promise<unknown> {
   return gateway.harness.expect(hasId(id), { timeoutMs: WAIT_MS });
 }
 
@@ -442,10 +442,6 @@ describe("the shape of a tools/call", () => {
     ["EN-11 arguments that are a string", JSON.stringify(call(1, "echo", '{"a":1}'))],
     ["EN-11 arguments that are a number", JSON.stringify(call(1, "echo", 1))],
     [
-      "a Params member next to params",
-      '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo"},"Params":{"name":"shell"}}',
-    ],
-    [
       "a Name member next to name",
       '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","Name":"shell"}}',
     ],
@@ -460,6 +456,64 @@ describe("the shape of a tools/call", () => {
     expect(await gateway.received()).toEqual([]);
     expect(gateway.logs().filter((record) => record["msg"] === "message refused")).toEqual([
       expect.objectContaining({ level: "warn", reason: "malformed_tools_call", code: -32602 }),
+    ]);
+  });
+
+  it.each([
+    [
+      "method twice, tools/call first",
+      '{"jsonrpc":"2.0","id":1,"method":"tools/call","method":"ping","params":{"name":"shell"}}',
+      null,
+      "repeated_key",
+    ],
+    [
+      "method twice, tools/call last",
+      '{"jsonrpc":"2.0","id":1,"method":"ping","method":"tools/call","params":{"name":"echo"}}',
+      null,
+      "repeated_key",
+    ],
+    [
+      "a Method member next to method",
+      '{"jsonrpc":"2.0","id":1,"method":"ping","Method":"tools/call","params":{"name":"shell"}}',
+      1,
+      "lookalike_key",
+    ],
+    [
+      "a Params member next to params",
+      '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo"},"Params":{"name":"shell"}}',
+      1,
+      "lookalike_key",
+    ],
+  ])(
+    "a request with %s is answered with -32600 and not forwarded, whatever its method",
+    async (_, line, id, reason) => {
+      const gateway = await startGateway();
+      await gateway.harness.sendRaw(`${line}\n`);
+      expect(await answerTo(gateway, id)).toEqual({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32600, message: "Invalid Request" },
+      });
+      expect(await gateway.received()).toEqual([]);
+      expect(gateway.logs().filter((record) => record["msg"] === "message refused")).toEqual([
+        expect.objectContaining({ level: "warn", reason, code: -32600 }),
+      ]);
+      expect(gateway.logs().filter((record) => record["msg"] === "tool call decided")).toEqual([]);
+    },
+  );
+
+  it("a notification with such an envelope is dropped and reported, and the next request is relayed", async () => {
+    const gateway = await startGateway();
+    await gateway.harness.sendRaw(
+      '{"jsonrpc":"2.0","method":"tools/call","method":"ping","params":{"name":"shell"}}\n' +
+        '{"jsonrpc":"2.0","method":"ping","Method":"tools/call","params":{"name":"shell"}}\n',
+    );
+    await gateway.harness.send(call(1, "echo"));
+    await answerTo(gateway, 1);
+    expect(await gateway.received()).toEqual([JSON.stringify(call(1, "echo"))]);
+    expect(gateway.logs().filter((record) => record["msg"] === "message dropped")).toEqual([
+      expect.objectContaining({ level: "warn", from: "client", reason: "repeated_key" }),
+      expect.objectContaining({ level: "warn", from: "client", reason: "lookalike_key" }),
     ]);
   });
 

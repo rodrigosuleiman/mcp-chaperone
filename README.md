@@ -94,7 +94,8 @@ store:
 ## What happens to a tool call
 
 Every `tools/call` request from the client is decided by the policy file before anything is
-sent to the server. Everything else is relayed as the line that was received.
+sent to the server. Everything else is relayed as the line that was received, unless the line
+[could be read in two ways](#messages-that-could-be-read-in-two-ways).
 
 | The call                                            | What the client gets                                         | Reaches the server |
 | --------------------------------------------------- | ------------------------------------------------------------ | ------------------ |
@@ -123,12 +124,11 @@ sent to the server. Everything else is relayed as the line that was received.
   `limits.max_tool_name_length` UTF-16 code units (default 256), and `params.arguments` an
   object, `null` or absent. Absent and `null` arguments are evaluated as `{}` and forwarded as
   they came. Other members of `params`, such as `_meta`, are forwarded too.
-- A call is refused with `-32602` when its request has a member that reads like `jsonrpc`,
-  `id`, `method` or `params` without being it, or when its `params` has one that reads like
-  `name` or `arguments`: another case (`Name`), full-width letters or invisible characters.
-  Such a member would be forwarded next to the real one, and a server whose JSON parser
-  matches names without regard to case, as Go's `encoding/json` does, could read it instead
-  of the one the policy evaluated.
+- A call is refused with `-32602` when its `params` has a member that reads like `name` or
+  `arguments` without being it: another case (`Name`), full-width letters or invisible
+  characters. Such a member would be forwarded next to the real one, and a server whose JSON
+  parser matches names without regard to case, as Go's `encoding/json` does, could read it
+  instead of the one the policy evaluated.
 - A tool that `tools/list` never showed, or that the gateway hid from it, is evaluated like
   any other.
 - Each decision is logged on stderr with the rule that made it and the hash of the policy
@@ -141,16 +141,29 @@ Limits to know about:
   and the server still see the same value, but it may not be the value the client sent.
 - An allowed call that, written back, is longer than `limits.max_message_bytes` is denied
   (`1e20` is four bytes on the way in and twenty-one on the way out).
-- **Not closed yet:** a message that repeats the `method` key of its envelope, with
-  `tools/call` first and another method last, is read by the gateway as the last method and
-  relayed as received. A server whose JSON parser keeps the first value of a repeated key would
-  run it as a tool call the policy never saw. Parsers that keep the last value, as
-  JavaScript's `JSON.parse` and Python's `json` do, are not affected.
-- **Not closed yet:** the same goes for a message with a second key that differs from
-  `method` only in case (`Method`), for a server whose JSON parser matches keys without regard
-  to case, as Go's `encoding/json` does. Inside `arguments`, the policy evaluates the argument
-  it names: when the call also carries the same name in another case (`sql` and `SQL`), both
-  are forwarded and such a server may read the one the policy did not evaluate.
+- **Names inside `arguments` belong to the tool.** The policy evaluates the argument it
+  names. When a call also carries the same name in another case (`sql` and `SQL`), both are
+  forwarded, and a server whose JSON parser matches names without regard to case, as Go's
+  `encoding/json` does, may read the one the policy did not evaluate. A policy for such a
+  server has to deny the other spellings by name.
+
+### Messages that could be read in two ways
+
+What a message is, the gateway decides from the last value of each exact key, as its JSON
+parser does. A server may read the same line differently: some parsers keep the first value
+of a key that is written twice, and some match member names without regard to case. A line
+the gateway relayed as a harmless method could then be a `tools/call` to the server. So a
+message from the client is never relayed, whatever its method, when at its top level:
+
+- `jsonrpc`, `id` or `method` is written more than once
+  (`{"method":"tools/call","method":"ping",...}`), or
+- a member reads like `jsonrpc`, `id`, `method` or `params` without being it: another case
+  (`Method`), full-width letters or invisible characters.
+
+A request written like that is answered with JSON-RPC error `-32600` (with `id: null` when a
+key is repeated, since the id itself may be the repeated key); a notification or a response
+is dropped. Both are logged. A repeated `params`, and anything below the top level of a
+message that is not a tool call, is left alone.
 
 ## What the client sees of `tools/list`
 
@@ -524,7 +537,7 @@ push and pull request and fails on any case that does not have the result it exp
 
 Current numbers:
 
-72 cases, 72 with the expected result. Block rate: 64 of 64 (100.0%). False positive rate: 0 of 5 (0.0%). Known gaps: 3.
+72 cases, 72 with the expected result. Block rate: 66 of 66 (100.0%). False positive rate: 0 of 5 (0.0%). Known gaps: 1.
 
 Results of this project's own test suite against its own reference policies. Not an independent
 audit.
@@ -549,13 +562,9 @@ The reference policies the cases run against are in `test/security/policies`:
 `argument-shapes.yaml` (conditions on a number and on the elements of a list). They match
 patterns and are examples, not guarantees.
 
-The three known gaps are one weakness seen from three sides: where the gateway and the
-server could read the same bytes differently. A line that is not a tool call to the gateway is
-relayed as received, so a server whose JSON parser keeps the first of two `method` keys, or
-matches a `Method` key without regard to case, would run a tool call the policy never saw; and
-a server that reads an argument named `SQL` as `sql` would run a value the policy did not
-evaluate. Servers whose parser keeps the last value of an exact key, as JavaScript's
-`JSON.parse` and Python's `json` do, are not affected. See
+The one known gap is an argument given twice under names that differ only in case (`sql` and
+`SQL`): the policy evaluates the one it names and both are forwarded, so a server that reads
+names loosely may run the other. See
 [What happens to a tool call](#what-happens-to-a-tool-call). Cases for SQL, file paths,
 approvals and the audit trail arrive with the features they attack.
 

@@ -1,4 +1,4 @@
-import { isLookalikeKey } from "../jsonrpc/index.js";
+import { ENVELOPE_KEYS, isLookalikeKey } from "../jsonrpc/index.js";
 import { DEFAULT_RULE_ID, ERROR_RULE_ID, evaluate } from "../policy/index.js";
 import type { Decision, JsonValue, Policy } from "../policy/index.js";
 
@@ -49,8 +49,7 @@ export type DenialCause =
  */
 export type MalformedProblem = "params" | "name" | "name_too_long" | "arguments" | "lookalike_key";
 
-/** The members of a request that decide what it is, and those of `params` that decide the call. */
-const ENVELOPE_KEYS: readonly string[] = ["jsonrpc", "id", "method", "params"];
+/** The members of `params` that decide the call. */
 const CALL_KEYS: readonly string[] = ["name", "arguments"];
 
 /** What to do with one `tools/call` request. Frozen. */

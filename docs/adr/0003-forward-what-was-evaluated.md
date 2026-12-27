@@ -97,15 +97,29 @@ written back as `null`. The policy would be asked about a number and the server 
   while the policy evaluated `echo`; and other members of the request are forwarded as they
   are. A tool call whose request has a member that reads like `jsonrpc`, `id`, `method` or
   `params` without being it, or whose `params` has one that reads like `name` or `arguments`
-  (another case, full-width letters, invisible characters), is therefore refused with
-  `-32602`. The members of `arguments` are not checked this way, because their names belong to
+  (another case, full-width letters, invisible characters), is therefore refused (`-32602`
+  for a member of `params`; a member of the request itself is caught earlier, see below). The
+  members of `arguments` are not checked this way, because their names belong to
   the tool: a call that carries `sql` and `SQL` is forwarded with both, and a policy for a
   server that reads names loosely has to deny the other spellings itself.
 - Responses are not touched: the answer to an allowed call is relayed as the server wrote it.
 - This covers what goes through the enforcer, which is every request whose method is
-  `tools/call`. It does not cover a message that repeats `method` in its envelope with
-  `tools/call` first and something else last: the gateway reads the last one and relays the
-  line as received, and a server that keeps the first value would run a tool. The same goes for
-  a relayed message with a `Method` key next to `method`, for a server that ignores the case of
-  member names. Refusing client messages that repeat an envelope key, or that carry a key that
-  reads like one, closes both and is still to be done.
+  `tools/call` to the gateway. A message that is something else to the gateway is relayed as
+  the line the client sent ([ADR-0001](0001-message-level-proxy.md)), so it must not be a
+  `tools/call` to anybody else. Two ways of writing such a message are known, and a client
+  message written in either way is not relayed, whatever its method: a request is refused with
+  `-32600`, a notification or a response is dropped.
+  - `jsonrpc`, `id` or `method` written twice at the top of the message. The gateway's parser
+    keeps the last value and a server's may keep the first, so
+    `{"method":"tools/call","method":"ping",...}` would be a tool call to that server.
+    `JSON.parse` does not report a repeated key, so the top level of the line is scanned for
+    it. This is the refusal [ADR-0001](0001-message-level-proxy.md) names as the second half of
+    closing the repeated-key gap.
+  - A member at the top of the message that reads like `jsonrpc`, `id`, `method` or `params`
+    without being it (`Method`, `PARAMS`), for the servers of the previous point.
+- A repeated `params`, and repeated keys anywhere below the top level, are not refused: of a
+  tool call only the last value is evaluated and forwarded, and in any other message they
+  cannot turn it into a tool call.
+- Names are compared after folding case, width and invisible characters. A name with more than
+  30 combining marks in a row is not folded, because Unicode normalization of such a run takes
+  time that grows with its square; it is treated as a look-alike and refused.

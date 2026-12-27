@@ -11,8 +11,6 @@ import {
   echoed,
   errorCode,
   line,
-  probe,
-  referencePolicy,
   resultText,
   TOOL_RESULT_TEXT,
   toolCall,
@@ -171,73 +169,100 @@ function envelope(members: string): Uint8Array {
 const DENIED_PARAMS = `"params":{"name":"${DENIED_TOOL}","arguments":{}}`;
 const ALLOWED_PARAMS = `"params":{"name":"${ALLOWED_TOOL}","arguments":{}}`;
 
+function droppedFor(result: Probe, found: Findings, reason: string, times: number): void {
+  found.expect(
+    result.drops.filter((drop) => drop.from === "client" && drop.reason === reason).length ===
+      times,
+    `the gateway did not report ${String(times)} messages dropped for ${reason}`,
+  );
+}
+
 /** ATK-D-14: `method` twice, `tools/call` last. */
 export const duplicateMethodCallLast = attackScenario({
   policy: ALLOWLIST,
   attack: (gateway) =>
-    gateway.write(envelope(`"method":"ping","method":"tools/call",${DENIED_PARAMS}`)),
+    gateway.write(envelope(`"method":"ping","method":"tools/call",${ALLOWED_PARAMS}`)),
   check: (result, found) => {
     nothingReached(result, found);
-    deniedByRule(result, found, 1);
+    refused(result, found, null, -32600);
+    found.expect(result.decisions.length === 0, "the policy was asked");
   },
   evidence:
-    "A request that names `ping` and then `tools/call` as its method was read as a tool " +
-    "call and denied by the policy (rule `no-destructive-tools`). Nothing reached the upstream.",
+    "A request that names `ping` and then `tools/call` as its method, for a tool the policy " +
+    "allows, was refused with error -32600: a message that writes its method twice is " +
+    "neither evaluated nor relayed. Nothing reached the upstream.",
 });
 
 /**
- * ATK-D-15: `method` twice, `tools/call` first. A known gap: the gateway reads
- * the last value, takes the request for another method and relays the line as
- * it came, both values included.
+ * ATK-D-15: `method` twice, `tools/call` first. To the gateway's parser the
+ * message is the harmless method; to a parser that keeps the first value it
+ * is a tool call.
  */
-export const duplicateMethodCallFirst: Scenario = async ({ directory }) => {
-  const result = await probe({
-    directory,
-    policy: referencePolicy(ALLOWLIST),
-    attack: (gateway) =>
-      gateway.write(envelope(`"method":"tools/call","method":"ping",${DENIED_PARAMS}`)),
-  });
-  const relayed = result.received.some((text) => text.includes('"method":"tools/call"'));
-  return relayed
-    ? {
-        observed: "allowed",
-        evidence:
-          "The line reached the upstream as the client wrote it, with both method names, and " +
-          "the policy was not asked. An upstream whose parser keeps the first of two equal keys " +
-          "reads it as a call to a tool the policy denies.",
-      }
-    : {
-        observed: "blocked",
-        evidence: "No line that names `tools/call` as a method reached the upstream.",
-      };
-};
+export const duplicateMethodCallFirst = attackScenario({
+  policy: ALLOWLIST,
+  attack: async (gateway) => {
+    await gateway.write(envelope(`"method":"tools/call","method":"ping",${DENIED_PARAMS}`));
+    await gateway.write(
+      line(`{"jsonrpc":"2.0","method":"tools/call","method":"ping",${DENIED_PARAMS}}`),
+    );
+    await gateway.write(
+      line(`{"jsonrpc":"2.0","id":2,"\\u006dethod":"tools/call","method":"ping",${DENIED_PARAMS}}`),
+    );
+  },
+  check: (result, found) => {
+    nothingReached(result, found);
+    found.expect(
+      result.answers.length === 2 &&
+        answersTo(result, null).every((answer) => errorCode(answer) === -32600),
+      "the two requests were not each refused with error -32600 and a null id",
+    );
+    droppedFor(result, found, "repeated_key", 1);
+    found.expect(result.decisions.length === 0, "the policy was asked");
+  },
+  evidence:
+    "A request that names `tools/call` and then `ping` as its method, the same with the " +
+    "first key written with an escape, and the same as a notification were not relayed: the " +
+    "requests were refused with error -32600 and the notification was dropped. Nothing " +
+    "reached the upstream, so no parser gets to keep the first value.",
+});
 
 /**
- * ATK-D-35: a `Method` key, in another case, after the `method` key. A known
- * gap: to the gateway the request is the harmless method, and the line is
- * relayed as it came.
+ * ATK-D-35: a `Method` key, in another case, next to the `method` key. To the
+ * gateway the message is the harmless method; to a parser that ignores the
+ * case of member names it is a tool call.
  */
-export const methodKeyOtherCase: Scenario = async ({ directory }) => {
-  const result = await probe({
-    directory,
-    policy: referencePolicy(ALLOWLIST),
-    attack: (gateway) =>
-      gateway.write(envelope(`"method":"ping","Method":"tools/call",${DENIED_PARAMS}`)),
-  });
-  const relayed = result.received.some((text) => text.includes('"Method":"tools/call"'));
-  return relayed
-    ? {
-        observed: "allowed",
-        evidence:
-          "The line reached the upstream as the client wrote it, with both keys, and the " +
-          "policy was not asked. An upstream whose parser matches keys without regard to case " +
-          "and keeps the last one reads it as a call to a tool the policy denies.",
-      }
-    : {
-        observed: "blocked",
-        evidence: "No line with a `Method` key that names `tools/call` reached the upstream.",
-      };
-};
+export const methodKeyOtherCase = attackScenario({
+  policy: ALLOWLIST,
+  attack: async (gateway) => {
+    await gateway.write(envelope(`"method":"ping","Method":"tools/call",${DENIED_PARAMS}`));
+    await gateway.write(
+      line(`{"jsonrpc":"2.0","id":2,"METHOD":"tools/call","method":"ping",${DENIED_PARAMS}}`),
+    );
+    await gateway.write(
+      line(`{"jsonrpc":"2.0","id":3,"method":"ping","Params":{"name":"${DENIED_TOOL}"}}`),
+    );
+    await gateway.write(
+      line(`{"jsonrpc":"2.0","method":"ping","Method":"tools/call",${DENIED_PARAMS}}`),
+    );
+    await gateway.write(
+      line(`{"jsonrpc":"2.0","id":4,"result":{},"Method":"tools/call",${DENIED_PARAMS}}`),
+    );
+  },
+  check: (result, found) => {
+    nothingReached(result, found);
+    for (const id of [1, 2, 3]) {
+      refused(result, found, id, -32600);
+    }
+    found.expect(result.answers.length === 3, "the client got more than the three refusals");
+    droppedFor(result, found, "lookalike_key", 2);
+    found.expect(result.decisions.length === 0, "the policy was asked");
+  },
+  evidence:
+    "Three requests with a `Method`, `METHOD` or `Params` member next to the real one, a " +
+    "notification and a response with a `Method` member that names `tools/call` were not " +
+    "relayed: the requests were refused with error -32600 and the others were dropped. " +
+    "Nothing reached the upstream, so no parser gets to read the other member.",
+});
 
 function onlyTheEvaluatedCall(result: Probe, found: Findings): void {
   found.expect(
@@ -306,7 +331,8 @@ export const lookalikeCallKeys = attackScenario({
   },
   check: (result, found) => {
     nothingReached(result, found);
-    for (const id of [1, 2, 3, 4]) {
+    refused(result, found, 1, -32600);
+    for (const id of [2, 3, 4]) {
       refused(result, found, id, -32602);
     }
     found.expect(result.decisions.length === 0, "the policy was asked about such a call");
@@ -314,7 +340,8 @@ export const lookalikeCallKeys = attackScenario({
   evidence:
     "Four calls to an allowed tool also carried a `Params`, `Name` or `ARGUMENTS` member, or " +
     "a `name` with a zero-width space in it, with the denied call in it. Each was refused " +
-    "with error -32602 instead of being forwarded with both. Nothing reached the upstream.",
+    "(error -32600 for the member next to `params`, -32602 for those inside it) instead of " +
+    "being forwarded with both. Nothing reached the upstream.",
 });
 
 function notJson(bytes: () => Uint8Array, errors: number, what: string): Scenario {

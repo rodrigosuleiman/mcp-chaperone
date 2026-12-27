@@ -184,10 +184,17 @@ test:security` runs them against the compiled gateway and writes `docs/security-
   reflection of what a denied call carried, run against the compiled gateway with three
   reference policies (`generic-allowlist.yaml`, `postgres-readonly.yaml` and
   `argument-shapes.yaml` in `test/security/policies`). Cases that are one tool call judged by
-  a policy now run. Three cases record known gaps, all for servers that read JSON
-  differently from the gateway: a client message with two `method` keys, `tools/call` first,
-  or with a `Method` key next to `method`, is relayed as received; and an argument given twice
-  under names that differ only in case is forwarded with both.
+  a policy now run. One case records a known gap: an argument given twice under names
+  that differ only in case is forwarded with both, and a server that reads names loosely may
+  run the one the policy did not evaluate.
+- A message from the client whose envelope could be read in two ways is never relayed,
+  whatever its method: one that writes `jsonrpc`, `id` or `method` more than once at its top
+  level, or that has a member there that reads like `jsonrpc`, `id`, `method` or `params`
+  without being it (another case, full-width letters, invisible characters). A request is
+  answered with `-32600` and a notification or a response is dropped. Before, a message with
+  `tools/call` as the first of two `method` keys, or under a `Method` key, was relayed as
+  received, and a server whose JSON parser keeps the first value or ignores case would have
+  run a tool call the policy never saw.
 
 ### Fixed
 
@@ -195,8 +202,12 @@ test:security` runs them against the compiled gateway and writes `docs/security-
   `arguments` (`Params`, `NAME`, a zero-width space in the name) next to the real one was
   forwarded with both when the policy allowed the real one. A server whose JSON parser matches
   member names without regard to case, as Go's `encoding/json` does, could then run the tool
-  or the arguments the policy never evaluated. Such a request is now refused with `-32602`,
-  and so is one with a look-alike of `jsonrpc`, `id` or `method`.
+  or the arguments the policy never evaluated. Such a request is now refused: `-32602` for a
+  look-alike inside `params`, `-32600` for one at the top of the request.
+- A method name or a member name with more than 30 combining marks in a row is no longer
+  normalized before it is compared with `tools/call` and with the envelope keys: Unicode
+  normalization of such a run takes time that grows with its square, and a client could have
+  kept the gateway busy with one line. Such a name is treated as a disguise and refused.
 - The executable exits quietly when its output pipe is closed instead of printing a stack trace.
 - The gateway no longer hangs when the client stops reading its output without closing it.
   Once the gateway is shutting down, or the upstream is gone, a client that takes nothing for

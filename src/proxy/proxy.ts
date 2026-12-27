@@ -13,7 +13,7 @@ import type {
 import { ERROR_DENIAL_TEXT, ERROR_RULE_ID, TOOLS_LIST_METHOD } from "../enforcement/index.js";
 import { EraTracker, INITIALIZE_METHOD, toolErrorResponse } from "../era/index.js";
 import type { ConnectionEra, Era } from "../era/index.js";
-import { classify, isRequestId } from "../jsonrpc/index.js";
+import { classify, envelopeProblem, isRequestId } from "../jsonrpc/index.js";
 import type { Classification, JsonObject, RequestId } from "../jsonrpc/index.js";
 import { startUpstream, UpstreamClosedError } from "../upstream/index.js";
 import type { UpstreamExit, UpstreamOptions } from "../upstream/index.js";
@@ -63,7 +63,11 @@ export type DropReason =
   /** `tools/call` sent as a notification: a call nobody could answer or account for. */
   | "tools_call_notification"
   /** A notification whose method is a disguised spelling of `tools/call`. */
-  | "tools_call_lookalike";
+  | "tools_call_lookalike"
+  /** A notification or a response from the client that writes `jsonrpc`, `id` or `method` twice. */
+  | "repeated_key"
+  /** A notification or a response from the client with a member that reads like an envelope key. */
+  | "lookalike_key";
 
 /** Why a message from the client was answered with an error instead of being forwarded. */
 export type RefusalReason =
@@ -72,6 +76,10 @@ export type RefusalReason =
   | "batch"
   | "invalid_message"
   | "tools_call_lookalike"
+  /** A request that writes `jsonrpc`, `id` or `method` twice. */
+  | "repeated_key"
+  /** A request with a member that reads like an envelope key without being it. */
+  | "lookalike_key"
   /** A `tools/call` request whose parameters are not those of a tool call. */
   | "malformed_tools_call"
   | "duplicate_id"
@@ -765,13 +773,31 @@ export class StdioProxy {
 
   async #messageFromClient(raw: Uint8Array, value: unknown): Promise<void> {
     const classification = classify(value);
+    if (classification.kind === "batch") {
+      await this.#refuse(null, "batch", INVALID_REQUEST);
+      return;
+    }
+    if (classification.kind === "invalid") {
+      await this.#refuse(null, "invalid_message", INVALID_REQUEST);
+      return;
+    }
+    // What a message is was decided from the last value of each exact key. A line that another
+    // reader could take for something else is not relayed, whatever it is to the gateway.
+    const problem = envelopeProblem(raw, classification.message);
+    if (problem !== undefined) {
+      if (classification.kind === "request") {
+        // With the id written twice, nobody can say which request is being answered.
+        await this.#refuse(
+          problem === "repeated_key" ? null : classification.id,
+          problem,
+          INVALID_REQUEST,
+        );
+      } else {
+        this.#dropped("client", problem, raw);
+      }
+      return;
+    }
     switch (classification.kind) {
-      case "batch":
-        await this.#refuse(null, "batch", INVALID_REQUEST);
-        return;
-      case "invalid":
-        await this.#refuse(null, "invalid_message", INVALID_REQUEST);
-        return;
       case "request":
         await this.#requestFromClient(raw, classification);
         return;

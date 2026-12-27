@@ -373,73 +373,139 @@ describe("StdioProxy, client to upstream", () => {
     expect(s.proxy.pendingRequests).toBe(1);
   });
 
-  // A message whose envelope repeats the "method" key. The parser keeps the last value, so that
-  // is the method the gateway classifies, tracks and refuses by. When that value is tools/call,
-  // the request goes through the enforcer and what is forwarded is written back from the parsed
-  // value, so the upstream reads the one method the gateway read (first case below). When it is
-  // anything else, the message is relayed as the line the client sent, with both keys, and an
-  // upstream whose parser keeps the first value would read a method other than the one
-  // classified here (second case below). That case is still open: the plan is to refuse a
-  // client message that repeats an envelope key instead of relaying it. These tests pin
-  // today's behavior so that the change has to be made on purpose.
-  describe("a client message that repeats the method key", () => {
-    it("classifies by the last value: a trailing tools/call is a tool call, and is forwarded with that method only", async () => {
-      const s = setup();
-      const line = '{"jsonrpc":"2.0","id":1,"method":"tools/list","method":"tools/call"}';
-      s.client(`${line}\n`);
-      await until(() => s.upstream.lines.length === 1, "the forwarded line");
-      expect(s.upstream.lines).toEqual(['{"jsonrpc":"2.0","id":1,"method":"tools/call"}']);
-      expect(s.proxy.pendingRequests).toBe(1);
-      expect(s.events).toEqual([]);
-      // Only a request tracked as a tool call is answered when the upstream ends.
-      s.upstream.end();
-      await s.done;
-      expect(s.replies()).toEqual([errorReply(1, -32603, "upstream exited")]);
-      expect(s.events).toEqual([{ type: "calls_failed", count: 1 }]);
-    });
+  // What a message is, the gateway decides from the last value of each exact key, as its JSON
+  // parser does. A server that keeps the first value of a repeated key, or that matches member
+  // names without regard to case, would read some lines differently: a message relayed as
+  // harmless could be a tools/call to it. A client message whose envelope allows two readings
+  // is therefore never relayed, whatever it is to the gateway.
+  describe("a client message whose envelope allows two readings", () => {
+    const refusal = (reason: string): unknown => ({ type: "refused", reason, code: -32600 });
 
-    it("classifies by the last value: a leading tools/call is relayed as received and not tracked as a tool call", async () => {
+    it.each([
+      [
+        "method twice, tools/call first",
+        '{"jsonrpc":"2.0","id":2,"method":"tools/call","method":"tools/list","params":{"name":"rm"}}',
+      ],
+      [
+        "method twice, tools/call last",
+        '{"jsonrpc":"2.0","id":1,"method":"tools/list","method":"tools/call"}',
+      ],
+      [
+        "method twice, a disguised tools/call last",
+        '{"jsonrpc":"2.0","id":3,"method":"ping","method":"Tools/Call"}',
+      ],
+      [
+        "method twice with the same value",
+        '{"jsonrpc":"2.0","id":4,"method":"ping","method":"ping"}',
+      ],
+      [
+        "method twice, once written with escapes",
+        '{"jsonrpc":"2.0","id":5,"method":"tools/call","\\u006dethod":"ping"}',
+      ],
+      ["id twice", '{"jsonrpc":"2.0","id":6,"id":7,"method":"ping"}'],
+      ["jsonrpc twice", '{"jsonrpc":"1.0","jsonrpc":"2.0","id":8,"method":"ping"}'],
+      [
+        "method twice, far apart",
+        `{"jsonrpc":"2.0","method":"tools/call","params":{"a":[{"method":"x"},"}",{}]},"id":9,"method":"ping"}`,
+      ],
+    ])("refuses a request with %s: -32600 with a null id, nothing forwarded", async (_, line) => {
       const s = setup();
-      const line =
-        '{"jsonrpc":"2.0","id":2,"method":"tools/call","method":"tools/list","params":{"name":"rm"}}';
       s.client(`${line}\n`);
-      await until(() => s.upstream.lines.length === 1, "the forwarded line");
-      // Both keys reach the upstream. This is the case that is still to be refused.
-      expect(s.upstream.lines).toEqual([line]);
-      expect(s.proxy.pendingRequests).toBe(1);
-      expect(s.events).toEqual([]);
-      s.upstream.end();
-      await s.done;
-      expect(s.replies()).toEqual([]);
-      expect(s.events).toEqual([]);
-    });
-
-    it("refuses by the last value: a trailing disguised spelling is answered with -32601", async () => {
-      const s = setup();
-      s.client('{"jsonrpc":"2.0","id":3,"method":"ping","method":"Tools/Call"}\n');
       await until(() => s.written().length === 1, "the error");
-      expect(s.replies()).toEqual([errorReply(3, -32601, "Method not found")]);
+      expect(s.replies()).toEqual([errorReply(null, -32600, "Invalid Request")]);
       expect(s.upstream.lines).toEqual([]);
       expect(s.proxy.pendingRequests).toBe(0);
-      expect(s.events).toEqual([{ type: "refused", reason: "tools_call_lookalike", code: -32601 }]);
+      expect(s.callEvents).toEqual([]);
+      expect(s.events).toEqual([refusal("repeated_key")]);
     });
 
-    it("drops by the last value: a notification whose trailing method is tools/call is not relayed", async () => {
+    it.each([
+      [
+        "Method after method",
+        '{"jsonrpc":"2.0","id":1,"method":"ping","Method":"tools/call","params":{"name":"rm"}}',
+      ],
+      ["Method before method", '{"jsonrpc":"2.0","id":1,"Method":"tools/call","method":"ping"}'],
+      [
+        "METHOD in a tools/call",
+        '{"jsonrpc":"2.0","id":1,"method":"tools/call","METHOD":"ping","params":{"name":"echo"}}',
+      ],
+      [
+        "Params next to params",
+        '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo"},"Params":{"name":"rm"}}',
+      ],
+      ["Params alone", '{"jsonrpc":"2.0","id":1,"method":"resources/read","Params":{"uri":"x"}}'],
+      ["Id next to id", '{"jsonrpc":"2.0","id":1,"Id":2,"method":"ping"}'],
+      ["JSONRPC next to jsonrpc", '{"jsonrpc":"2.0","JSONRPC":"1.0","id":1,"method":"ping"}'],
+      [
+        "method with a zero-width space",
+        '{"jsonrpc":"2.0","id":1,"method":"ping","me\\u200bthod":"tools/call"}',
+      ],
+      [
+        "method in full-width letters",
+        '{"jsonrpc":"2.0","id":1,"method":"ping","\\uff4d\\uff45\\uff54\\uff48\\uff4f\\uff44":"tools/call"}',
+      ],
+      [
+        "a key of 31 combining marks",
+        `{"jsonrpc":"2.0","id":1,"method":"ping","${"\\u0301".repeat(31)}":1}`,
+      ],
+    ])("refuses a request with %s: -32600 with its id, nothing forwarded", async (_, line) => {
       const s = setup();
-      const dropped = '{"jsonrpc":"2.0","method":"ping","method":"tools/call"}';
-      const relayed = '{"jsonrpc":"2.0","method":"tools/call","method":"ping"}';
-      s.client(`${dropped}\n${relayed}\n`);
-      await until(() => s.upstream.lines.length === 1, "the relayed notification");
-      expect(s.upstream.lines).toEqual([relayed]);
+      s.client(`${line}\n`);
+      await until(() => s.written().length === 1, "the error");
+      expect(s.replies()).toEqual([errorReply(1, -32600, "Invalid Request")]);
+      expect(s.upstream.lines).toEqual([]);
+      expect(s.proxy.pendingRequests).toBe(0);
+      expect(s.callEvents).toEqual([]);
+      expect(s.events).toEqual([refusal("lookalike_key")]);
+    });
+
+    it("drops a notification or a response with such an envelope, without an answer", async () => {
+      const s = setup();
+      const lines = [
+        ['{"jsonrpc":"2.0","method":"tools/call","method":"ping"}', "repeated_key"],
+        ['{"jsonrpc":"2.0","method":"ping","method":"tools/call"}', "repeated_key"],
+        [
+          '{"jsonrpc":"2.0","method":"ping","Method":"tools/call","params":{"name":"rm"}}',
+          "lookalike_key",
+        ],
+        [
+          '{"jsonrpc":"2.0","method":"notifications/cancelled","Params":{"requestId":1},"params":{"requestId":5}}',
+          "lookalike_key",
+        ],
+        [
+          '{"jsonrpc":"2.0","id":7,"result":{},"Method":"tools/call","Params":{"name":"rm"}}',
+          "lookalike_key",
+        ],
+        ['{"jsonrpc":"2.0","id":7,"id":8,"result":{}}', "repeated_key"],
+        ['{"jsonrpc":"2.0","id":7,"error":{"code":1,"message":"m"},"ID":8}', "lookalike_key"],
+      ] as const;
+      s.client(`${lines.map(([line]) => line).join("\n")}\n${request(1)}\n`);
+      await until(() => s.upstream.lines.length === 1, "the request after them");
+      expect(s.upstream.lines).toEqual([request(1)]);
       expect(s.written()).toEqual([]);
-      expect(s.events).toEqual([
-        {
+      expect(s.events).toEqual(
+        lines.map(([line, reason]) => ({
           type: "dropped",
           from: "client",
-          reason: "tools_call_notification",
-          bytes: dropped.length,
-        },
-      ]);
+          reason,
+          bytes: line.length,
+        })),
+      );
+    });
+
+    it("relays what repeats or resembles a key anywhere but at the top, and a repeated params", async () => {
+      const s = setup();
+      const lines = [
+        '{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"method":"a","method":"b","Method":"c","id":1,"id":2}}',
+        '{"jsonrpc":"2.0","id":2,"method":"ping","params":{"a":1},"params":{"a":2}}',
+        '{"jsonrpc":"2.0","id":3,"method":"ping","params":[{"jsonrpc":"x","jsonrpc":"y"}],"methods":1,"m\\u0435thod":2}',
+        '{"jsonrpc":"2.0","id":4,"method":"ping","params":{"text":"\\",\\"method\\":\\"tools/call\\""}}',
+        '{"jsonrpc":"2.0","id":"method","method":"method"}',
+      ];
+      s.client(`${lines.join("\n")}\n`);
+      await until(() => s.upstream.lines.length === lines.length, "the relayed lines");
+      expect(s.upstream.lines).toEqual(lines);
+      expect(s.events).toEqual([]);
     });
   });
 
