@@ -1,3 +1,4 @@
+import { renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { afterAll, describe, expect, it, vi } from "vitest";
@@ -5,13 +6,15 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 import { NO_CONFIG_TEXT } from "../../../src/cli/deps.js";
 import type { RunDeps } from "../../../src/cli/run.js";
 import { runCommand } from "../../../src/cli/run.js";
-import type { ToolCallEnforcer } from "../../../src/enforcement/index.js";
+import type { ToolCallEnforcer, ToolsListFilter } from "../../../src/enforcement/index.js";
 import { loadPolicy } from "../../../src/policy/index.js";
+import type { PolicyReload } from "../../../src/policy/index.js";
 import type { ProxyEvent, ProxyExit } from "../../../src/proxy/index.js";
 import type { UpstreamExit } from "../../../src/upstream/index.js";
 import { UpstreamStartError } from "../../../src/upstream/index.js";
 import {
   CONFIG_TEXT,
+  fakePolicyWatch,
   fakeProcess,
   fakeProxy,
   INSTANCE,
@@ -296,6 +299,7 @@ describe("run: starting the proxy", () => {
         upstream: "demo",
         pid: 4242,
         policy: loadPolicy(join(file, "..", "policy.yaml")).hash,
+        watch: true,
         msg: "gateway started",
       },
     ]);
@@ -453,6 +457,331 @@ describe("run: the policy", () => {
       cause: "too_large",
     });
     await strict.end();
+  });
+});
+
+describe("run: reloading the policy", () => {
+  const ECHO_ONLY = `version: 1
+default: deny
+rules:
+  - id: echo-only
+    tool: echo
+    action: allow
+`;
+  const NO_WATCH = CONFIG_TEXT.replace(
+    "path: ./policy.yaml",
+    "path: ./policy.yaml\n  watch: false",
+  );
+  const LIST = {
+    jsonrpc: "2.0",
+    id: 1,
+    result: { tools: [{ name: "shell" }, { name: "echo" }, { name: "write_file" }] },
+  };
+
+  function call(name: string): unknown {
+    return { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: {} } };
+  }
+
+  interface Running {
+    readonly policyFile: string;
+    readonly enforce: ToolCallEnforcer;
+    readonly filter: ToolsListFilter;
+    readonly watch: ReturnType<typeof fakePolicyWatch>;
+    readonly process: ReturnType<typeof fakeProcess>;
+    /** Reads the policy file again, as the watcher would after a change. */
+    check(): unknown;
+    /** The log records of the `policy` component, without the fixed fields. */
+    policyLogs(): Record<string, unknown>[];
+    end(): Promise<number>;
+  }
+
+  async function start(config = CONFIG_TEXT): Promise<Running> {
+    const proxy = fakeProxy();
+    const watch = fakePolicyWatch();
+    const process = fakeProcess({ startProxy: proxy.start, watchPolicy: watch.start });
+    const file = files.config(config, POLICY);
+    const running = runCommand({ config: file, ...NO_COMMAND }, process.deps);
+    await settle();
+    const options = proxy.started[0];
+    if (options?.filterToolsList === undefined) {
+      throw new Error("the proxy was started without a filter");
+    }
+    return {
+      policyFile: join(file, "..", "policy.yaml"),
+      enforce: options.enforce,
+      filter: options.filterToolsList,
+      watch,
+      process,
+      check: () => watch.started[0]?.check(),
+      policyLogs: () =>
+        process
+          .logs()
+          .filter((record) => record["component"] === "policy")
+          .map(({ time, instance, component, ...rest }) => {
+            expect([time, instance, component]).toEqual([NOW, INSTANCE, "policy"]);
+            return rest;
+          }),
+      end: () => {
+        proxy.end();
+        return running;
+      },
+    };
+  }
+
+  function shown(filter: ToolsListFilter): string {
+    const filtering = filter(LIST);
+    return filtering.outcome === "replace" ? new TextDecoder().decode(filtering.line) : "relayed";
+  }
+
+  it("watches the policy file of the configuration, before the upstream is started", async () => {
+    const order: string[] = [];
+    const proxy = fakeProxy();
+    const watch = fakePolicyWatch();
+    const process = fakeProcess({
+      startProxy: (options) => {
+        order.push("proxy");
+        return proxy.start(options);
+      },
+      watchPolicy: (options) => {
+        order.push("watch");
+        return watch.start(options);
+      },
+    });
+    const file = files.config(CONFIG_TEXT, POLICY);
+    const running = runCommand({ config: file, ...NO_COMMAND }, process.deps);
+    await settle();
+
+    expect(order).toEqual(["watch", "proxy"]);
+    expect(watch.started.map((options) => options.path)).toEqual([join(file, "..", "policy.yaml")]);
+    // The delays are the watcher's own.
+    expect(watch.started[0]?.debounceMs).toBeUndefined();
+    expect(watch.started[0]?.maxDelayMs).toBeUndefined();
+    expect(watch.closes()).toBe(0);
+    proxy.end();
+    expect(await running).toBe(0);
+    expect(watch.closes()).toBe(1);
+  });
+
+  it("names, at startup, the policy in force by then when the file changed while the upstream was starting", async () => {
+    const proxy = fakeProxy();
+    const watch = fakePolicyWatch();
+    const file = files.config(CONFIG_TEXT, POLICY);
+    const process = fakeProcess({
+      startProxy: (options) => {
+        writeFileSync(join(file, "..", "policy.yaml"), ECHO_ONLY);
+        expect(watch.started[0]?.check()).toMatchObject({ outcome: "accepted" });
+        return proxy.start(options);
+      },
+      watchPolicy: watch.start,
+    });
+    const running = runCommand({ config: file, ...NO_COMMAND }, process.deps);
+    await settle();
+
+    expect(process.logs().find((record) => record["msg"] === "gateway started")).toMatchObject({
+      policy: policyOf(ECHO_ONLY).hash,
+      watch: true,
+    });
+    expect(proxy.started[0]?.enforce(call("shell"))).toMatchObject({ ruleId: "__default__" });
+    proxy.end();
+    expect(await running).toBe(0);
+  });
+
+  it("HR-01 HR-04 HR-11 TL-12 a changed file decides the next calls and the next lists, and is logged with both hashes", async () => {
+    const gateway = await start();
+    const before = policyOf(POLICY).hash;
+    const after = policyOf(ECHO_ONLY).hash;
+    expect(gateway.enforce(call("shell"))).toMatchObject({
+      ruleId: "no-shell",
+      policyHash: before,
+    });
+    expect(shown(gateway.filter)).toBe(
+      '{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"echo"},{"name":"write_file"}]}}',
+    );
+
+    writeFileSync(gateway.policyFile, ECHO_ONLY);
+    // Nothing changes before the file is read again.
+    expect(gateway.enforce(call("shell"))).toMatchObject({
+      ruleId: "no-shell",
+      policyHash: before,
+    });
+    expect(gateway.check()).toEqual({ outcome: "accepted", previousHash: before, hash: after });
+
+    expect(gateway.enforce(call("shell"))).toMatchObject({
+      outcome: "deny",
+      ruleId: "__default__",
+      policyHash: after,
+    });
+    expect(gateway.enforce(call("echo"))).toMatchObject({
+      outcome: "forward",
+      ruleId: "echo-only",
+      policyHash: after,
+    });
+    // One policy feeds both: the list follows the same file as the calls.
+    expect(shown(gateway.filter)).toBe(
+      '{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"echo"}]}}',
+    );
+    expect(gateway.filter(LIST)).toMatchObject({ policyHash: after });
+
+    gateway.watch.started[0]?.onReload({ outcome: "accepted", previousHash: before, hash: after });
+    expect(gateway.policyLogs()).toEqual([
+      { level: "info", previous: before, policy: after, msg: "policy reloaded" },
+    ]);
+    await gateway.end();
+  });
+
+  it("HR-02 HR-03 HR-07 HR-08 a file that is invalid or gone changes nothing and is logged as an error; a valid one afterwards is loaded", async () => {
+    const gateway = await start();
+    const before = policyOf(POLICY).hash;
+    const report = (): void => {
+      gateway.watch.started[0]?.onReload(gateway.check() as PolicyReload);
+    };
+
+    writeFileSync(gateway.policyFile, POLICY.replace("default: deny", "default: allow # marker"));
+    report();
+    expect(gateway.enforce(call("shell"))).toMatchObject({
+      ruleId: "no-shell",
+      policyHash: before,
+    });
+    expect(gateway.enforce(call("other"))).toMatchObject({ outcome: "deny", policyHash: before });
+
+    rmSync(gateway.policyFile);
+    report();
+    expect(gateway.enforce(call("echo"))).toMatchObject({ outcome: "forward", policyHash: before });
+    expect(shown(gateway.filter)).toBe(
+      '{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"echo"},{"name":"write_file"}]}}',
+    );
+
+    expect(gateway.policyLogs()).toEqual([
+      {
+        level: "error",
+        reason: "invalid",
+        problems: [`${gateway.policyFile}:2:1: default: must be deny`],
+        problemCount: 1,
+        policy: before,
+        msg: "policy file rejected: the policy in force stays in force",
+      },
+      {
+        level: "error",
+        reason: "invalid",
+        problems: [`${gateway.policyFile}: policy file not found`],
+        problemCount: 1,
+        policy: before,
+        msg: "policy file rejected: the policy in force stays in force",
+      },
+    ]);
+    expect(gateway.process.stderr()).not.toContain("marker");
+
+    // Written next to the file and renamed over it, as editors and deployments do.
+    writeFileSync(`${gateway.policyFile}.tmp`, ECHO_ONLY);
+    renameSync(`${gateway.policyFile}.tmp`, gateway.policyFile);
+    report();
+    expect(gateway.enforce(call("shell"))).toMatchObject({
+      ruleId: "__default__",
+      policyHash: policyOf(ECHO_ONLY).hash,
+    });
+    expect(gateway.policyLogs()[2]).toMatchObject({ level: "info", msg: "policy reloaded" });
+    await gateway.end();
+  });
+
+  it("does not parse or replace anything when the file still holds the policy in force", async () => {
+    const gateway = await start();
+    const hash = policyOf(POLICY).hash;
+    writeFileSync(gateway.policyFile, POLICY);
+    expect(gateway.check()).toEqual({ outcome: "unchanged", hash });
+    gateway.watch.started[0]?.onReload({ outcome: "unchanged", hash });
+    expect(gateway.policyLogs()).toEqual([]);
+    await gateway.end();
+
+    const verbose = await start(`${CONFIG_TEXT}logging:\n  level: debug\n`);
+    verbose.watch.started[0]?.onReload({ outcome: "unchanged", hash });
+    expect(verbose.policyLogs()).toEqual([
+      {
+        level: "debug",
+        policy: hash,
+        msg: "policy file read again: it holds the policy in force",
+      },
+    ]);
+    await verbose.end();
+  });
+
+  it("HR-09 with policy.watch off nothing watches the file, and says so at startup", async () => {
+    const gateway = await start(NO_WATCH);
+    expect(gateway.watch.started).toEqual([]);
+    expect(
+      gateway.process.logs().find((record) => record["msg"] === "gateway started"),
+    ).toMatchObject({ watch: false });
+
+    writeFileSync(gateway.policyFile, ECHO_ONLY);
+    expect(gateway.enforce(call("shell"))).toMatchObject({
+      ruleId: "no-shell",
+      policyHash: policyOf(POLICY).hash,
+    });
+    expect(await gateway.end()).toBe(0);
+    expect(gateway.watch.closes()).toBe(0);
+  });
+
+  it("exits 1 without starting the upstream when the policy file cannot be watched", async () => {
+    const proxy = fakeProxy();
+    const process = fakeProcess({
+      startProxy: proxy.start,
+      watchPolicy: () => {
+        throw Object.assign(new Error("secret-marker"), { name: "WatchError" });
+      },
+    });
+    const file = files.config(CONFIG_TEXT, POLICY);
+
+    expect(await runCommand({ config: file, ...NO_COMMAND }, process.deps)).toBe(1);
+
+    expect(proxy.started).toEqual([]);
+    expect(process.handlers()).toBe(0);
+    expect(process.stdout()).toBe("");
+    expect(process.logs()).toEqual([
+      {
+        level: "error",
+        time: NOW,
+        instance: INSTANCE,
+        component: "run",
+        error: "WatchError",
+        msg: "the policy file cannot be watched for changes: fix that or set policy.watch to false",
+      },
+    ]);
+    expect(process.stderr()).not.toContain("secret-marker");
+  });
+
+  it("logs an error, with the policy that stays in force, when watching stops working", async () => {
+    const gateway = await start();
+    gateway.watch.started[0]?.onWatchFailed();
+    expect(gateway.policyLogs()).toEqual([
+      {
+        level: "error",
+        policy: policyOf(POLICY).hash,
+        msg: "the policy file can no longer be watched: changes to it have no effect until the gateway is restarted",
+      },
+    ]);
+    expect(gateway.enforce(call("echo"))).toMatchObject({ outcome: "forward" });
+    await gateway.end();
+  });
+
+  it("stops watching when the upstream could not be started", async () => {
+    const watch = fakePolicyWatch();
+    const process = fakeProcess({
+      startProxy: () => Promise.reject(new UpstreamStartError("ENOENT")),
+      watchPolicy: watch.start,
+    });
+    const file = files.config(CONFIG_TEXT, POLICY);
+    expect(await runCommand({ config: file, ...NO_COMMAND }, process.deps)).toBe(1);
+    expect(watch.closes()).toBe(1);
+  });
+
+  it("watches with fs.watch by default, and stops when the gateway ends", async () => {
+    const proxy = fakeProxy();
+    const deps: RunDeps = { ...fakeProcess({ startProxy: proxy.start }).deps };
+    delete (deps as { watchPolicy?: unknown }).watchPolicy;
+    const file = files.config(CONFIG_TEXT, POLICY);
+    const running = runCommand({ config: file, ...NO_COMMAND }, deps);
+    await settle();
+    proxy.end();
+    expect(await running).toBe(0);
   });
 });
 

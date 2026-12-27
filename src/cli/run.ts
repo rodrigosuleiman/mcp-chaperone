@@ -5,6 +5,8 @@ import { createEnforcer, createToolsListFilter } from "../enforcement/index.js";
 import type { ToolCallEnforcer, ToolsListFilter } from "../enforcement/index.js";
 import { createLogger } from "../logging/index.js";
 import type { Logger } from "../logging/index.js";
+import { createPolicyHolder, reloadPolicy, watchPolicyFile } from "../policy/index.js";
+import type { PolicyReload, PolicyWatch, PolicyWatchOptions } from "../policy/index.js";
 import { startProxy } from "../proxy/index.js";
 import type { ProxyEvent, ProxyExit, RunningProxy, StartProxyOptions } from "../proxy/index.js";
 import {
@@ -26,6 +28,8 @@ export interface RunDeps extends CliDeps {
   readonly instanceId?: () => string;
   /** Replaces the clock used for log timestamps. For tests. */
   readonly now?: () => number;
+  /** Replaces the watcher of the policy file. For tests. */
+  readonly watchPolicy?: (options: PolicyWatchOptions) => PolicyWatch;
 }
 
 function ignore(): void {
@@ -121,6 +125,27 @@ function logProxyEvent(log: Logger, event: ProxyEvent): void {
   }
 }
 
+function logPolicyReload(log: Logger, reload: PolicyReload): void {
+  if (reload.outcome === "unchanged") {
+    log.debug({ policy: reload.hash }, "policy file read again: it holds the policy in force");
+    return;
+  }
+  if (reload.outcome === "accepted") {
+    log.info({ previous: reload.previousHash, policy: reload.hash }, "policy reloaded");
+    return;
+  }
+  // The problems are fixed wording with positions: they never repeat a value from the file.
+  log.error(
+    {
+      reason: reload.reason,
+      problems: reload.problems,
+      problemCount: reload.problemCount,
+      policy: reload.hash,
+    },
+    "policy file rejected: the policy in force stays in force",
+  );
+}
+
 /** Logs how the gateway ended and returns its exit code. */
 function conclude(log: Logger, exit: ProxyExit): number {
   const { upstream } = exit;
@@ -195,6 +220,10 @@ function proxyOptions(
  *   approval is denied: this version has nobody to ask.
  * - Unless the policy says otherwise, the tools it denies outright are left
  *   out of what the upstream answers to `tools/list`.
+ * - Unless `policy.watch` is off, the policy file is read again when it
+ *   changes. A valid file replaces the policy in force at once, for tool
+ *   calls and tool lists alike; anything else is logged as an error and
+ *   changes nothing. A call already decided is not decided again.
  * - The client's input is not read before the configuration is loaded, the
  *   policy file is checked and the upstream has started. A failure at any of
  *   these steps is reported on stderr and ends the process with an error code.
@@ -217,15 +246,17 @@ export async function runCommand(selection: ConfigSelection, deps: RunDeps): Pro
   if (loaded === undefined) {
     return EXIT_CONFIG;
   }
-  const { config, policy } = loaded;
+  const { config } = loaded;
+  // The one policy in force: what decides tool calls is what filters tool lists.
+  const policy = createPolicyHolder(loaded.policy);
   const enforce = createEnforcer({
-    policy: () => policy,
+    policy: policy.current,
     maxToolNameLength: config.limits.maxToolNameLength,
     maxMessageBytes: config.limits.maxMessageBytes,
     store: config.store.driver,
   });
   const filterToolsList = createToolsListFilter({
-    policy: () => policy,
+    policy: policy.current,
     maxMessageBytes: config.limits.maxMessageBytes,
   });
 
@@ -240,6 +271,34 @@ export async function runCommand(selection: ConfigSelection, deps: RunDeps): Pro
   });
   const log = loggerFor("run");
   const proxyLog = loggerFor("proxy");
+
+  let policyWatch: PolicyWatch | undefined;
+  if (config.policy.watch) {
+    const policyLog = loggerFor("policy");
+    const { path } = config.policy;
+    try {
+      policyWatch = (deps.watchPolicy ?? watchPolicyFile)({
+        path,
+        check: () => policy.reload(() => reloadPolicy(path, policy.current())),
+        onReload: (reload) => {
+          logPolicyReload(policyLog, reload);
+        },
+        onWatchFailed: () => {
+          policyLog.error(
+            { policy: policy.current().hash },
+            "the policy file can no longer be watched: changes to it have no effect until the gateway is restarted",
+          );
+        },
+      });
+    } catch (error) {
+      // Running on would leave whoever tightens the policy believing it took effect.
+      log.error(
+        { error: nameOf(error) },
+        "the policy file cannot be watched for changes: fix that or set policy.watch to false",
+      );
+      return EXIT_ERROR;
+    }
+  }
 
   let proxy: RunningProxy | undefined;
   let stopSignal: ShutdownSignal | undefined;
@@ -287,11 +346,17 @@ export async function runCommand(selection: ConfigSelection, deps: RunDeps): Pro
         : "human approval is not part of this version yet: tool calls that require approval are denied",
     );
     log.info(
-      { upstream: config.upstream.name, pid: proxy.pid, policy: policy.hash },
+      {
+        upstream: config.upstream.name,
+        pid: proxy.pid,
+        policy: policy.current().hash,
+        watch: config.policy.watch,
+      },
       "gateway started",
     );
     return conclude(log, await proxy.exited);
   } finally {
+    policyWatch?.close();
     for (const cleanup of cleanups) {
       cleanup();
     }

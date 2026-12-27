@@ -9,9 +9,10 @@ actions, and a tamper-evident audit trail. Sits between any MCP client and serve
 
 > **Status: early development.** Do not rely on it to protect anything yet. What exists today is
 > the stdio gateway (`chaperone run`), which applies the policy file to every `tools/call`
-> request, forwards only what the policy allows and leaves the tools the policy denies outright
-> out of `tools/list`, and the commands that check a policy and say what it decides about a call
-> (`chaperone policy lint`, `chaperone policy test`).
+> request, forwards only what the policy allows, leaves the tools the policy denies outright
+> out of `tools/list` and picks up changes to the policy file while it runs, and the commands
+> that check a policy and say what it decides about a call (`chaperone policy lint`,
+> `chaperone policy test`).
 > **Approvals and the audit trail are not implemented yet: a call that requires approval is
 > denied, and decisions are only logged.** The gateway is being built in small, reviewed pull
 > requests.
@@ -67,6 +68,7 @@ upstream:
 
 policy:
   path: ./policy.yaml # relative to this file
+  watch: true # the default: read the file again when it changes
 
 actor:
   id: ${CHAPERONE_ACTOR}
@@ -395,6 +397,42 @@ rules:
   a call's arguments; above that the path is not resolved and the result is indeterminate.
 - Not implemented yet: human approval. A call that matches a `require_approval` rule is
   denied, with the text `approvals require the postgres store` when `store.driver` is `memory`.
+
+## Changing the policy while the gateway runs
+
+With `policy.watch: true`, which is the default, the gateway reads the policy file again when
+it changes. There is nothing to restart and no connection is dropped.
+
+| The file, when it is read again                   | What happens                                                                                                                                |
+| ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| is a valid policy with other content              | it replaces the policy in force, all at once; `policy reloaded` is logged at `info` with the hashes of the old and the new policy           |
+| is not a valid policy, cannot be read, or is gone | **nothing changes**: the policy in force stays in force, and an error is logged with what is wrong, as `chaperone validate` would report it |
+| holds, byte for byte, the policy already in force | nothing happens                                                                                                                             |
+
+- **A file that is rejected never loosens or removes the policy.** There is no state in which
+  the gateway runs without a policy or with part of one: every tool call and every tool list
+  is decided with one whole policy, the last valid one that was read.
+- The new policy decides the tool calls that arrive after it was loaded, and the next
+  `tools/list` answer. A call that was already decided is not decided again: one that was
+  forwarded is answered by the server as usual, even when the new policy would have denied it.
+  Every decision in the log carries the hash of the policy that made it.
+- Changes are collected: the file is read once its directory has been quiet for 250 ms, and at
+  the latest two seconds after a change, so a burst of writes costs one read and something that
+  keeps writing next to the policy file cannot put a stricter policy off for longer than that.
+- What is watched is the directory of the file. Saving in place, writing a new file and
+  renaming it over the old one, deleting the file and creating it again, and repointing a
+  symbolic link in that directory are all picked up. A change to a file in another directory
+  that a symbolic link points to is not, and neither is anything after the directory itself
+  was removed or replaced: restart the gateway in those cases.
+- A rejected file is reported once. Fix it and save: the error is not repeated while the same
+  broken file is read again, and the next valid file is loaded as usual.
+- If the directory cannot be watched when the gateway starts, `run` exits with code `1` instead
+  of running with a policy that would silently stop following the file. If watching stops
+  working later, an error is logged and the policy in force stays in force until the gateway
+  is restarted.
+- `policy.watch: false` switches all of this off: the policy read at startup is used until the
+  gateway exits.
+- Changes to the configuration file are never picked up; only the policy file is watched.
 
 ## Checking a policy
 

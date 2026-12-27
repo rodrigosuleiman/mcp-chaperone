@@ -173,6 +173,13 @@ test:security` runs them against the compiled gateway and writes `docs/security-
   `limits.max_message_bytes` once written back and an error response are relayed as the server
   wrote them. Hiding is a convenience: a hidden tool is denied when it is called, like any
   other the policy denies.
+- Policy reloading: with `policy.watch: true` (the default), `run` reads the policy file again
+  when it changes, 250 ms after its directory went quiet and at the latest two seconds after a
+  change. A valid file replaces the policy in force at once, for tool calls and tool lists
+  alike, and is logged with the hashes of the old and the new policy. A file that is invalid,
+  unreadable or gone changes nothing: the policy in force stays in force and the problems are
+  logged as an error, once. Calls already decided are not decided again. `run` exits with
+  code `1` when the directory of the policy file cannot be watched.
 
 ### Fixed
 
