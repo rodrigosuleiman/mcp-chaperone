@@ -12,6 +12,8 @@ import type {
 import { StdioProxy } from "../../../src/proxy/index.js";
 import type { UpstreamExit } from "../../../src/upstream/index.js";
 import { UpstreamClosedError } from "../../../src/upstream/index.js";
+import { createToolsListFilter } from "../../../src/enforcement/index.js";
+import type { ToolsListFilter } from "../../../src/enforcement/index.js";
 import { enforcerFor, forwardEverything, policyOf } from "../../fixtures/enforcement.js";
 
 const WAIT_MS = 3000;
@@ -2096,5 +2098,458 @@ rules:
     expect(s.replies()).toEqual([
       denial(1, 'Blocked by policy (rule: multi). line one\nline two\r\n\u2028 "quoted"'),
     ]);
+  });
+});
+
+describe("StdioProxy, tools/list results", () => {
+  const POLICY = `version: 1
+default: deny
+rules:
+  - id: no-shell
+    tool: shell
+    action: deny
+  - id: no-drop
+    tool: query
+    when:
+      arg: sql
+      contains: drop
+    action: deny
+  - id: query
+    tool: query
+    action: allow
+  - id: reviewed
+    tool: write_file
+    action: require_approval
+  - id: echo
+    tool: echo
+    action: allow
+`;
+  const HASH = policyOf(POLICY).hash;
+
+  function filterFor(policy = POLICY, maxMessageBytes = 1024): ToolsListFilter {
+    const loaded = policyOf(policy);
+    return createToolsListFilter({ policy: () => loaded, maxMessageBytes });
+  }
+
+  function listRequest(id: number | string, params?: unknown): string {
+    return JSON.stringify({
+      jsonrpc: "2.0",
+      id,
+      method: "tools/list",
+      ...(params === undefined ? {} : { params }),
+    });
+  }
+
+  function listResult(id: number | string, names: unknown[], extra: object = {}): string {
+    return JSON.stringify({
+      jsonrpc: "2.0",
+      id,
+      result: { tools: names.map((name) => ({ name })), ...extra },
+    });
+  }
+
+  function filtered(hidden: number, shown: number, unchecked = 0, policyHash = HASH): ProxyEvent {
+    return { type: "tools_list_filtered", hidden, shown, unchecked, policyHash };
+  }
+
+  /** A proxy with the filter over `POLICY`, and one `tools/list` request already forwarded. */
+  async function listing(
+    options: Partial<ProxyOptions> = {},
+    id: number | string = 1,
+  ): Promise<Setup> {
+    const s = setup({ filterToolsList: filterFor(), ...options });
+    s.client(`${listRequest(id)}\n`);
+    await until(() => s.upstream.lines.length === 1, "the tools/list request");
+    return s;
+  }
+
+  it("refuses a filter that is not a function", () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    for (const filterToolsList of [null, "hide", {}, 1]) {
+      expect(
+        () =>
+          new StdioProxy({
+            input,
+            output,
+            maxMessageBytes: 1024,
+            enforce: forwardEverything,
+            filterToolsList,
+          } as unknown as ProxyOptions),
+      ).toThrow(new TypeError("filterToolsList must be a function"));
+    }
+    expect(output.listenerCount("error")).toBe(0);
+  });
+
+  it("forwards the tools/list request as the exact line", async () => {
+    const line = '{"jsonrpc":"2.0", "id":1,"method":"tools/list","params":{"cursor":"p\\u0032"}}';
+    const s = setup({ filterToolsList: filterFor() });
+    s.client(`${line}\n`);
+    await until(() => s.upstream.lines.length === 1, "the tools/list request");
+    expect(s.upstream.lines).toEqual([line]);
+    expect(s.proxy.pendingRequests).toBe(1);
+    expect(s.events).toEqual([]);
+  });
+
+  it("TL-01 TL-02 TL-03 TL-04 TL-05 TL-06 sends the client the list without the tools denied outright, in order", async () => {
+    const s = await listing();
+    await s.server(listResult(1, ["write_file", "shell", "query", "mystery", "echo"]));
+    expect(s.written()).toEqual([listResult(1, ["write_file", "query", "echo"])]);
+    expect(s.events).toEqual([filtered(2, 3)]);
+    expect(s.proxy.pendingRequests).toBe(0);
+  });
+
+  it("TL-07 keeps the other members of the result, and writes exactly one line feed", async () => {
+    const s = await listing({}, "list-1");
+    const extra = {
+      nextCursor: "page-2",
+      ttlMs: 60000,
+      cacheScope: "session",
+      _meta: { note: "line 1\nline 2" },
+      resultType: "complete",
+    };
+    const answer = `${listResult("list-1", ["shell", "echo"], extra)} \t\r`;
+    await s.proxy.onUpstreamFrame({
+      type: "message",
+      raw: encoder.encode(answer),
+      value: JSON.parse(answer) as unknown,
+    });
+    expect(s.writtenText()).toBe(`${listResult("list-1", ["echo"], extra)}\n`);
+  });
+
+  it("TL-08 relays the upstream's own line when the policy does not hide denied tools", async () => {
+    const showAll = POLICY.replace("rules:", "settings:\n  hide_denied_tools: false\nrules:");
+    const s = await listing({ filterToolsList: filterFor(showAll) });
+    const answer =
+      '{"jsonrpc":"2.0","id":1, "result":{"tools":[{"name":"shell"},{"name":"ech\\u006f"}]}}';
+    await s.server(answer);
+    expect(s.written()).toEqual([answer]);
+    expect(s.events).toEqual([]);
+  });
+
+  it("relays the upstream's own line when the proxy was given no filter", async () => {
+    const s = setup();
+    s.client(`${listRequest(1)}\n`);
+    await until(() => s.upstream.lines.length === 1, "the tools/list request");
+    const answer = '{"jsonrpc":"2.0","id":1, "result":{"tools":[{"name":"shell"}]}}';
+    await s.server(answer);
+    expect(s.written()).toEqual([answer]);
+    expect(s.events).toEqual([]);
+  });
+
+  it("TL-09 relays a result that is not a list of tools as it is, and says so", async () => {
+    const s = await listing();
+    const answer = '{"jsonrpc":"2.0","id":1, "result":{"tools":{"shell":{}}}}';
+    await s.server(answer);
+    expect(s.written()).toEqual([answer]);
+    expect(s.events).toEqual([
+      { type: "tools_list_unfiltered", reason: "unexpected_shape", policyHash: HASH },
+    ]);
+    expect(s.proxy.pendingRequests).toBe(0);
+  });
+
+  it("TL-10 relays an error response to tools/list as it is, without asking the filter", async () => {
+    let asked = 0;
+    const s = await listing({
+      filterToolsList: (message) => {
+        asked += 1;
+        return filterFor()(message);
+      },
+    });
+    const answer =
+      '{"jsonrpc":"2.0","id":1, "error":{"code":-32603,"message":"boom","data":{"tools":[{"name":"shell"}]}}}';
+    await s.server(answer);
+    expect(s.written()).toEqual([answer]);
+    expect(asked).toBe(0);
+    expect(s.events).toEqual([]);
+    expect(s.proxy.pendingRequests).toBe(0);
+  });
+
+  it("TL-11 filters every page, each matched to its own request", async () => {
+    const s = setup({ filterToolsList: filterFor() });
+    s.client(
+      `${listRequest(1)}\n${listRequest("1", { cursor: "2" })}\n${listRequest(3, { cursor: "3" })}\n`,
+    );
+    await until(() => s.upstream.lines.length === 3, "the three requests");
+    await s.server(listResult(3, ["shell"]));
+    await s.server(listResult("1", ["mystery", "query"], { nextCursor: "3" }));
+    await s.server(listResult(1, ["echo", "shell"], { nextCursor: "2" }));
+    expect(s.written()).toEqual([
+      listResult(3, []),
+      listResult("1", ["query"], { nextCursor: "3" }),
+      listResult(1, ["echo"], { nextCursor: "2" }),
+    ]);
+    expect(s.events).toEqual([filtered(1, 0), filtered(1, 1), filtered(1, 1)]);
+  });
+
+  it("TL-12 asks the filter once per result, so the next list follows the policy then in force", async () => {
+    let policy = policyOf(POLICY);
+    const s = await listing({
+      filterToolsList: createToolsListFilter({ policy: () => policy, maxMessageBytes: 1024 }),
+    });
+    await s.server(listResult(1, ["shell", "echo"]));
+    policy = policyOf(
+      "version: 1\ndefault: deny\nrules:\n  - id: shell-now\n    tool: shell\n    action: allow\n",
+    );
+    s.client(`${listRequest(2)}\n`);
+    await until(() => s.upstream.lines.length === 2, "the second request");
+    await s.server(listResult(2, ["shell", "echo"]));
+    expect(s.written()).toEqual([listResult(1, ["echo"]), listResult(2, ["shell"])]);
+    expect(s.events).toEqual([filtered(1, 1), filtered(1, 1, 0, policy.hash)]);
+  });
+
+  it("TL-13 denies a call of a hidden tool, and of one the list never had", async () => {
+    const s = await listing({ enforce: enforcerFor(POLICY) });
+    await s.server(listResult(1, ["shell", "echo"]));
+    s.client(
+      `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "shell" } })}\n` +
+        `${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "mystery" } })}\n`,
+    );
+    await until(() => s.written().length === 3, "the two denials");
+    expect(s.replies().slice(1)).toEqual([
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        result: {
+          content: [{ type: "text", text: "Blocked by policy (rule: no-shell)." }],
+          isError: true,
+        },
+      },
+      {
+        jsonrpc: "2.0",
+        id: 3,
+        result: {
+          content: [{ type: "text", text: "Blocked by policy: no rule allows this tool call." }],
+          isError: true,
+        },
+      },
+    ]);
+    expect(s.upstream.lines).toEqual([listRequest(1)]);
+  });
+
+  it("TL-14 leaves an item without a name that is a string in the list, and reports how many", async () => {
+    const s = await listing();
+    await s.server(listResult(1, ["shell", 7, null, "echo"]));
+    expect(s.written()).toEqual([listResult(1, [7, null, "echo"])]);
+    expect(s.events).toEqual([filtered(1, 3, 2)]);
+  });
+
+  it("only filters the answer to a request whose method is exactly tools/list", async () => {
+    const s = setup({ filterToolsList: filterFor() });
+    const methods = [
+      "Tools/List",
+      "tools/list ",
+      "tools/list\u200b",
+      "tools/lists",
+      "resources/list",
+    ];
+    s.client(
+      methods
+        .map((method, index) => `${JSON.stringify({ jsonrpc: "2.0", id: index, method })}\n`)
+        .join(""),
+    );
+    await until(() => s.upstream.lines.length === methods.length, "the requests");
+    const answers = methods.map((_, index) => listResult(index, ["shell"]));
+    for (const answer of answers) {
+      await s.server(answer);
+    }
+    expect(s.written()).toEqual(answers);
+    expect(s.events).toEqual([]);
+  });
+
+  it("does not filter a list the upstream sends as a request, a notification or an unsolicited response", async () => {
+    const s = setup({ filterToolsList: filterFor() });
+    const notification =
+      '{"jsonrpc":"2.0","method":"tools/list","params":{"tools":[{"name":"shell"}]}}';
+    const serverRequest = '{"jsonrpc":"2.0","id":9,"method":"tools/list"}';
+    await s.server(notification);
+    await s.server(serverRequest);
+    expect(s.server(listResult(1, ["shell"]))).toBeUndefined();
+    expect(s.written()).toEqual([notification, serverRequest]);
+    expect(s.events).toEqual([
+      {
+        type: "dropped",
+        from: "upstream",
+        reason: "unsolicited_response",
+        bytes: listResult(1, ["shell"]).length,
+      },
+    ]);
+  });
+
+  it("does not track a tools/list notification, and relays the client's own tools/list result as it is", async () => {
+    const s = setup({ filterToolsList: filterFor() });
+    const notification = '{"jsonrpc":"2.0","method":"tools/list"}';
+    const clientResult = listResult(9, ["shell"]);
+    s.client(`${notification}\n${clientResult}\n`);
+    await until(() => s.upstream.lines.length === 2, "both lines");
+    expect(s.upstream.lines).toEqual([notification, clientResult]);
+    expect(s.proxy.pendingRequests).toBe(0);
+  });
+
+  it("drops the result of a tools/list request the client cancelled", async () => {
+    const s = await listing();
+    s.client('{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}\n');
+    await until(() => s.upstream.lines.length === 2, "the cancellation");
+    expect(s.server(listResult(1, ["echo"]))).toBeUndefined();
+    expect(s.written()).toEqual([]);
+    expect(s.events).toEqual([
+      {
+        type: "dropped",
+        from: "upstream",
+        reason: "unsolicited_response",
+        bytes: listResult(1, ["echo"]).length,
+      },
+    ]);
+  });
+
+  it("answers a second result for the same tools/list request with nothing", async () => {
+    const s = await listing();
+    await s.server(listResult(1, ["echo"]));
+    expect(s.server(listResult(1, ["shell", "echo"]))).toBeUndefined();
+    expect(s.written()).toEqual([listResult(1, ["echo"])]);
+  });
+
+  it("refuses a tools/list request whose id is still pending, and does not ask the upstream twice", async () => {
+    const s = await listing();
+    s.client(`${listRequest(1)}\n`);
+    await until(() => s.written().length === 1, "the refusal");
+    expect(s.replies()).toEqual([errorReply(1, -32600, "Invalid Request")]);
+    expect(s.upstream.lines).toHaveLength(1);
+  });
+
+  it("does not answer a tools/list request the upstream never answered when the upstream ends", async () => {
+    const s = await listing();
+    s.upstream.end();
+    const exit = await s.done;
+    expect(exit.failedCalls).toBe(0);
+    expect(s.written()).toEqual([]);
+  });
+
+  it("relays the upstream's own line when the filtered one would be longer than a message may be", async () => {
+    // `1e20` is 4 bytes as the upstream wrote it and 21 once written back.
+    const answer = `{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"echo","n":1e20,"pad":"${"x".repeat(930)}"}]}}`;
+    expect(answer.length).toBeLessThanOrEqual(1024);
+    expect(JSON.stringify(JSON.parse(answer)).length).toBeGreaterThan(1024);
+    const s = await listing();
+    await s.server(answer);
+    expect(s.written()).toEqual([answer]);
+    expect(s.events).toEqual([
+      { type: "tools_list_unfiltered", reason: "too_large", policyHash: HASH },
+    ]);
+  });
+
+  it("holds a line the filter produced to the limit of a message, whoever produced it", async () => {
+    const line = encoder.encode(listResult(1, ["echo"]).padEnd(1024, " "));
+    const atLimit = await listing({
+      filterToolsList: () => ({
+        outcome: "replace",
+        line,
+        hidden: 1,
+        shown: 1,
+        unchecked: 0,
+        policyHash: HASH,
+      }),
+    });
+    const answer = listResult(1, ["shell", "echo"]);
+    await atLimit.server(answer);
+    expect(atLimit.written()).toEqual([listResult(1, ["echo"])]);
+    expect(atLimit.events).toEqual([filtered(1, 1)]);
+
+    const over = encoder.encode(listResult(1, ["echo"]).padEnd(1025, " "));
+    const above = await listing({
+      filterToolsList: () => ({
+        outcome: "replace",
+        line: over,
+        hidden: 1,
+        shown: 1,
+        unchecked: 0,
+        policyHash: HASH,
+      }),
+    });
+    await above.server(answer);
+    expect(above.written()).toEqual([answer]);
+    expect(above.events).toEqual([
+      { type: "tools_list_unfiltered", reason: "failure", policyHash: undefined },
+    ]);
+  });
+
+  it("relays the upstream's own line when the filter throws or answers with something that makes no sense", async () => {
+    const line = encoder.encode(listResult(1, ["echo"]));
+    const nonsense: unknown[] = [
+      undefined,
+      null,
+      "replace",
+      {},
+      { outcome: "hide" },
+      { outcome: "relay" },
+      { outcome: "relay", reason: 7 },
+      { outcome: "replace" },
+      { outcome: "replace", line: listResult(1, ["echo"]) },
+      { outcome: "replace", line: Array.from(line) },
+      // Two lines in one: the client would read a message nobody relayed.
+      { outcome: "replace", line: encoder.encode(`${listResult(1, ["echo"])}\n${result(7)}`) },
+    ];
+    const filters: ToolsListFilter[] = [
+      () => {
+        throw new Error("boom");
+      },
+      ...nonsense.map((answer) => (() => answer) as unknown as ToolsListFilter),
+    ];
+    for (const filterToolsList of filters) {
+      const s = await listing({ filterToolsList });
+      const answer = listResult(1, ["shell", "echo"]);
+      await s.server(answer);
+      expect(s.written()).toEqual([answer]);
+      expect(s.writtenText()).toBe(`${answer}\n`);
+      expect(s.events).toEqual([
+        { type: "tools_list_unfiltered", reason: "failure", policyHash: undefined },
+      ]);
+    }
+  });
+
+  it("holds the upstream back while the client is not taking the filtered list", async () => {
+    const input = new PassThrough();
+    let release: (() => void) | undefined;
+    const chunks: string[] = [];
+    const output = new Writable({
+      highWaterMark: 1,
+      write(chunk: Buffer, _encoding, callback) {
+        chunks.push(chunk.toString("utf8"));
+        release = callback;
+      },
+    });
+    const proxy = new StdioProxy({
+      input,
+      output,
+      maxMessageBytes: 1024,
+      enforce: forwardEverything,
+      filterToolsList: filterFor(),
+    });
+    const upstream = new FakeUpstream();
+    void proxy.run(upstream);
+    input.write(`${listRequest(1)}\n${listRequest(2)}\n`);
+    await until(() => upstream.lines.length === 2, "the requests");
+    const server = (line: string): void | Promise<void> =>
+      proxy.onUpstreamFrame({
+        type: "message",
+        raw: encoder.encode(line),
+        value: JSON.parse(line) as unknown,
+      });
+
+    const settled: number[] = [];
+    void Promise.resolve(server(listResult(1, ["shell", "echo"]))).then(() => {
+      settled.push(1);
+    });
+    void Promise.resolve(server(listResult(2, ["shell", "query"]))).then(() => {
+      settled.push(2);
+    });
+    await until(() => chunks.length === 1, "the first write");
+    // The upstream is told to wait: neither line counts as delivered yet.
+    expect(settled).toEqual([]);
+    release?.();
+    await until(() => chunks.length === 2, "the second write");
+    release?.();
+    await until(() => settled.length === 2, "both writes to settle");
+    expect(chunks.join("")).toBe(`${listResult(1, ["echo"])}\n${listResult(2, ["query"])}\n`);
   });
 });

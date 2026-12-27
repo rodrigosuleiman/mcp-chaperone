@@ -69,6 +69,32 @@ rules:
     message: "Deleting rows is not allowed through the agent."
 ${SDK_TOOL_NAMES.map((name) => `  - id: allow-${name.replace("_", "-")}\n    tool: ${name}\n    action: allow\n`).join("")}`;
 
+/** Denies `slow` outright and says nothing about `fail`: neither may be offered to the client. */
+const NARROW_POLICY = `version: 1
+default: deny
+rules:
+  - id: no-slow
+    tool: slow
+    action: deny
+    message: "Slow calls are switched off."
+  - id: no-delete
+    tool: query
+    when:
+      arg: sql
+      normalize: [trim, lower]
+      matches: "^delete "
+    action: deny
+  - id: allow-query
+    tool: query
+    action: allow
+  - id: review-writes
+    tool: write_file
+    action: require_approval
+  - id: allow-echo
+    tool: echo
+    action: allow
+`;
+
 const scratch = mkdtempSync(join(tmpdir(), "e2e-sdk-"));
 let counter = 0;
 
@@ -333,7 +359,7 @@ function parseLogs(lines: readonly string[]): Record<string, unknown>[] {
   );
 }
 
-async function openSession(scenario: Scenario): Promise<Session> {
+async function openSession(scenario: Scenario, policy = POLICY): Promise<Session> {
   counter += 1;
   const directory = join(scratch, `case-${String(counter)}`);
   const pids = join(directory, "pids");
@@ -356,7 +382,7 @@ async function openSession(scenario: Scenario): Promise<Session> {
       store: { driver: "memory" },
     }),
   );
-  writeFileSync(join(directory, "policy.yaml"), POLICY);
+  writeFileSync(join(directory, "policy.yaml"), policy);
 
   const processes = (): { server: number; gateway: number }[] =>
     readdirSync(pids).map((name) => ({
@@ -496,6 +522,36 @@ function connectionTests(scenario: Scenario, id: string): void {
       ["deny", "__default__"],
       ["allow", "allow-query"],
     ]);
+  });
+
+  it("E2E-09: the tools the client is offered do not include the ones the policy denies outright", async () => {
+    const session = await openSession(scenario, NARROW_POLICY);
+    const { client } = session;
+
+    // The server has five tools. `slow` is denied by a rule without a condition and no rule
+    // is about `fail`; the other three may get through, depending on the call.
+    const { tools } = await client.listTools();
+    expect(tools.map((tool) => tool.name)).toEqual(["echo", "query", "write_file"]);
+    const full = (await openSession(scenario)).client;
+    const everything = await full.listTools();
+    expect(everything.tools.map((tool) => tool.name)).toEqual([...SDK_TOOL_NAMES]);
+    // What is left of each tool is what the server said about it.
+    expect(tools).toEqual(everything.tools.filter((tool) => !["slow", "fail"].includes(tool.name)));
+
+    // Hiding a tool is not what protects it: calling it anyway is denied.
+    const slow = await client.callTool("slow", { steps: 1 });
+    expect(slow["isError"]).toBe(true);
+    expect(textOf(slow)).toBe("Blocked by policy (rule: no-slow). Slow calls are switched off.");
+    const failed = await client.callTool("fail", {});
+    expect(failed["isError"]).toBe(true);
+    expect(textOf(failed)).toBe(DENIED_BY_DEFAULT_TEXT);
+    // And a tool that is shown still works.
+    const echoed = await client.callTool("echo", { text: "still here" });
+    expect(textOf(echoed)).toBe("still here");
+
+    await session.stderrLine((line) => line.includes('"allow-echo"'));
+    expect(session.logs().filter((record) => record["level"] === "error")).toEqual([]);
+    expect(session.errors).toEqual([]);
   });
 
   it("E2E-13: closing the client ends the gateway and the server, and no process is left", async () => {

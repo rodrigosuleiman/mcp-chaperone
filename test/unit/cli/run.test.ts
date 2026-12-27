@@ -19,6 +19,7 @@ import {
   settle,
   workspace,
 } from "./support.js";
+import { policyOf } from "../../fixtures/enforcement.js";
 
 const files = workspace();
 
@@ -384,6 +385,51 @@ describe("run: the policy", () => {
       text: "This action requires human approval, which this version of the gateway cannot ask for.",
     });
     await postgres.end();
+  });
+
+  it("gives the proxy a filter that hides what the policy file denies outright, within the configured size", async () => {
+    const list = {
+      jsonrpc: "2.0",
+      id: 1,
+      result: { tools: [{ name: "shell" }, { name: "echo" }, { name: "other" }] },
+    };
+    async function filteringOf(config: string, policy: string): Promise<unknown> {
+      const proxy = fakeProxy();
+      const process = fakeProcess({ startProxy: proxy.start });
+      const file = files.config(config, policy);
+      const running = runCommand({ config: file, ...NO_COMMAND }, process.deps);
+      await settle();
+      const filtering = proxy.started[0]?.filterToolsList?.(list);
+      proxy.end();
+      expect(await running).toBe(0);
+      return filtering;
+    }
+    const hash = policyOf(POLICY).hash;
+
+    const filtering = (await filteringOf(CONFIG_TEXT, POLICY)) as { line: Uint8Array };
+    expect(filtering).toMatchObject({
+      outcome: "replace",
+      hidden: 2,
+      shown: 1,
+      unchecked: 0,
+      policyHash: hash,
+    });
+    expect(new TextDecoder().decode(filtering.line)).toBe(
+      '{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"echo"}]}}',
+    );
+
+    expect(await filteringOf(`${CONFIG_TEXT}limits:\n  max_message_bytes: 60\n`, POLICY)).toEqual({
+      outcome: "relay",
+      reason: "too_large",
+      policyHash: hash,
+    });
+
+    const showAll = POLICY.replace("rules:", "settings:\n  hide_denied_tools: false\nrules:");
+    expect(await filteringOf(CONFIG_TEXT, showAll)).toEqual({
+      outcome: "relay",
+      reason: "disabled",
+      policyHash: policyOf(showAll).hash,
+    });
   });
 
   it("takes the limits on the tool name and on what is forwarded from the configuration", async () => {
@@ -772,6 +818,45 @@ describe("run: logging", () => {
     [
       { type: "call_completed", outcome: "not_forwarded", resultBytes: undefined },
       { level: "debug", outcome: "not_forwarded", msg: "tool call completed" },
+    ],
+    [
+      { type: "tools_list_filtered", hidden: 2, shown: 5, unchecked: 0, policyHash: "abc" },
+      {
+        level: "debug",
+        hidden: 2,
+        shown: 5,
+        unchecked: 0,
+        policy: "abc",
+        msg: "tool list filtered",
+      },
+    ],
+    [
+      { type: "tools_list_filtered", hidden: 0, shown: 3, unchecked: 1, policyHash: "abc" },
+      {
+        level: "warn",
+        hidden: 0,
+        shown: 3,
+        unchecked: 1,
+        policy: "abc",
+        msg: "tool list filtered: items without a name were left in it",
+      },
+    ],
+    [
+      { type: "tools_list_unfiltered", reason: "unexpected_shape", policyHash: "abc" },
+      {
+        level: "warn",
+        reason: "unexpected_shape",
+        policy: "abc",
+        msg: "tool list relayed without hiding denied tools",
+      },
+    ],
+    [
+      { type: "tools_list_unfiltered", reason: "failure", policyHash: undefined },
+      {
+        level: "warn",
+        reason: "failure",
+        msg: "tool list relayed without hiding denied tools",
+      },
     ],
     [
       { type: "era_detected", era: "modern" },

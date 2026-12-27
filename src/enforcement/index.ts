@@ -15,3 +15,10 @@ export type {
   MalformedProblem,
   ToolCallEnforcer,
 } from "./enforce.js";
+export { createToolsListFilter, MAX_FILTERED_TOOLS, TOOLS_LIST_METHOD } from "./tools-list.js";
+export type {
+  ToolsListFilter,
+  ToolsListFiltering,
+  ToolsListFilterOptions,
+  ToolsListRelayReason,
+} from "./tools-list.js";

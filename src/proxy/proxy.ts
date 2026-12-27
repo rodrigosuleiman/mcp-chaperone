@@ -2,8 +2,15 @@ import type { Readable, Writable } from "node:stream";
 
 import { FrameReader, FrameWriter } from "../framing/index.js";
 import type { FrameEvent } from "../framing/index.js";
-import type { DenialCause, Enforcement, ToolCallEnforcer } from "../enforcement/index.js";
-import { ERROR_DENIAL_TEXT, ERROR_RULE_ID } from "../enforcement/index.js";
+import type {
+  DenialCause,
+  Enforcement,
+  ToolCallEnforcer,
+  ToolsListFilter,
+  ToolsListFiltering,
+  ToolsListRelayReason,
+} from "../enforcement/index.js";
+import { ERROR_DENIAL_TEXT, ERROR_RULE_ID, TOOLS_LIST_METHOD } from "../enforcement/index.js";
 import { EraTracker, INITIALIZE_METHOD, toolErrorResponse } from "../era/index.js";
 import type { ConnectionEra, Era } from "../era/index.js";
 import { classify, isRequestId } from "../jsonrpc/index.js";
@@ -34,6 +41,7 @@ export const CANCELLED_METHOD = "notifications/cancelled";
 const SPACE = 0x20;
 const TAB = 0x09;
 const CR = 0x0d;
+const LF = 0x0a;
 
 /** Default for {@link ProxyOptions.clientGraceMs}, in milliseconds. */
 export const DEFAULT_CLIENT_GRACE_MS = 3000;
@@ -114,6 +122,28 @@ export type ProxyEvent =
       readonly outcome: CallOutcome;
       readonly resultBytes: number | undefined;
     }
+  /**
+   * The result of a `tools/list` request went to the client without the
+   * tools the policy denies outright. `unchecked`: items left in the list
+   * because they have no name to ask the policy about.
+   */
+  | {
+      readonly type: "tools_list_filtered";
+      readonly hidden: number;
+      readonly shown: number;
+      readonly unchecked: number;
+      readonly policyHash: string;
+    }
+  /**
+   * The result of a `tools/list` request went to the client as the upstream
+   * wrote it, although the policy asks for denied tools to be hidden.
+   */
+  | {
+      readonly type: "tools_list_unfiltered";
+      readonly reason: Exclude<ToolsListRelayReason, "disabled">;
+      /** `undefined` when the policy could not be obtained. */
+      readonly policyHash: string | undefined;
+    }
   /** A message could not be written to the upstream. `answered`: the client got an error for it. */
   | { readonly type: "forward_failed"; readonly answered: boolean }
   /** The client stopped reading: its end of the output is closed or broken. */
@@ -163,6 +193,13 @@ export interface ProxyOptions {
    * a proxy cannot be built that forwards tool calls nobody decided on.
    */
   readonly enforce: ToolCallEnforcer;
+  /**
+   * Decides what the client gets for each result of a `tools/list` request.
+   * Without it, every such result is relayed as the upstream wrote it.
+   * Nothing depends on it for protection: a tool it would have hidden is
+   * still decided by the enforcer when it is called.
+   */
+  readonly filterToolsList?: ToolsListFilter;
   /** Most requests that may be waiting for the upstream. Further ones are refused. */
   readonly maxPendingRequests?: number;
   /** Longest string id, in UTF-16 code units, a request may have. Longer ones are refused. */
@@ -254,9 +291,9 @@ function cancelledRequestId(message: JsonObject): RequestId | undefined {
  * over stdio, without taking part in the protocol.
  *
  * What is relayed is relayed as the original line, byte for byte, in the
- * order it arrived, with one exception: a `tools/call` request. It is handed
- * to the enforcer given in the options, and only what the enforcer returns
- * happens to it:
+ * order it arrived, with two exceptions. The first is a `tools/call` request.
+ * It is handed to the enforcer given in the options, and only what the
+ * enforcer returns happens to it:
  *
  * - `forward`: the line the enforcer produced is sent to the upstream in
  *   place of the client's. It is the request as it was evaluated.
@@ -270,6 +307,14 @@ function cancelledRequestId(message: JsonObject): RequestId | undefined {
  * not written, and the client is told the request could not be forwarded.
  * There is no path on which a `tools/call` request reaches the upstream
  * without a `forward` from the enforcer.
+ *
+ * The second is the upstream's result of a `tools/list` request, when a
+ * filter is given in the options. The filter either leaves it alone, and the
+ * upstream's line is relayed, or produces the line the client gets in its
+ * place: the same response without the tools the policy denies outright. A
+ * filter that throws, or that returns something else, a line longer than a
+ * message may be or one with a line feed in it, leaves the upstream's line
+ * as it is. An error response to `tools/list` is never touched.
  *
  * Besides that, in both directions, some messages must not get through:
  *
@@ -312,6 +357,7 @@ export class StdioProxy {
   readonly #pending: PendingRequests;
   readonly #era = new EraTracker();
   readonly #enforce: ToolCallEnforcer;
+  readonly #filterToolsList: ToolsListFilter | undefined;
   readonly #maxMessageBytes: number;
   readonly #observer: ((event: ProxyEvent) => void) | undefined;
   readonly #clientGraceMs: number;
@@ -349,6 +395,10 @@ export class StdioProxy {
       throw new TypeError("enforce must be a function");
     }
     this.#enforce = options.enforce;
+    if (options.filterToolsList !== undefined && typeof options.filterToolsList !== "function") {
+      throw new TypeError("filterToolsList must be a function");
+    }
+    this.#filterToolsList = options.filterToolsList;
     this.#maxMessageBytes = options.maxMessageBytes;
     const clientGraceMs = options.clientGraceMs ?? DEFAULT_CLIENT_GRACE_MS;
     if (!Number.isSafeInteger(clientGraceMs) || clientGraceMs < 0) {
@@ -484,6 +534,9 @@ export class StdioProxy {
             resultBytes: raw.length,
           });
         }
+        if (request.kind === "tools_list" && classification.outcome === "result") {
+          return this.#toolsListResult(raw, classification.message);
+        }
         return this.#relayToClient(raw);
       }
       case "batch":
@@ -493,6 +546,60 @@ export class StdioProxy {
         this.#dropped("upstream", "invalid_message", raw);
         return undefined;
     }
+  }
+
+  /**
+   * Sends the client the result of a `tools/list` request: the line the
+   * filter produced, or the upstream's own when the filter leaves it alone.
+   */
+  #toolsListResult(raw: Uint8Array, message: JsonObject): Promise<void> {
+    const filtering = this.#filterTools(message);
+    if (filtering === undefined) {
+      return this.#relayToClient(raw);
+    }
+    if (filtering.outcome === "relay") {
+      if (filtering.reason !== "disabled") {
+        this.#report({
+          type: "tools_list_unfiltered",
+          reason: filtering.reason,
+          policyHash: filtering.policyHash,
+        });
+      }
+      return this.#relayToClient(raw);
+    }
+    this.#report({
+      type: "tools_list_filtered",
+      hidden: filtering.hidden,
+      shown: filtering.shown,
+      unchecked: filtering.unchecked,
+      policyHash: filtering.policyHash,
+    });
+    return this.#relayToClient(filtering.line);
+  }
+
+  /** Asks the filter, when there is one. Whatever it does other than answering properly leaves the list alone. */
+  #filterTools(message: JsonObject): ToolsListFiltering | undefined {
+    if (this.#filterToolsList === undefined) {
+      return undefined;
+    }
+    try {
+      const filtering = this.#filterToolsList(message) as
+        Partial<ToolsListFiltering> | null | undefined;
+      if (
+        (filtering?.outcome === "relay" && typeof filtering.reason === "string") ||
+        (filtering?.outcome === "replace" &&
+          filtering.line instanceof Uint8Array &&
+          // What is written is held to the limit of what is read, whoever produced it.
+          filtering.line.length <= this.#maxMessageBytes &&
+          // One line is one message: a line feed would make the client read two.
+          !filtering.line.includes(LF))
+      ) {
+        return filtering as ToolsListFiltering;
+      }
+    } catch {
+      // Reported below, like an answer that makes no sense.
+    }
+    return { outcome: "relay", reason: "failure", policyHash: undefined };
   }
 
   #relayToClient(raw: Uint8Array): Promise<void> {
@@ -706,6 +813,8 @@ export class StdioProxy {
       kind = "tools_call";
     } else if (method === INITIALIZE_METHOD) {
       kind = "initialize";
+    } else if (method === TOOLS_LIST_METHOD) {
+      kind = "tools_list";
     }
     switch (this.#pending.track(id, kind)) {
       case "tracked": {

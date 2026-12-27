@@ -38,6 +38,7 @@ export { MAX_PATH_SEGMENTS, MAX_WILDCARD_ELEMENTS, parsePath, resolvePath } from
 export type { ParsedPath, Resolution, Segment } from "./path.js";
 export { compilePattern, MAX_PATTERN_PROGRAM_SIZE } from "./regex.js";
 export type { CompiledPattern, PatternCompilation } from "./regex.js";
+export { isStaticallyDenied } from "./static.js";
 export {
   ACTIONS,
   JSON_TYPES,

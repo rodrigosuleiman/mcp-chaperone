@@ -9,8 +9,9 @@ actions, and a tamper-evident audit trail. Sits between any MCP client and serve
 
 > **Status: early development.** Do not rely on it to protect anything yet. What exists today is
 > the stdio gateway (`chaperone run`), which applies the policy file to every `tools/call`
-> request and forwards only what the policy allows, and the commands that check a policy and
-> say what it decides about a call (`chaperone policy lint`, `chaperone policy test`).
+> request, forwards only what the policy allows and leaves the tools the policy denies outright
+> out of `tools/list`, and the commands that check a policy and say what it decides about a call
+> (`chaperone policy lint`, `chaperone policy test`).
 > **Approvals and the audit trail are not implemented yet: a call that requires approval is
 > denied, and decisions are only logged.** The gateway is being built in small, reviewed pull
 > requests.
@@ -120,7 +121,8 @@ sent to the server. Everything else is relayed as the line that was received.
   `limits.max_tool_name_length` UTF-16 code units (default 256), and `params.arguments` an
   object, `null` or absent. Absent and `null` arguments are evaluated as `{}` and forwarded as
   they came. Other members of `params`, such as `_meta`, are forwarded too.
-- A tool that `tools/list` never showed is evaluated like any other.
+- A tool that `tools/list` never showed, or that the gateway hid from it, is evaluated like
+  any other.
 - Each decision is logged on stderr with the rule that made it and the hash of the policy
   file, never with the tool name or the arguments.
 
@@ -136,6 +138,47 @@ Limits to know about:
   relayed as received. A server whose JSON parser keeps the first value of a repeated key would
   run it as a tool call the policy never saw. Parsers that keep the last value, as
   JavaScript's `JSON.parse` and Python's `json` do, are not affected.
+
+## What the client sees of `tools/list`
+
+The gateway takes out of the server's answer to `tools/list` every tool the policy denies
+outright, so that the model is not offered what it may never use:
+
+| The tool                                                       | In the list |
+| -------------------------------------------------------------- | ----------- |
+| has no rule about its name                                     | no          |
+| has, as the first rule about its name, a `deny` without `when` | no          |
+| has, as the first rule about its name, `allow`                 | yes         |
+| has, as the first rule about its name, `require_approval`      | yes         |
+| has, as the first rule about its name, a rule with `when`      | yes         |
+
+- **Hiding a tool is a convenience, not a control.** What protects a tool is the decision made
+  when it is called, which is the same for a tool that was hidden, shown or never listed.
+- Only the first rule about the name is looked at, and conditions are not reasoned about: a
+  tool whose first rule is a `deny` with `when` stays in the list even when a later rule denies
+  everything else.
+- The tools that stay keep their order and everything the server said about them, and the rest
+  of the result (`nextCursor`, `ttlMs`, `cacheScope`, `_meta`, `resultType`) is passed on. With
+  pagination every page is filtered by itself, so a page may reach the client with fewer tools
+  than the server sent, or none.
+- The answer is written back from what the gateway parsed, so the client reads the list that
+  was filtered. As with tool calls, numbers are read as JavaScript numbers: in a tool
+  description or schema, an integer beyond 2^53 loses precision and a number too large for a
+  double becomes `null`.
+- To switch it off, and get the server's answer byte for byte, set in the policy file:
+
+  ```yaml
+  settings:
+    hide_denied_tools: false
+  ```
+
+- The list reaches the client as the server wrote it, with a warning in the log, when the
+  result is not an object with a `tools` array, when it holds more than 10,000 tools, or when
+  the filtered answer would be longer than `limits.max_message_bytes`. An item of the list
+  without a `name` that is a string stays in it, also with a warning. An error response to
+  `tools/list` is never touched.
+- A name longer than 1,024 UTF-16 code units is hidden: the policy is never asked about one.
+- Only the answer to a request whose method is exactly `tools/list` is filtered.
 
 ## Policy file
 

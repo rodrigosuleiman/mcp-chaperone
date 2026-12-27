@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 
 import type { GatewayConfig } from "../config/index.js";
-import { createEnforcer } from "../enforcement/index.js";
-import type { ToolCallEnforcer } from "../enforcement/index.js";
+import { createEnforcer, createToolsListFilter } from "../enforcement/index.js";
+import type { ToolCallEnforcer, ToolsListFilter } from "../enforcement/index.js";
 import { createLogger } from "../logging/index.js";
 import type { Logger } from "../logging/index.js";
 import { startProxy } from "../proxy/index.js";
@@ -77,6 +77,26 @@ function logProxyEvent(log: Logger, event: ProxyEvent): void {
     case "call_completed":
       log.debug({ outcome: event.outcome, resultBytes: event.resultBytes }, "tool call completed");
       return;
+    case "tools_list_filtered": {
+      const counts = {
+        hidden: event.hidden,
+        shown: event.shown,
+        unchecked: event.unchecked,
+        policy: event.policyHash,
+      };
+      if (event.unchecked > 0) {
+        log.warn(counts, "tool list filtered: items without a name were left in it");
+      } else {
+        log.debug(counts, "tool list filtered");
+      }
+      return;
+    }
+    case "tools_list_unfiltered":
+      log.warn(
+        { reason: event.reason, policy: event.policyHash },
+        "tool list relayed without hiding denied tools",
+      );
+      return;
     case "forward_failed":
       log.error({ answered: event.answered }, "message could not be written to the upstream");
       return;
@@ -138,6 +158,7 @@ function proxyOptions(
   config: GatewayConfig,
   deps: RunDeps,
   enforce: ToolCallEnforcer,
+  filterToolsList: ToolsListFilter,
   onEvent: (event: ProxyEvent) => void,
 ): StartProxyOptions {
   const { upstream } = config;
@@ -146,6 +167,7 @@ function proxyOptions(
     output: deps.stdout,
     maxMessageBytes: config.limits.maxMessageBytes,
     enforce,
+    filterToolsList,
     // A client that stopped reading gets as long as the upstream gets to end.
     clientGraceMs: upstream.shutdownGraceMs,
     onEvent,
@@ -171,6 +193,8 @@ function proxyOptions(
  *   call the policy allows reaches the upstream, written back from what was
  *   evaluated; any other is answered by the gateway. A call that requires
  *   approval is denied: this version has nobody to ask.
+ * - Unless the policy says otherwise, the tools it denies outright are left
+ *   out of what the upstream answers to `tools/list`.
  * - The client's input is not read before the configuration is loaded, the
  *   policy file is checked and the upstream has started. A failure at any of
  *   these steps is reported on stderr and ends the process with an error code.
@@ -199,6 +223,10 @@ export async function runCommand(selection: ConfigSelection, deps: RunDeps): Pro
     maxToolNameLength: config.limits.maxToolNameLength,
     maxMessageBytes: config.limits.maxMessageBytes,
     store: config.store.driver,
+  });
+  const filterToolsList = createToolsListFilter({
+    policy: () => policy,
+    maxMessageBytes: config.limits.maxMessageBytes,
   });
 
   const loggerFor = createLogger({
@@ -236,7 +264,7 @@ export async function runCommand(selection: ConfigSelection, deps: RunDeps): Pro
   try {
     try {
       proxy = await (deps.startProxy ?? startProxy)(
-        proxyOptions(config, deps, enforce, (event) => {
+        proxyOptions(config, deps, enforce, filterToolsList, (event) => {
           logProxyEvent(proxyLog, event);
         }),
       );

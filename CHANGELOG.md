@@ -164,6 +164,15 @@ test:security` runs them against the compiled gateway and writes `docs/security-
   double cannot hold reach the upstream exactly as the policy saw them. A call that would be
   longer than `limits.max_message_bytes` once written back is denied.
 - ADR-0003: forward what was evaluated.
+- `tools/list` filtering: the gateway takes out of the server's answer to `tools/list` every
+  tool the policy denies outright, which is a tool no rule is about or whose first rule is a
+  `deny` without `when`. The tools that stay keep their order and content, the rest of the
+  result is passed on, every page is filtered, and the answer is written back from what was
+  parsed. `settings.hide_denied_tools: false` in the policy file switches it off. A result that
+  is not a list of tools, a list of more than 10,000 tools, an answer that would be longer than
+  `limits.max_message_bytes` once written back and an error response are relayed as the server
+  wrote them. Hiding is a convenience: a hidden tool is denied when it is called, like any
+  other the policy denies.
 
 ### Fixed
 
