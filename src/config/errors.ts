@@ -46,7 +46,7 @@ const UNSAFE = /[\p{Cc}\u2028\u2029]/gu;
  * visible escapes. A file name or a key taken from a file may contain a line
  * feed or a terminal escape sequence; neither may reach the terminal as such.
  */
-function printable(text: string): string {
+export function printable(text: string): string {
   return text.replace(UNSAFE, (character) => {
     const code = character.charCodeAt(0);
     return code <= 0xff

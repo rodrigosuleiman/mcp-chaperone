@@ -1,9 +1,10 @@
-import { Command, CommanderError } from "commander";
+import { Command, CommanderError, Option } from "commander";
 
 import { VERSION } from "../version.js";
 import type { CliDeps } from "./deps.js";
 import { EXIT_OK, EXIT_USAGE } from "./exit-codes.js";
 import { exitOnBrokenPipe } from "./pipes.js";
+import { EXPECTABLE, policyLintCommand, policyTestCommand } from "./policy.js";
 import type { RunDeps } from "./run.js";
 import { runCommand } from "./run.js";
 import { validateCommand } from "./validate.js";
@@ -25,8 +26,18 @@ const COMMANDS_WITH_UPSTREAM: readonly string[] = ["run", "validate"];
 const CONFIG_OPTION = "--config <path>";
 const CONFIG_HELP = "configuration file (default: the CHAPERONE_CONFIG environment variable)";
 
+/** The policy commands read the policy file they are given and nothing else. */
+const CONFIG_UNUSED_HELP = "accepted as by every command; this command does not read it";
+
 interface CommandOptions {
   readonly config?: string;
+}
+
+interface PolicyTestCommandOptions extends CommandOptions {
+  readonly tool: string;
+  readonly args: string;
+  readonly explain?: boolean;
+  readonly expect?: (typeof EXPECTABLE)[number];
 }
 
 /**
@@ -100,6 +111,55 @@ export async function main(argv: readonly string[], deps: RunDeps): Promise<numb
     .action((options: CommandOptions) => {
       outcome.code = Promise.resolve(
         validateCommand({ config: options.config, upstreamCommand }, deps),
+      );
+    });
+
+  const policy = program
+    .command("policy")
+    .description("check a policy file, or see what it decides about one call")
+    .helpCommand(false);
+
+  policy
+    .command("lint")
+    .description(
+      "print warnings about rules that are valid but probably not what was meant; " +
+        "exits 0 with or without warnings",
+    )
+    .argument("<file>", "policy file")
+    .option(CONFIG_OPTION, CONFIG_UNUSED_HELP)
+    .action((file: string) => {
+      outcome.code = Promise.resolve(policyLintCommand(file, deps));
+    });
+
+  policy
+    .command("test")
+    .description(
+      "evaluate one tool call against a policy file, without running anything, " +
+        "and print the decision and the rule that made it",
+    )
+    .argument("<file>", "policy file")
+    .requiredOption("--tool <name>", "name of the tool that is called")
+    .requiredOption("--args <json>", "arguments of the call, as a JSON object")
+    .option("--explain", "also print every rule that was looked at, and why it matched or not")
+    .addOption(
+      new Option(
+        "--expect <action>",
+        "exit 0 when the decision is this action and 1 when it is not",
+      ).choices(EXPECTABLE),
+    )
+    .option(CONFIG_OPTION, CONFIG_UNUSED_HELP)
+    .action((file: string, options: PolicyTestCommandOptions) => {
+      outcome.code = Promise.resolve(
+        policyTestCommand(
+          file,
+          {
+            tool: options.tool,
+            args: options.args,
+            explain: options.explain === true,
+            expect: options.expect,
+          },
+          deps,
+        ),
       );
     });
 

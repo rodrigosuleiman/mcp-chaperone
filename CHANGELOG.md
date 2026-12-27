@@ -138,6 +138,18 @@ test:security` runs them against the compiled gateway and writes `docs/security-
   the policy file. An explanation of a decision lists every rule that was looked at and what
   each of its conditions came to, without repeating the tool name or any argument. The
   evaluation is pure; the gateway does not apply it to calls yet.
+- `chaperone policy lint <file>`: warns about rules that are valid but probably not what was
+  meant: a rule that never decides a call because rules without `when` before it cover every
+  tool it names, an `allow` rule without `when`, `tool: "*"` with `allow`, an unanchored
+  pattern or a string test without a normalizer in an `allow` rule, a negated operator
+  without an `exists` test on the same argument, and `url_decode`, where a false test lets the
+  call go on. Warnings carry the rule id and line and never keep a policy from loading; the
+  exit code is 0 with or without them.
+- `chaperone policy test <file> --tool <name> --args <json>`: prints what the policy decides
+  about one call, and the rule that decided, without running anything. `--explain` lists
+  every rule that was looked at and what became of each condition; `--expect <action>` turns
+  the exit code into 0 or 1. `--args` that is not JSON exits with 64. Nothing printed repeats
+  the tool name or the arguments.
 - ADR-0002: first matching rule wins; deny by default.
 
 ### Fixed
