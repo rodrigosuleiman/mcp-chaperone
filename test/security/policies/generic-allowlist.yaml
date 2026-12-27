@@ -1,0 +1,20 @@
+# Reference policy: a closed list of read-only tools.
+#
+# Every tool that is not named here is denied by default, whatever its
+# arguments. The rules have no conditions on purpose: the tools they name only
+# read, so nothing in their arguments needs checking. `chaperone policy lint`
+# points out that these rules allow whole tools, which is what the file is for.
+version: 1
+default: deny
+
+rules:
+  - id: read-only-tools
+    description: Tools that only read.
+    tool: [echo, get_status, list_items, read_item, search]
+    action: allow
+
+  - id: no-destructive-tools
+    description: Named so that the answer can say why, instead of the default wording.
+    tool: ["delete_*", "drop_*"]
+    action: deny
+    message: Destructive tools are not available through this gateway.

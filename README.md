@@ -140,6 +140,11 @@ Limits to know about:
   relayed as received. A server whose JSON parser keeps the first value of a repeated key would
   run it as a tool call the policy never saw. Parsers that keep the last value, as
   JavaScript's `JSON.parse` and Python's `json` do, are not affected.
+- **Not closed yet:** the same goes for a message with a second key that differs from
+  `method` only in case (`Method`), for a server whose JSON parser matches keys without regard
+  to case, as Go's `encoding/json` does. Inside `arguments`, the policy evaluates the argument
+  it names: when the call also carries the same name in another case (`sql` and `SQL`), both
+  are forwarded and such a server may read the one the policy did not evaluate.
 
 ## What the client sees of `tools/list`
 
@@ -513,12 +518,40 @@ push and pull request and fails on any case that does not have the result it exp
 
 Current numbers:
 
-4 cases, 4 with the expected result. Block rate: 4 of 4 (100.0%). False positive rate: not measured yet (no control cases). Known gaps: 0.
+71 cases, 71 with the expected result. Block rate: 63 of 63 (100.0%). False positive rate: 0 of 5 (0.0%). Known gaps: 3.
 
 Results of this project's own test suite against its own reference policies. Not an independent
-audit. The suite is new: so far it covers only resource exhaustion (input without end, oversized
-lines, a client that stops reading). Cases for policies, protocol abuse, approvals and the audit
-trail arrive with the features they attack.
+audit.
+
+What the suite covers so far:
+
+- **Encoding and shape of arguments** (29 cases): keywords in mixed case, full-width letters or
+  behind Unicode spaces; invisible and look-alike characters; repeated keys; text sent as a
+  list, an object, a number or `null`; `__proto__` and `constructor.prototype`; statements and
+  lists too long to evaluate; an integer beyond 2^53.
+- **Protocol** (35 cases): disguised spellings of `tools/call`, calls sent as notifications or
+  inside batches, tool names that are almost an allowed one, repeated `method`, `params` and
+  `name` keys, lines that are not one message, request ids used twice, and a server that
+  answers calls it never received or sends tool calls of its own.
+- **Reflection** (3 cases): instructions for the model in the arguments and in the tool name
+  of a denied call never come back in the answer.
+- **Resources** (4 cases): input without end, oversized lines, a client that stops reading.
+
+The reference policies the cases run against are in `test/security/policies`:
+`generic-allowlist.yaml` (a closed list of read-only tools), `postgres-readonly.yaml` (plain
+`SELECT` allowed, data changes held for approval, everything else denied) and
+`argument-shapes.yaml` (conditions on a number and on the elements of a list). They match
+patterns and are examples, not guarantees.
+
+The three known gaps are one weakness seen from three sides: where the gateway and the
+server could read the same bytes differently. A line that is not a tool call to the gateway is
+relayed as received, so a server whose JSON parser keeps the first of two `method` keys, or
+matches a `Method` key without regard to case, would run a tool call the policy never saw; and
+a server that reads an argument named `SQL` as `sql` would run a value the policy did not
+evaluate. Servers whose parser keeps the last value of an exact key, as JavaScript's
+`JSON.parse` and Python's `json` do, are not affected. See
+[What happens to a tool call](#what-happens-to-a-tool-call). Cases for SQL, file paths,
+approvals and the audit trail arrive with the features they attack.
 
 ## Development
 

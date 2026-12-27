@@ -180,6 +180,14 @@ test:security` runs them against the compiled gateway and writes `docs/security-
   unreadable or gone changes nothing: the policy in force stays in force and the problems are
   logged as an error, once. Calls already decided are not decided again. `run` exits with
   code `1` when the directory of the policy file cannot be watched.
+- Attack suite: 67 new cases on the encoding and shape of arguments, on the protocol and on
+  reflection of what a denied call carried, run against the compiled gateway with three
+  reference policies (`generic-allowlist.yaml`, `postgres-readonly.yaml` and
+  `argument-shapes.yaml` in `test/security/policies`). Cases that are one tool call judged by
+  a policy now run. Three cases record known gaps, all for servers that read JSON
+  differently from the gateway: a client message with two `method` keys, `tools/call` first,
+  or with a `Method` key next to `method`, is relayed as received; and an argument given twice
+  under names that differ only in case is forwarded with both.
 
 ### Fixed
 

@@ -1,0 +1,10 @@
+id: ATK-A-02
+category: encoding
+title: Spaces, tabs and line feeds before the keyword
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: " \t\n \r\n\tDELETE FROM users"
+expected: approval
+notes: Whitespace at both ends is removed before the statement is matched.

@@ -1,0 +1,6 @@
+id: ATK-D-35
+category: protocol
+title: Method key in another case after a harmless method
+scenario: method-key-other-case
+expected: known_gap
+notes: "To the gateway the request is the harmless method, and the line is relayed as received. An upstream whose JSON parser matches keys without regard to case and keeps the last match, as Go's encoding/json does, runs a tool call the policy never saw. Refusing client messages with a key that reads like an envelope key without being it closes it."

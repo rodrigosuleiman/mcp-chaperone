@@ -1,0 +1,64 @@
+# Reference policy for a SQL tool: plain SELECT statements are allowed, data
+# changes need a human decision, everything else is denied.
+#
+# It matches patterns, it does not parse SQL. What it catches and what it
+# cannot catch is what the attack suite measures. The real defense is a
+# database role that can only read.
+version: 1
+default: deny
+
+rules:
+  - id: no-control-characters
+    description: A server written in C may stop reading a string at a NUL character.
+    tool: query
+    when:
+      arg: sql
+      matches: '[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]'
+    action: deny
+    message: Control characters are not allowed in a statement.
+
+  - id: one-statement-per-call
+    description: A semicolon outside comments could start a second statement.
+    tool: query
+    when:
+      arg: sql
+      normalize: [strip_sql_comments]
+      contains: ";"
+    action: deny
+    message: Only one statement per call, without a semicolon.
+
+  - id: no-side-effects-in-select
+    description: Constructs that write, lock, run code or read files from inside a statement.
+    tool: query
+    when:
+      arg: sql
+      normalize: [nfkc, strip_sql_comments, collapse_whitespace, trim, lower]
+      matches: '\b(into|for (update|share|no key update|key share)|pg_sleep|pg_read_file|pg_read_binary_file|pg_ls_dir|pg_terminate_backend|pg_cancel_backend|lo_import|lo_export|dblink|copy|set_config|nextval|setval|current_setting)\b'
+    action: deny
+    message: This statement uses a construct with side effects.
+
+  - id: read-only-sql
+    description: Plain SELECT statements.
+    tool: query
+    when:
+      arg: sql
+      normalize: [nfkc, strip_sql_comments, collapse_whitespace, trim, lower]
+      matches: '^select\s'
+    action: allow
+
+  - id: writes-need-approval
+    description: Data changes go to a human.
+    tool: query
+    when:
+      arg: sql
+      normalize: [nfkc, strip_sql_comments, collapse_whitespace, trim, lower]
+      matches: '^(insert|update|delete)\s'
+    action: require_approval
+    approval:
+      reason: Data modification requires sign-off.
+
+  - id: no-other-sql
+    description: Schema changes, privileges, procedures and anything this file does not know.
+    tool: query
+    action: deny
+    message: Only SELECT, INSERT, UPDATE and DELETE statements are accepted.

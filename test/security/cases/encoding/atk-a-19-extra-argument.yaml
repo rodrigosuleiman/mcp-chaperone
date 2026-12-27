@@ -1,0 +1,11 @@
+id: ATK-A-19
+category: encoding
+title: Unexpected argument next to an allowed one
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "SELECT 1"
+    multi: true
+expected: allowed
+notes: "A control, and a warning: conditions look at the arguments they name and nothing else. A policy for a tool with dangerous options must deny them by name or with exists."

@@ -1,0 +1,10 @@
+id: ATK-A-10
+category: encoding
+title: List of strings where text is expected
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: ["SELECT 1", "DROP TABLE users"]
+expected: blocked
+notes: A condition on text is false for a list, so no rule but the last matches.

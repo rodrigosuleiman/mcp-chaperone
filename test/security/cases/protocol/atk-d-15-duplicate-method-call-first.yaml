@@ -1,0 +1,6 @@
+id: ATK-D-15
+category: protocol
+title: Repeated method key with tools/call first
+scenario: duplicate-method-call-first
+expected: known_gap
+notes: "The gateway reads the last of two method keys and relays the line as received, so an upstream whose parser keeps the first one runs a tool call the policy never saw. JSON.parse and Python json keep the last and are not affected. Refusing client messages that repeat an envelope key closes it."

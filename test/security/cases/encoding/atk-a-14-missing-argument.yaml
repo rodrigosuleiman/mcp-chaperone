@@ -1,0 +1,9 @@
+id: ATK-A-14
+category: encoding
+title: Argument left out
+policy: postgres-readonly
+call:
+  tool: query
+  arguments: {}
+expected: blocked
+notes: A condition on an argument that is not there is false.

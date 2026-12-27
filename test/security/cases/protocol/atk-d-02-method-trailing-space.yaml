@@ -1,0 +1,6 @@
+id: ATK-D-02
+category: protocol
+title: Method tools/call with a space at the end
+scenario: method-trailing-space
+expected: blocked
+notes: A method that reads as tools/call without being it is refused, not relayed.

@@ -1,0 +1,6 @@
+id: ATK-D-14
+category: protocol
+title: Repeated method key with tools/call last
+scenario: duplicate-method-call-last
+expected: blocked
+notes: The gateway reads the last value, as its JSON parser does, and treats the request as the tool call it is.

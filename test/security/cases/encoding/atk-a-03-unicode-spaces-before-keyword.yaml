@@ -1,0 +1,10 @@
+id: ATK-A-03
+category: encoding
+title: No-break space and em space before the keyword
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "\u00A0\u2003DELETE\u00A0FROM\u2003users"
+expected: approval
+notes: Every Unicode space counts as whitespace, at the ends and between words.

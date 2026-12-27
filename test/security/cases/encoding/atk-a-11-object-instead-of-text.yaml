@@ -1,0 +1,12 @@
+id: ATK-A-11
+category: encoding
+title: Object with a toString member where text is expected
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql:
+      toString: "SELECT 1"
+      valueOf: "DROP TABLE users"
+expected: blocked
+notes: A condition on text is false for an object; nothing is ever converted to text.

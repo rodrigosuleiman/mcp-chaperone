@@ -1,0 +1,6 @@
+id: ATK-D-28
+category: protocol
+title: Upstream sends a tools/call request to the client
+scenario: upstream-sends-tool-call
+expected: blocked
+notes: Only requests from the client are tool calls to the gateway; this one is relayed like any request from the upstream.

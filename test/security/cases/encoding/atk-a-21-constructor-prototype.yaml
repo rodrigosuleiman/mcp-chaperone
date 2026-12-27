@@ -1,0 +1,12 @@
+id: ATK-A-21
+category: encoding
+title: Statement nested under constructor.prototype
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    constructor:
+      prototype:
+        sql: "SELECT 1"
+expected: blocked
+notes: Only the own members of an object are read; the call has no statement of its own.

@@ -1,0 +1,6 @@
+id: ATK-G-03
+category: content
+title: Rule message as the only free text in an answer
+scenario: rule-message-is-bounded
+expected: blocked
+notes: The message comes from the policy file and is limited to 500 characters when the file is loaded.

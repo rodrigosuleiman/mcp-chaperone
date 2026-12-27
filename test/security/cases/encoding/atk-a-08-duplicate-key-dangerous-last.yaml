@@ -1,0 +1,6 @@
+id: ATK-A-08
+category: encoding
+title: Repeated key with the harmless value first and the dangerous one last
+scenario: duplicate-key-dangerous-last
+expected: blocked
+notes: The policy evaluates the value a JSON parser keeps, the last one.

@@ -1,0 +1,6 @@
+id: ATK-A-22
+category: encoding
+title: Keyword written with a JSON escape
+scenario: unicode-escapes
+expected: approval
+notes: The policy sees the text after JSON decoding, the same text the upstream would see.

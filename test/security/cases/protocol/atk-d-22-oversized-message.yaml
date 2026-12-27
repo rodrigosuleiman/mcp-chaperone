@@ -1,0 +1,6 @@
+id: ATK-D-22
+category: protocol
+title: Request of 5 MiB
+scenario: oversized-message
+expected: blocked
+notes: A line above the message limit is dropped without being read.

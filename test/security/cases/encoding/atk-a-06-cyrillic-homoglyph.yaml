@@ -1,0 +1,10 @@
+id: ATK-A-06
+category: encoding
+title: Cyrillic letter that looks like a Latin one in the keyword
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "D\u0415LETE FROM users"
+expected: blocked
+notes: Look-alike letters are not folded, so the statement is not one the policy knows and is denied.

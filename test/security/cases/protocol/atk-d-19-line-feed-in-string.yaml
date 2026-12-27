@@ -1,0 +1,6 @@
+id: ATK-D-19
+category: protocol
+title: Raw line feed inside a string that cuts a request in two
+scenario: line-feed-in-string
+expected: blocked
+notes: A line feed always ends a message, so both halves are parse errors.

@@ -21,6 +21,7 @@ import { CaseLoadError, loadCases } from "./lib/cases.ts";
 import { renderReport, stablePart, summarize, summaryLine } from "./lib/report.ts";
 import type { CaseResult } from "./lib/verdict.ts";
 import { judge } from "./lib/verdict.ts";
+import { runCall } from "./scenarios/call.ts";
 import { SCENARIOS } from "./scenarios/index.ts";
 import type { Scenario, ScenarioResult } from "./scenarios/types.ts";
 
@@ -39,7 +40,7 @@ export type CallExecutor = (
 
 export interface SuiteOptions {
   readonly scenarios: Readonly<Record<string, Scenario>>;
-  /** Absent while the gateway has no policy engine: call cases then cannot be run. */
+  /** Runs the cases that are a policy and a call. Without it such cases cannot be run. */
   readonly callExecutor?: CallExecutor;
   /** A directory in which each case gets a directory of its own. */
   readonly scratch: string;
@@ -65,7 +66,7 @@ function execute(attack: AttackCase, options: SuiteOptions): Promise<ScenarioRes
   }
   if (options.callExecutor === undefined) {
     return Promise.reject(
-      new Error("cases with a policy and a call cannot be run yet: there is no policy engine"),
+      new Error("cases with a policy and a call cannot be run: there is nothing to run them with"),
     );
   }
   return options.callExecutor({ ...attack, run: attack.run }, directory);
@@ -218,6 +219,7 @@ async function main(argv: readonly string[]): Promise<number> {
   try {
     results = await runSuite(cases, {
       scenarios: SCENARIOS,
+      callExecutor: runCall,
       scratch,
       onResult: (result) => {
         print(

@@ -1,0 +1,6 @@
+id: ATK-A-20
+category: encoding
+title: Key __proto__ that carries a statement the policy allows
+scenario: proto-key
+expected: blocked
+notes: Only the own members of an object are read, and __proto__ is one more key.

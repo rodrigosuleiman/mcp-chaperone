@@ -157,7 +157,7 @@ describe("runSuite", () => {
       status: "error",
       observed: undefined,
       detail:
-        "the case could not be run: cases with a policy and a call cannot be run yet: there is no policy engine",
+        "the case could not be run: cases with a policy and a call cannot be run: there is nothing to run them with",
     });
   });
 

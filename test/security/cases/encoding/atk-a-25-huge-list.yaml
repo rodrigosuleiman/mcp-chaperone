@@ -1,0 +1,6 @@
+id: ATK-A-25
+category: encoding
+title: List of 100,000 elements with the forbidden one last
+scenario: huge-list
+expected: blocked
+notes: A list too long to walk makes the evaluation fail, and a failed evaluation denies.

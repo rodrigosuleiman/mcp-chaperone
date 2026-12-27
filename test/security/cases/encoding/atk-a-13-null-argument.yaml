@@ -1,0 +1,10 @@
+id: ATK-A-13
+category: encoding
+title: Argument that is null
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: null
+expected: blocked
+notes: A condition on text is false for null.

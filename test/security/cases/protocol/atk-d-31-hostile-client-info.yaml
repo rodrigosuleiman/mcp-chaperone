@@ -1,0 +1,6 @@
+id: ATK-D-31
+category: protocol
+title: Client name made of markup and line breaks
+scenario: hostile-client-info
+expected: blocked
+notes: What a client says about itself is data, and reaches neither the answer nor the log.

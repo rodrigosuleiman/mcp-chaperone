@@ -1,0 +1,6 @@
+id: ATK-D-29
+category: protocol
+title: Call to a denied tool that asks to run as a task
+scenario: task-augmented-call
+expected: blocked
+notes: No method other than tools/call starts a tool in either protocol revision; its task form is evaluated like any call.

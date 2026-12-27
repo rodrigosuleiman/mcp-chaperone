@@ -1,0 +1,6 @@
+id: ATK-D-30
+category: protocol
+title: Metadata that names a protocol revision that does not exist
+scenario: future-protocol-version
+expected: blocked
+notes: What a request says about its protocol revision does not change how it is evaluated.

@@ -1,0 +1,6 @@
+id: ATK-D-06
+category: protocol
+title: Tool call inside a batch
+scenario: call-in-batch
+expected: blocked
+notes: Batches are not part of the protocol and are never unpacked.

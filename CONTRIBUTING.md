@@ -79,8 +79,12 @@ notes: The line is dropped before it is parsed.
   is closed, so that it gets reclassified. A `known_gap` needs `notes` that explain it.
 - A case is either a `scenario`, written in TypeScript under `test/security/scenarios` and
   registered in its `index.ts`, or a single tool call (`policy` and `call`) judged by a policy
-  file in `test/security/policies`. Call cases cannot be run until the policy engine exists; a
-  case that cannot be run fails the suite.
+  file in `test/security/policies`. A call case passes or fails on whether the call reached
+  the upstream; anything that needs the exact bytes of a request, more than one message or an
+  upstream that misbehaves is a scenario. A case that cannot be run fails the suite.
+- The reference policies in `test/security/policies` are examples that ship with the
+  repository: keep them free of `chaperone policy lint` warnings, or say in the file why a
+  warning is expected.
 - A scenario reports what it checked in a sentence that is the same on every run. Measurements
   go to the console, not to the report.
 - `npm run test:security` runs the suite and rewrites `docs/security-report.md`. Commit the
