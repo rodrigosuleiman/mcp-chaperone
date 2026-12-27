@@ -18,6 +18,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { UPSTREAM_STDERR_PREFIX } from "../../../src/upstream/index.js";
 import type { FakeUpstreamScript } from "../../fixtures/fake-upstream.js";
 import { fakeUpstreamCommand } from "../../fixtures/fake-upstream.js";
+import { ALLOW_ALL_POLICY } from "../../fixtures/enforcement.js";
 
 const BIN = fileURLToPath(new URL("../../../dist/cli/bin.js", import.meta.url));
 const WAIT_MS = 15_000;
@@ -93,7 +94,8 @@ async function startGateway(script: FakeUpstreamScript): Promise<Gateway> {
       store: { driver: "memory" },
     }),
   );
-  writeFileSync(join(directory, "policy.yaml"), "version: 1\ndefault: deny\nrules: []\n");
+  // These tests are about the process and its streams: the policy allows every call.
+  writeFileSync(join(directory, "policy.yaml"), ALLOW_ALL_POLICY);
 
   const env = Object.fromEntries(
     Object.entries(process.env).filter(([name]) => name !== "CHAPERONE_CONFIG"),

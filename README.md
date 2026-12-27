@@ -8,10 +8,11 @@ Security gateway for MCP tool calls: declarative allow/deny policy, human approv
 actions, and a tamper-evident audit trail. Sits between any MCP client and server.
 
 > **Status: early development.** Do not rely on it to protect anything yet. What exists today is
-> the transparent stdio proxy (`chaperone run`), the loading of the configuration and policy
-> files, and the commands that check a policy and say what it decides about a call
-> (`chaperone policy lint`, `chaperone policy test`). **Policy enforcement, approvals and the audit trail are not implemented yet: tool calls
-> are relayed without being evaluated.** The gateway is being built in small, reviewed pull
+> the stdio gateway (`chaperone run`), which applies the policy file to every `tools/call`
+> request and forwards only what the policy allows, and the commands that check a policy and
+> say what it decides about a call (`chaperone policy lint`, `chaperone policy test`).
+> **Approvals and the audit trail are not implemented yet: a call that requires approval is
+> denied, and decisions are only logged.** The gateway is being built in small, reviewed pull
 > requests.
 
 ## What it will do
@@ -86,6 +87,55 @@ store:
   holds the upstream back while the gateway is relaying, but once the gateway is shutting down
   or the upstream is gone, output the client leaves unread for `upstream.shutdown_grace_ms` is
   discarded and the gateway exits.
+
+## What happens to a tool call
+
+Every `tools/call` request from the client is decided by the policy file before anything is
+sent to the server. Everything else is relayed as the line that was received.
+
+| The call                                            | What the client gets                                         | Reaches the server |
+| --------------------------------------------------- | ------------------------------------------------------------ | ------------------ |
+| is allowed by a rule                                | the server's answer, byte for byte                           | yes                |
+| is denied by a rule                                 | `Blocked by policy (rule: <id>).` and the rule's `message`   | no                 |
+| matches no rule                                     | `Blocked by policy: no rule allows this tool call.`          | no                 |
+| cannot be evaluated                                 | `Blocked by policy: the call could not be evaluated safely.` | no                 |
+| requires approval                                   | a denial: approvals are not implemented yet                  | no                 |
+| is not shaped like a tool call                      | JSON-RPC error `-32602`                                      | no                 |
+| is a notification, or spells the method differently | nothing, or JSON-RPC error `-32601`                          | no                 |
+
+- **A denial is a tool result, not a protocol error**, so that the model reads why:
+  `{"content":[{"type":"text","text":"..."}],"isError":true}`, with `"resultType":"complete"`
+  when the request is from the `2026-07-28` revision of the protocol.
+- **A denial never repeats what the request said.** Its text is fixed wording plus the id and
+  the `message` of the rule, which come from the policy file. The tool name and the arguments
+  are chosen by the model and could carry instructions for it, or for whoever reads the answer.
+- **The server receives what was evaluated.** An allowed call is not forwarded as the line the
+  client sent. The gateway writes the request back from what it parsed and evaluates the policy
+  on that text, so both read the same thing. In
+  `{"sql":"drop table users","sql":"select 1"}` the policy sees `select 1`, and so does the
+  server: the first value is gone. The other way round, the policy sees the `drop` and denies
+  the call. The same goes for unusual escapes and for a repeated `name` or `params`. See
+  [ADR-0003](docs/adr/0003-forward-what-was-evaluated.md).
+- `params` must be an object, `params.name` a non-empty string of at most
+  `limits.max_tool_name_length` UTF-16 code units (default 256), and `params.arguments` an
+  object, `null` or absent. Absent and `null` arguments are evaluated as `{}` and forwarded as
+  they came. Other members of `params`, such as `_meta`, are forwarded too.
+- A tool that `tools/list` never showed is evaluated like any other.
+- Each decision is logged on stderr with the rule that made it and the hash of the policy
+  file, never with the tool name or the arguments.
+
+Limits to know about:
+
+- **Numbers are read as JavaScript numbers.** An integer beyond 2^53 loses precision and a
+  number too large for a double becomes `null` when the request is written back. The policy
+  and the server still see the same value, but it may not be the value the client sent.
+- An allowed call that, written back, is longer than `limits.max_message_bytes` is denied
+  (`1e20` is four bytes on the way in and twenty-one on the way out).
+- **Not closed yet:** a message that repeats the `method` key of its envelope, with
+  `tools/call` first and another method last, is read by the gateway as the last method and
+  relayed as received. A server whose JSON parser keeps the first value of a repeated key would
+  run it as a tool call the policy never saw. Parsers that keep the last value, as
+  JavaScript's `JSON.parse` and Python's `json` do, are not affected.
 
 ## Policy file
 
@@ -300,8 +350,8 @@ rules:
   characters and 2,000 compiled instructions, messages of 500 characters, an approval wait of at
   most 86,400 seconds (one day), tool names of 1,024 UTF-16 code units. The wildcards of one path go through at most 10,000 elements of
   a call's arguments; above that the path is not resolved and the result is indeterminate.
-- Not implemented yet: the gateway does not apply the policy to the calls it relays. The
-  evaluation described here exists and is tested, but `run` still forwards every call.
+- Not implemented yet: human approval. A call that matches a `require_approval` rule is
+  denied, with the text `approvals require the postgres store` when `store.driver` is `memory`.
 
 ## Checking a policy
 

@@ -5,6 +5,8 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 import { NO_CONFIG_TEXT } from "../../../src/cli/deps.js";
 import type { RunDeps } from "../../../src/cli/run.js";
 import { runCommand } from "../../../src/cli/run.js";
+import type { ToolCallEnforcer } from "../../../src/enforcement/index.js";
+import { loadPolicy } from "../../../src/policy/index.js";
 import type { ProxyEvent, ProxyExit } from "../../../src/proxy/index.js";
 import type { UpstreamExit } from "../../../src/upstream/index.js";
 import { UpstreamStartError } from "../../../src/upstream/index.js";
@@ -25,6 +27,20 @@ afterAll(() => {
 });
 
 const NO_COMMAND = { upstreamCommand: undefined };
+
+const POLICY = `version: 1
+default: deny
+rules:
+  - id: no-shell
+    tool: shell
+    action: deny
+  - id: reviewed
+    tool: write_file
+    action: require_approval
+  - id: echo
+    tool: "echo*"
+    action: allow
+`;
 
 describe("run: before anything starts", () => {
   it("CL-33 exits 78 without a configuration file, and starts nothing", async () => {
@@ -256,10 +272,11 @@ describe("run: starting the proxy", () => {
     expect(process.handlers()).toBe(0);
   });
 
-  it("says, at startup, that tool calls are not evaluated yet", async () => {
+  it("says, at startup, which policy is in force and that calls requiring approval are denied", async () => {
     const proxy = fakeProxy();
     const process = fakeProcess({ startProxy: proxy.start });
-    const running = runCommand({ config: files.config(), ...NO_COMMAND }, process.deps);
+    const file = files.config(CONFIG_TEXT, POLICY);
+    const running = runCommand({ config: file, ...NO_COMMAND }, process.deps);
     await settle();
 
     expect(process.logs()).toEqual([
@@ -268,7 +285,7 @@ describe("run: starting the proxy", () => {
         time: NOW,
         instance: INSTANCE,
         component: "run",
-        msg: "policy enforcement is not part of this version yet: tool calls are forwarded without being evaluated",
+        msg: "store.driver is memory: tool calls that require approval are denied",
       },
       {
         level: "info",
@@ -277,11 +294,119 @@ describe("run: starting the proxy", () => {
         component: "run",
         upstream: "demo",
         pid: 4242,
+        policy: loadPolicy(join(file, "..", "policy.yaml")).hash,
         msg: "gateway started",
       },
     ]);
     proxy.end();
     await running;
+  });
+
+  it("says the same of the postgres store, which has nobody to ask yet", async () => {
+    const proxy = fakeProxy();
+    const process = fakeProcess({ startProxy: proxy.start });
+    const file = files.config(
+      CONFIG_TEXT.replace("driver: memory", "driver: postgres\n  url: postgres://localhost/x"),
+    );
+    const running = runCommand({ config: file, ...NO_COMMAND }, process.deps);
+    await settle();
+    expect(process.logs()[0]).toMatchObject({
+      level: "warn",
+      msg: "human approval is not part of this version yet: tool calls that require approval are denied",
+    });
+    proxy.end();
+    await running;
+  });
+});
+
+describe("run: the policy", () => {
+  function call(name: string, args?: unknown): unknown {
+    return {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name, ...(args === undefined ? {} : { arguments: args }) },
+    };
+  }
+
+  async function enforcerOf(
+    config = CONFIG_TEXT,
+  ): Promise<{ enforce: ToolCallEnforcer; hash: string; end: () => Promise<number> }> {
+    const proxy = fakeProxy();
+    const process = fakeProcess({ startProxy: proxy.start });
+    const file = files.config(config, POLICY);
+    const running = runCommand({ config: file, ...NO_COMMAND }, process.deps);
+    await settle();
+    const enforce = proxy.started[0]?.enforce;
+    if (enforce === undefined) {
+      throw new Error("the proxy was started without an enforcer");
+    }
+    return {
+      enforce,
+      hash: loadPolicy(join(file, "..", "policy.yaml")).hash,
+      end: () => {
+        proxy.end();
+        return running;
+      },
+    };
+  }
+
+  it("gives the proxy an enforcer that applies the policy file", async () => {
+    const { enforce, hash, end } = await enforcerOf();
+    const allowed = enforce(call("echo", { text: "hi" }));
+    expect(allowed).toMatchObject({ outcome: "forward", ruleId: "echo", policyHash: hash });
+    expect(enforce(call("shell", {}))).toEqual({
+      outcome: "deny",
+      text: "Blocked by policy (rule: no-shell).",
+      ruleId: "no-shell",
+      cause: "rule",
+      policyHash: hash,
+    });
+    expect(enforce(call("other", {}))).toMatchObject({ outcome: "deny", ruleId: "__default__" });
+    expect(enforce(call("echo", []))).toMatchObject({ outcome: "malformed" });
+    expect(await end()).toBe(0);
+  });
+
+  it("denies a call that requires approval in the words of the configured store", async () => {
+    const memory = await enforcerOf();
+    expect(memory.enforce(call("write_file", {}))).toMatchObject({
+      outcome: "deny",
+      ruleId: "reviewed",
+      text: "approvals require the postgres store",
+    });
+    await memory.end();
+    const postgres = await enforcerOf(
+      CONFIG_TEXT.replace("driver: memory", "driver: postgres\n  url: postgres://localhost/x"),
+    );
+    expect(postgres.enforce(call("write_file", {}))).toMatchObject({
+      outcome: "deny",
+      ruleId: "reviewed",
+      text: "This action requires human approval, which this version of the gateway cannot ask for.",
+    });
+    await postgres.end();
+  });
+
+  it("takes the limits on the tool name and on what is forwarded from the configuration", async () => {
+    const defaults = await enforcerOf();
+    expect(defaults.enforce(call("echo".padEnd(256, "o"), {}))).toMatchObject({
+      outcome: "forward",
+    });
+    expect(defaults.enforce(call("echo".padEnd(257, "o"), {}))).toMatchObject({
+      outcome: "malformed",
+      problem: "name_too_long",
+    });
+    await defaults.end();
+
+    const strict = await enforcerOf(
+      `${CONFIG_TEXT}limits:\n  max_tool_name_length: 4\n  max_message_bytes: 120\n`,
+    );
+    expect(strict.enforce(call("echo", {}))).toMatchObject({ outcome: "forward" });
+    expect(strict.enforce(call("echoo", {}))).toMatchObject({ outcome: "malformed" });
+    expect(strict.enforce(call("echo", { text: "a".repeat(120) }))).toMatchObject({
+      outcome: "deny",
+      cause: "too_large",
+    });
+    await strict.end();
   });
 });
 
@@ -602,6 +727,51 @@ describe("run: logging", () => {
     [
       { type: "calls_failed", count: 3 },
       { level: "error", count: 3, msg: "the upstream ended with tool calls unanswered" },
+    ],
+    [
+      {
+        type: "call_decided",
+        decision: "allow",
+        ruleId: "read-only",
+        cause: undefined,
+        policyHash: "abc",
+      },
+      {
+        level: "info",
+        decision: "allow",
+        rule: "read-only",
+        policy: "abc",
+        msg: "tool call decided",
+      },
+    ],
+    [
+      {
+        type: "call_decided",
+        decision: "deny",
+        ruleId: "__error__",
+        cause: "failure",
+        policyHash: undefined,
+      },
+      {
+        level: "info",
+        decision: "deny",
+        rule: "__error__",
+        cause: "failure",
+        msg: "tool call decided",
+      },
+    ],
+    [
+      { type: "call_completed", outcome: "forwarded_tool_error", resultBytes: 120 },
+      {
+        level: "debug",
+        outcome: "forwarded_tool_error",
+        resultBytes: 120,
+        msg: "tool call completed",
+      },
+    ],
+    [
+      { type: "call_completed", outcome: "not_forwarded", resultBytes: undefined },
+      { level: "debug", outcome: "not_forwarded", msg: "tool call completed" },
     ],
     [
       { type: "era_detected", era: "modern" },

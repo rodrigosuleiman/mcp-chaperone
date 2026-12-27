@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 
 import type { GatewayConfig } from "../config/index.js";
+import { createEnforcer } from "../enforcement/index.js";
+import type { ToolCallEnforcer } from "../enforcement/index.js";
 import { createLogger } from "../logging/index.js";
 import type { Logger } from "../logging/index.js";
 import { startProxy } from "../proxy/index.js";
@@ -60,6 +62,20 @@ function logProxyEvent(log: Logger, event: ProxyEvent): void {
       return;
     case "refused":
       log.warn({ reason: event.reason, code: event.code }, "message refused");
+      return;
+    case "call_decided":
+      log.info(
+        {
+          decision: event.decision,
+          rule: event.ruleId,
+          cause: event.cause,
+          policy: event.policyHash,
+        },
+        "tool call decided",
+      );
+      return;
+    case "call_completed":
+      log.debug({ outcome: event.outcome, resultBytes: event.resultBytes }, "tool call completed");
       return;
     case "forward_failed":
       log.error({ answered: event.answered }, "message could not be written to the upstream");
@@ -121,6 +137,7 @@ function conclude(log: Logger, exit: ProxyExit): number {
 function proxyOptions(
   config: GatewayConfig,
   deps: RunDeps,
+  enforce: ToolCallEnforcer,
   onEvent: (event: ProxyEvent) => void,
 ): StartProxyOptions {
   const { upstream } = config;
@@ -128,6 +145,7 @@ function proxyOptions(
     input: deps.stdin,
     output: deps.stdout,
     maxMessageBytes: config.limits.maxMessageBytes,
+    enforce,
     // A client that stopped reading gets as long as the upstream gets to end.
     clientGraceMs: upstream.shutdownGraceMs,
     onEvent,
@@ -149,6 +167,10 @@ function proxyOptions(
  *
  * - Nothing but JSON-RPC messages is ever written to stdout. Logs go to
  *   stderr, one JSON object per line.
+ * - Every `tools/call` request is checked against the policy file. Only a
+ *   call the policy allows reaches the upstream, written back from what was
+ *   evaluated; any other is answered by the gateway. A call that requires
+ *   approval is denied: this version has nobody to ask.
  * - The client's input is not read before the configuration is loaded, the
  *   policy file is checked and the upstream has started. A failure at any of
  *   these steps is reported on stderr and ends the process with an error code.
@@ -167,10 +189,17 @@ export async function runCommand(selection: ConfigSelection, deps: RunDeps): Pro
   deps.stdout.on("error", ignore);
   deps.stderr.on("error", ignore);
 
-  const config = loadOrReport(selection, deps);
-  if (config === undefined) {
+  const loaded = loadOrReport(selection, deps);
+  if (loaded === undefined) {
     return EXIT_CONFIG;
   }
+  const { config, policy } = loaded;
+  const enforce = createEnforcer({
+    policy: () => policy,
+    maxToolNameLength: config.limits.maxToolNameLength,
+    maxMessageBytes: config.limits.maxMessageBytes,
+    store: config.store.driver,
+  });
 
   const loggerFor = createLogger({
     level: config.logging.level,
@@ -207,7 +236,7 @@ export async function runCommand(selection: ConfigSelection, deps: RunDeps): Pro
   try {
     try {
       proxy = await (deps.startProxy ?? startProxy)(
-        proxyOptions(config, deps, (event) => {
+        proxyOptions(config, deps, enforce, (event) => {
           logProxyEvent(proxyLog, event);
         }),
       );
@@ -225,9 +254,14 @@ export async function runCommand(selection: ConfigSelection, deps: RunDeps): Pro
       proxy.stop();
     }
     log.warn(
-      "policy enforcement is not part of this version yet: tool calls are forwarded without being evaluated",
+      config.store.driver === "memory"
+        ? "store.driver is memory: tool calls that require approval are denied"
+        : "human approval is not part of this version yet: tool calls that require approval are denied",
     );
-    log.info({ upstream: config.upstream.name, pid: proxy.pid }, "gateway started");
+    log.info(
+      { upstream: config.upstream.name, pid: proxy.pid, policy: policy.hash },
+      "gateway started",
+    );
     return conclude(log, await proxy.exited);
   } finally {
     for (const cleanup of cleanups) {

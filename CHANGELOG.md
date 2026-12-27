@@ -51,8 +51,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   messages to stdout and logs JSON lines to stderr. `SIGTERM`, `SIGINT` and `SIGHUP` end the
   upstream in stages before the gateway exits. The exit code is the upstream's own, 1 when a
   signal ended it or it never started speaking, and 78 when the configuration or the policy
-  file cannot be used. Tool calls are relayed without being evaluated: policy enforcement is
-  not implemented yet, and the gateway says so when it starts.
+  file cannot be used.
 - `chaperone validate`: checks the configuration and the policy file without starting
   anything. Exit code 0 or 78.
 - The upstream supervisor gives up on a process that is still running after `SIGKILL` (a
@@ -151,6 +150,20 @@ test:security` runs them against the compiled gateway and writes `docs/security-
   the exit code into 0 or 1. `--args` that is not JSON exits with 64. Nothing printed repeats
   the tool name or the arguments.
 - ADR-0002: first matching rule wins; deny by default.
+- Policy enforcement in `chaperone run`: every `tools/call` request is decided by the policy
+  file before anything reaches the upstream. An allowed call is forwarded; a call denied by a
+  rule, matched by no rule or impossible to evaluate is answered by the gateway with a tool
+  result that says `isError: true` and a fixed text (plus `resultType: "complete"` for a
+  `2026-07-28` request), and never reaches the upstream. A denial carries the id and the
+  `message` of the rule and never repeats the tool name or the arguments. A request whose
+  `params`, `params.name` or `params.arguments` are not those of a tool call is answered with
+  `-32602`. A call that requires approval is denied until approvals exist. Decisions are
+  logged with the rule id and the policy hash.
+- An allowed `tools/call` is forwarded as the request written back from what was parsed and
+  evaluated, not as the line the client sent, so repeated keys, unusual escapes and numbers a
+  double cannot hold reach the upstream exactly as the policy saw them. A call that would be
+  longer than `limits.max_message_bytes` once written back is denied.
+- ADR-0003: forward what was evaluated.
 
 ### Fixed
 

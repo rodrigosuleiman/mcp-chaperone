@@ -1,5 +1,6 @@
 export {
   errorResponse,
+  INVALID_PARAMS,
   INVALID_REQUEST,
   METHOD_NOT_FOUND,
   NOT_FORWARDED,
@@ -21,6 +22,7 @@ export type {
 } from "./pending.js";
 export { CANCELLED_METHOD, DEFAULT_CLIENT_GRACE_MS, startProxy, StdioProxy } from "./proxy.js";
 export type {
+  CallOutcome,
   DropReason,
   ProxyEndReason,
   ProxyEvent,

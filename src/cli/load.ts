@@ -3,6 +3,7 @@ import type { Writable } from "node:stream";
 import { ConfigError, loadConfig } from "../config/index.js";
 import type { GatewayConfig } from "../config/index.js";
 import { loadPolicy } from "../policy/index.js";
+import type { Policy } from "../policy/index.js";
 import type { CliDeps } from "./deps.js";
 import { configPath, NO_CONFIG_TEXT } from "./deps.js";
 
@@ -20,14 +21,20 @@ export function report(stderr: Writable, error: ConfigError): void {
   }
 }
 
+/** A configuration and the policy it names, both valid. */
+export interface Loaded {
+  readonly config: GatewayConfig;
+  readonly policy: Policy;
+}
+
 /**
- * Loads the configuration and validates the policy file it names. Problems are
+ * Loads the configuration and the policy file it names. Problems are
  * written to stderr, one per line, and `undefined` is returned.
  */
 export function loadOrReport(
   selection: ConfigSelection,
   deps: Pick<CliDeps, "env" | "cwd" | "stderr">,
-): GatewayConfig | undefined {
+): Loaded | undefined {
   const path = configPath(selection.config, deps.env);
   if (path === undefined) {
     deps.stderr.write(NO_CONFIG_TEXT);
@@ -42,8 +49,7 @@ export function loadOrReport(
         ? {}
         : { upstreamCommand: selection.upstreamCommand }),
     });
-    loadPolicy(config.policy.path);
-    return config;
+    return { config, policy: loadPolicy(config.policy.path) };
   } catch (error) {
     if (error instanceof ConfigError) {
       report(deps.stderr, error);

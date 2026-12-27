@@ -18,6 +18,7 @@ import type { FakeUpstreamScript } from "../../fixtures/fake-upstream.js";
 import { fakeUpstreamCommand, HUGE_LINE_METHOD } from "../../fixtures/fake-upstream.js";
 import type { Harness } from "../../fixtures/harness.js";
 import { startHarness } from "../../fixtures/harness.js";
+import { forwardEverything } from "../../fixtures/enforcement.js";
 
 const WAIT_MS = 10_000;
 const GRACE_MS = 200;
@@ -81,7 +82,12 @@ async function startGateway(
         input: io.stdin,
         output: io.stdout,
         maxMessageBytes: options.maxMessageBytes ?? MAX_MESSAGE_BYTES,
+        enforce: forwardEverything,
         onEvent: (event) => {
+          if (event.type === "call_decided" || event.type === "call_completed") {
+            // What was decided about tool calls is the subject of the enforcement tests.
+            return;
+          }
           events.push(event);
           if (options.logEvents === true) {
             io.stderr.write(`${JSON.stringify({ level: "trace", ...event })}\n`);
@@ -703,6 +709,7 @@ describe("flow control", () => {
       input,
       output,
       maxMessageBytes: MAX_MESSAGE_BYTES,
+      enforce: forwardEverything,
       upstream: {
         ...upstreamOptions({
           onStart: [
@@ -750,6 +757,7 @@ describe("ending", () => {
       input,
       output,
       maxMessageBytes: MAX_MESSAGE_BYTES,
+      enforce: forwardEverything,
       clientGraceMs: GRACE_MS,
       onEvent: (event) => events.push(event),
       upstream: {
@@ -855,6 +863,7 @@ describe("ending", () => {
         input,
         output,
         maxMessageBytes: MAX_MESSAGE_BYTES,
+        enforce: forwardEverything,
         upstream: {
           command: join(scratch, "no-such-command"),
           args: [],
@@ -875,6 +884,7 @@ describe("ending", () => {
         input: new PassThrough(),
         output: new PassThrough(),
         maxMessageBytes: MAX_MESSAGE_BYTES,
+        enforce: forwardEverything,
         maxPendingRequests: 0,
         upstream: {
           ...upstreamOptions({ recordFile: join(scratch, "must-not-exist.jsonl") }),

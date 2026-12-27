@@ -210,7 +210,12 @@ export async function startGateway(options: GatewayOptions): Promise<Gateway> {
         : { limits: { max_message_bytes: options.maxMessageBytes } }),
     }),
   );
-  writeFileSync(join(options.directory, "policy.yaml"), "version: 1\ndefault: deny\nrules: []\n");
+  // These scenarios attack the process and its streams, not the policy, so the policy lets
+  // every call through. `policy lint` warns about such a policy, as it should.
+  writeFileSync(
+    join(options.directory, "policy.yaml"),
+    'version: 1\ndefault: deny\nrules:\n  - id: everything\n    tool: "*"\n    action: allow\n',
+  );
 
   const stdin = new PassThrough();
   const stdout = new PassThrough();

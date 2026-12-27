@@ -52,6 +52,23 @@ const TEST_TIMEOUT_MS = 60_000;
 const GRACE_MS = 5_000;
 const CLIENT_INFO = { name: "e2e-client", version: "0.0.1" };
 
+const DENIED_BY_RULE_TEXT =
+  "Blocked by policy (rule: no-delete). Deleting rows is not allowed through the agent.";
+const DENIED_BY_DEFAULT_TEXT = "Blocked by policy: no rule allows this tool call.";
+/** Lets every tool of the SDK server through, except a query that deletes. */
+const POLICY = `version: 1
+default: deny
+rules:
+  - id: no-delete
+    tool: query
+    when:
+      arg: sql
+      normalize: [trim, lower]
+      matches: "^delete "
+    action: deny
+    message: "Deleting rows is not allowed through the agent."
+${SDK_TOOL_NAMES.map((name) => `  - id: allow-${name.replace("_", "-")}\n    tool: ${name}\n    action: allow\n`).join("")}`;
+
 const scratch = mkdtempSync(join(tmpdir(), "e2e-sdk-"));
 let counter = 0;
 
@@ -339,7 +356,7 @@ async function openSession(scenario: Scenario): Promise<Session> {
       store: { driver: "memory" },
     }),
   );
-  writeFileSync(join(directory, "policy.yaml"), "version: 1\ndefault: deny\nrules: []\n");
+  writeFileSync(join(directory, "policy.yaml"), POLICY);
 
   const processes = (): { server: number; gateway: number }[] =>
     readdirSync(pids).map((name) => ({
@@ -445,6 +462,40 @@ function connectionTests(scenario: Scenario, id: string): void {
     expect(eras.map((record) => record["era"])).toEqual([scenario.era]);
     expect(session.logs().filter((record) => record["level"] === "error")).toEqual([]);
     expect(session.errors).toEqual([]);
+  });
+
+  it(`${scenario.era === "legacy" ? "E2E-02" : "E2E-04"} E2E-05: a denied call reaches the client as a tool error it accepts and can read`, async () => {
+    const session = await openSession(scenario);
+    const { client } = session;
+
+    // Denied by a rule: the client gets a result, not a failed request, and the rule's words.
+    const deleted = await client.callTool("query", { sql: "  DELETE FROM users" });
+    expect(deleted["isError"]).toBe(true);
+    expect(textOf(deleted)).toBe(DENIED_BY_RULE_TEXT);
+
+    // A tool no rule mentions, which the server does not have either: denied by default.
+    const unknown = await client.callTool("drop_database", { name: "production" });
+    expect(unknown["isError"]).toBe(true);
+    expect(textOf(unknown)).toBe(DENIED_BY_DEFAULT_TEXT);
+
+    // The connection is as good as before: the next allowed call goes through.
+    const sql = "SELECT 1";
+    const queried = await client.callTool("query", { sql });
+    expect(queried["isError"]).not.toBe(true);
+    expect(JSON.parse(textOf(queried))).toEqual({ sql, rows: SDK_QUERY_ROWS });
+
+    // The SDK client raised nothing about the shape of what the gateway answered.
+    expect(session.errors).toEqual([]);
+    await session.stderrLine((line) => line.includes('"allow-query"'));
+    const decisions = session
+      .logs()
+      .filter((record) => record["msg"] === "tool call decided")
+      .map((record) => [record["decision"], record["rule"]]);
+    expect(decisions).toEqual([
+      ["deny", "no-delete"],
+      ["deny", "__default__"],
+      ["allow", "allow-query"],
+    ]);
   });
 
   it("E2E-13: closing the client ends the gateway and the server, and no process is left", async () => {

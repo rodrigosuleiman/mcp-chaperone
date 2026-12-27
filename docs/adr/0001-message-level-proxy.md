@@ -68,13 +68,15 @@ method name, duplicate keys), and responses could not be matched to requests.
 - A relayed line is the client's own bytes, so a JSON object that repeats a key reaches the
   server with both. The gateway classifies by the value its parser keeps, the last one; a server
   whose parser keeps the first would read something else. For a message that repeats `method`
-  this means the gateway and the server can disagree on whether it is a `tools/call`. No policy
-  is enforced yet, so nothing is bypassed today, and the behavior is pinned by tests. It has to
-  be closed together with policy enforcement, in two parts: an allowed `tools/call` is forwarded
-  as the serialization of the parsed value that was evaluated, not as the original line, so
-  repeated keys collapse to what the policy saw; and a client message that repeats an envelope
-  key (`jsonrpc`, `id`, `method`) is refused rather than relayed, because that is the one case
-  re-serializing tool calls does not cover.
+  this means the gateway and the server can disagree on whether it is a `tools/call`. Closing
+  it has two parts. The first is done: an allowed `tools/call` is forwarded as the serialization
+  of the parsed value that was evaluated, not as the original line, so repeated keys collapse to
+  what the policy saw ([ADR-0003](0003-forward-what-was-evaluated.md)). The second is not: a
+  client message that repeats an envelope key (`jsonrpc`, `id`, `method`) should be refused
+  rather than relayed, because that is the one case re-serializing tool calls does not cover.
+  Until then, a message with `tools/call` as the first `method` and another method as the last
+  is relayed as received, and a server whose parser keeps the first value would run it without
+  the policy having seen it. The behavior is pinned by tests.
 - The gateway cannot use SDK conveniences such as typed results. Where it needs to look inside
   a message, it validates the few fields it uses.
 - No runtime dependency is added for the protocol, which keeps the dependency audit small.
