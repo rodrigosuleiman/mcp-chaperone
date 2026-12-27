@@ -413,3 +413,18 @@ export function parsePolicy(bytes: Uint8Array, file: string): Policy {
 export function loadPolicy(path: string, fs?: FileReader): Policy {
   return parsePolicy(readFileBytes(path, "policy", fs), path);
 }
+
+/**
+ * Reads a policy file again. When the file holds, byte for byte, what
+ * `current` was loaded from, `current` itself is returned and nothing is
+ * parsed; otherwise the file is checked as {@link loadPolicy} checks it.
+ *
+ * @throws ConfigError when the file cannot be read or is not a valid policy.
+ */
+export function reloadPolicy(path: string, current: Policy, fs?: FileReader): Policy {
+  const bytes = readFileBytes(path, "policy", fs);
+  if (createHash("sha256").update(bytes).digest("hex") === current.hash) {
+    return current;
+  }
+  return parsePolicy(bytes, path);
+}

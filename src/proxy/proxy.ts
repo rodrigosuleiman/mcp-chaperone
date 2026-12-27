@@ -2,14 +2,24 @@ import type { Readable, Writable } from "node:stream";
 
 import { FrameReader, FrameWriter } from "../framing/index.js";
 import type { FrameEvent } from "../framing/index.js";
-import { EraTracker, INITIALIZE_METHOD } from "../era/index.js";
+import type {
+  DenialCause,
+  Enforcement,
+  ToolCallEnforcer,
+  ToolsListFilter,
+  ToolsListFiltering,
+  ToolsListRelayReason,
+} from "../enforcement/index.js";
+import { ERROR_DENIAL_TEXT, ERROR_RULE_ID, TOOLS_LIST_METHOD } from "../enforcement/index.js";
+import { EraTracker, INITIALIZE_METHOD, toolErrorResponse } from "../era/index.js";
 import type { ConnectionEra, Era } from "../era/index.js";
-import { classify, isRequestId } from "../jsonrpc/index.js";
+import { classify, envelopeProblem, isRequestId } from "../jsonrpc/index.js";
 import type { Classification, JsonObject, RequestId } from "../jsonrpc/index.js";
 import { startUpstream, UpstreamClosedError } from "../upstream/index.js";
 import type { UpstreamExit, UpstreamOptions } from "../upstream/index.js";
 import {
   errorResponse,
+  INVALID_PARAMS,
   INVALID_REQUEST,
   METHOD_NOT_FOUND,
   NOT_FORWARDED,
@@ -31,6 +41,7 @@ export const CANCELLED_METHOD = "notifications/cancelled";
 const SPACE = 0x20;
 const TAB = 0x09;
 const CR = 0x0d;
+const LF = 0x0a;
 
 /** Default for {@link ProxyOptions.clientGraceMs}, in milliseconds. */
 export const DEFAULT_CLIENT_GRACE_MS = 3000;
@@ -52,7 +63,11 @@ export type DropReason =
   /** `tools/call` sent as a notification: a call nobody could answer or account for. */
   | "tools_call_notification"
   /** A notification whose method is a disguised spelling of `tools/call`. */
-  | "tools_call_lookalike";
+  | "tools_call_lookalike"
+  /** A notification or a response from the client that writes `jsonrpc`, `id` or `method` twice. */
+  | "repeated_key"
+  /** A notification or a response from the client with a member that reads like an envelope key. */
+  | "lookalike_key";
 
 /** Why a message from the client was answered with an error instead of being forwarded. */
 export type RefusalReason =
@@ -61,13 +76,31 @@ export type RefusalReason =
   | "batch"
   | "invalid_message"
   | "tools_call_lookalike"
+  /** A request that writes `jsonrpc`, `id` or `method` twice. */
+  | "repeated_key"
+  /** A request with a member that reads like an envelope key without being it. */
+  | "lookalike_key"
+  /** A `tools/call` request whose parameters are not those of a tool call. */
+  | "malformed_tools_call"
   | "duplicate_id"
   | "id_too_long"
   | "too_many_pending";
 
 /**
+ * How a `tools/call` that was decided ended.
+ *
+ * - `forwarded_ok`: the upstream answered with a result.
+ * - `forwarded_tool_error`: the upstream answered with a result that says `isError: true`.
+ * - `forwarded_rpc_error`: the upstream answered with a JSON-RPC error.
+ * - `not_forwarded`: the gateway answered the call itself.
+ */
+export type CallOutcome =
+  "forwarded_ok" | "forwarded_tool_error" | "forwarded_rpc_error" | "not_forwarded";
+
+/**
  * Something the proxy did other than relaying a message. Events carry
- * reasons, sizes and counts only, never content, so they are safe to log.
+ * reasons, sizes, counts and identifiers from the policy file only, never
+ * anything a message contained, so they are safe to log.
  */
 export type ProxyEvent =
   | {
@@ -78,6 +111,47 @@ export type ProxyEvent =
       readonly bytes?: number;
     }
   | { readonly type: "refused"; readonly reason: RefusalReason; readonly code: number }
+  /**
+   * A `tools/call` request was decided, before anything was sent anywhere.
+   * `ruleId` is the rule that decided, or one of the reserved ids.
+   */
+  | {
+      readonly type: "call_decided";
+      readonly decision: "allow" | "deny";
+      readonly ruleId: string;
+      /** Why the call was denied. `undefined` when it was allowed. */
+      readonly cause: DenialCause | undefined;
+      /** `undefined` when the policy could not be obtained. */
+      readonly policyHash: string | undefined;
+    }
+  /** A decided `tools/call` ended. `resultBytes`: size of the upstream's answer, when there was one. */
+  | {
+      readonly type: "call_completed";
+      readonly outcome: CallOutcome;
+      readonly resultBytes: number | undefined;
+    }
+  /**
+   * The result of a `tools/list` request went to the client without the
+   * tools the policy denies outright. `unchecked`: items left in the list
+   * because they have no name to ask the policy about.
+   */
+  | {
+      readonly type: "tools_list_filtered";
+      readonly hidden: number;
+      readonly shown: number;
+      readonly unchecked: number;
+      readonly policyHash: string;
+    }
+  /**
+   * The result of a `tools/list` request went to the client as the upstream
+   * wrote it, although the policy asks for denied tools to be hidden.
+   */
+  | {
+      readonly type: "tools_list_unfiltered";
+      readonly reason: Exclude<ToolsListRelayReason, "disabled">;
+      /** `undefined` when the policy could not be obtained. */
+      readonly policyHash: string | undefined;
+    }
   /** A message could not be written to the upstream. `answered`: the client got an error for it. */
   | { readonly type: "forward_failed"; readonly answered: boolean }
   /** The client stopped reading: its end of the output is closed or broken. */
@@ -122,6 +196,18 @@ export interface ProxyOptions {
   readonly output: Writable;
   /** Longest line accepted from the client. Longer ones are dropped without being buffered. */
   readonly maxMessageBytes: number;
+  /**
+   * Decides what happens to each `tools/call` request. There is no default:
+   * a proxy cannot be built that forwards tool calls nobody decided on.
+   */
+  readonly enforce: ToolCallEnforcer;
+  /**
+   * Decides what the client gets for each result of a `tools/list` request.
+   * Without it, every such result is relayed as the upstream wrote it.
+   * Nothing depends on it for protection: a tool it would have hidden is
+   * still decided by the enforcer when it is called.
+   */
+  readonly filterToolsList?: ToolsListFilter;
   /** Most requests that may be waiting for the upstream. Further ones are refused. */
   readonly maxPendingRequests?: number;
   /** Longest string id, in UTF-16 code units, a request may have. Longer ones are refused. */
@@ -183,16 +269,28 @@ function withoutTrailingWhitespace(line: Uint8Array): Uint8Array {
   return end === line.length ? line : line.subarray(0, end);
 }
 
+function isObject(value: unknown): value is JsonObject {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** How the upstream's answer to a forwarded `tools/call` counts. Only the envelope and `isError` are read. */
+function outcomeOf(response: Extract<Classification, { kind: "response" }>): CallOutcome {
+  if (response.outcome === "error") {
+    return "forwarded_rpc_error";
+  }
+  const result = response.message["result"];
+  return isObject(result) && Object.hasOwn(result, "isError") && result["isError"] === true
+    ? "forwarded_tool_error"
+    : "forwarded_ok";
+}
+
 /** The id named by a cancellation notification, when it names one. */
 function cancelledRequestId(message: JsonObject): RequestId | undefined {
   const params = message["params"];
-  if (typeof params !== "object" || params === null || Array.isArray(params)) {
+  if (!isObject(params) || !Object.hasOwn(params, "requestId")) {
     return undefined;
   }
-  if (!Object.hasOwn(params, "requestId")) {
-    return undefined;
-  }
-  const id = (params as JsonObject)["requestId"];
+  const id = params["requestId"];
   return isRequestId(id) ? id : undefined;
 }
 
@@ -201,8 +299,32 @@ function cancelledRequestId(message: JsonObject): RequestId | undefined {
  * over stdio, without taking part in the protocol.
  *
  * What is relayed is relayed as the original line, byte for byte, in the
- * order it arrived. The exceptions, in both directions, are the messages that
- * must not get through:
+ * order it arrived, with two exceptions. The first is a `tools/call` request.
+ * It is handed to the enforcer given in the options, and only what the
+ * enforcer returns happens to it:
+ *
+ * - `forward`: the line the enforcer produced is sent to the upstream in
+ *   place of the client's. It is the request as it was evaluated.
+ * - `deny`: the client is answered with a tool result that reports an error,
+ *   in the shape of the request's protocol era. Nothing reaches the upstream.
+ * - `malformed`: the client is answered with `-32602`. Nothing reaches the
+ *   upstream.
+ *
+ * An enforcer that throws, or that returns something else or a line longer
+ * than a message may be, denies the call. A line with a line feed in it is
+ * not written, and the client is told the request could not be forwarded.
+ * There is no path on which a `tools/call` request reaches the upstream
+ * without a `forward` from the enforcer.
+ *
+ * The second is the upstream's result of a `tools/list` request, when a
+ * filter is given in the options. The filter either leaves it alone, and the
+ * upstream's line is relayed, or produces the line the client gets in its
+ * place: the same response without the tools the policy denies outright. A
+ * filter that throws, or that returns something else, a line longer than a
+ * message may be or one with a line feed in it, leaves the upstream's line
+ * as it is. An error response to `tools/list` is never touched.
+ *
+ * Besides that, in both directions, some messages must not get through:
  *
  * - From the client: a line that is not JSON is answered with `-32700`; a
  *   batch or anything that is not a JSON-RPC message with `-32600`; a request
@@ -242,6 +364,9 @@ export class StdioProxy {
   readonly #reader: FrameReader;
   readonly #pending: PendingRequests;
   readonly #era = new EraTracker();
+  readonly #enforce: ToolCallEnforcer;
+  readonly #filterToolsList: ToolsListFilter | undefined;
+  readonly #maxMessageBytes: number;
   readonly #observer: ((event: ProxyEvent) => void) | undefined;
   readonly #clientGraceMs: number;
 
@@ -274,6 +399,15 @@ export class StdioProxy {
     this.#input = options.input;
     this.#output = options.output;
     this.#observer = options.onEvent;
+    if (typeof options.enforce !== "function") {
+      throw new TypeError("enforce must be a function");
+    }
+    this.#enforce = options.enforce;
+    if (options.filterToolsList !== undefined && typeof options.filterToolsList !== "function") {
+      throw new TypeError("filterToolsList must be a function");
+    }
+    this.#filterToolsList = options.filterToolsList;
+    this.#maxMessageBytes = options.maxMessageBytes;
     const clientGraceMs = options.clientGraceMs ?? DEFAULT_CLIENT_GRACE_MS;
     if (!Number.isSafeInteger(clientGraceMs) || clientGraceMs < 0) {
       throw new RangeError("clientGraceMs must be a non-negative integer");
@@ -401,6 +535,16 @@ export class StdioProxy {
         if (request.kind === "initialize") {
           this.#era.observeInitializeResponse(classification.message);
         }
+        if (request.kind === "tools_call") {
+          this.#report({
+            type: "call_completed",
+            outcome: outcomeOf(classification),
+            resultBytes: raw.length,
+          });
+        }
+        if (request.kind === "tools_list" && classification.outcome === "result") {
+          return this.#toolsListResult(raw, classification.message);
+        }
         return this.#relayToClient(raw);
       }
       case "batch":
@@ -410,6 +554,60 @@ export class StdioProxy {
         this.#dropped("upstream", "invalid_message", raw);
         return undefined;
     }
+  }
+
+  /**
+   * Sends the client the result of a `tools/list` request: the line the
+   * filter produced, or the upstream's own when the filter leaves it alone.
+   */
+  #toolsListResult(raw: Uint8Array, message: JsonObject): Promise<void> {
+    const filtering = this.#filterTools(message);
+    if (filtering === undefined) {
+      return this.#relayToClient(raw);
+    }
+    if (filtering.outcome === "relay") {
+      if (filtering.reason !== "disabled") {
+        this.#report({
+          type: "tools_list_unfiltered",
+          reason: filtering.reason,
+          policyHash: filtering.policyHash,
+        });
+      }
+      return this.#relayToClient(raw);
+    }
+    this.#report({
+      type: "tools_list_filtered",
+      hidden: filtering.hidden,
+      shown: filtering.shown,
+      unchecked: filtering.unchecked,
+      policyHash: filtering.policyHash,
+    });
+    return this.#relayToClient(filtering.line);
+  }
+
+  /** Asks the filter, when there is one. Whatever it does other than answering properly leaves the list alone. */
+  #filterTools(message: JsonObject): ToolsListFiltering | undefined {
+    if (this.#filterToolsList === undefined) {
+      return undefined;
+    }
+    try {
+      const filtering = this.#filterToolsList(message) as
+        Partial<ToolsListFiltering> | null | undefined;
+      if (
+        (filtering?.outcome === "relay" && typeof filtering.reason === "string") ||
+        (filtering?.outcome === "replace" &&
+          filtering.line instanceof Uint8Array &&
+          // What is written is held to the limit of what is read, whoever produced it.
+          filtering.line.length <= this.#maxMessageBytes &&
+          // One line is one message: a line feed would make the client read two.
+          !filtering.line.includes(LF))
+      ) {
+        return filtering as ToolsListFiltering;
+      }
+    } catch {
+      // Reported below, like an answer that makes no sense.
+    }
+    return { outcome: "relay", reason: "failure", policyHash: undefined };
   }
 
   #relayToClient(raw: Uint8Array): Promise<void> {
@@ -575,13 +773,31 @@ export class StdioProxy {
 
   async #messageFromClient(raw: Uint8Array, value: unknown): Promise<void> {
     const classification = classify(value);
+    if (classification.kind === "batch") {
+      await this.#refuse(null, "batch", INVALID_REQUEST);
+      return;
+    }
+    if (classification.kind === "invalid") {
+      await this.#refuse(null, "invalid_message", INVALID_REQUEST);
+      return;
+    }
+    // What a message is was decided from the last value of each exact key. A line that another
+    // reader could take for something else is not relayed, whatever it is to the gateway.
+    const problem = envelopeProblem(raw, classification.message);
+    if (problem !== undefined) {
+      if (classification.kind === "request") {
+        // With the id written twice, nobody can say which request is being answered.
+        await this.#refuse(
+          problem === "repeated_key" ? null : classification.id,
+          problem,
+          INVALID_REQUEST,
+        );
+      } else {
+        this.#dropped("client", problem, raw);
+      }
+      return;
+    }
     switch (classification.kind) {
-      case "batch":
-        await this.#refuse(null, "batch", INVALID_REQUEST);
-        return;
-      case "invalid":
-        await this.#refuse(null, "invalid_message", INVALID_REQUEST);
-        return;
       case "request":
         await this.#requestFromClient(raw, classification);
         return;
@@ -623,13 +839,20 @@ export class StdioProxy {
       kind = "tools_call";
     } else if (method === INITIALIZE_METHOD) {
       kind = "initialize";
+    } else if (method === TOOLS_LIST_METHOD) {
+      kind = "tools_list";
     }
     switch (this.#pending.track(id, kind)) {
-      case "tracked":
-        // Only a request that is forwarded says anything about the connection.
-        this.#observeEra(request);
-        await this.#forward(raw, id);
+      case "tracked": {
+        // Only a request that is forwarded or answered says anything about the connection.
+        const era = this.#observeEra(request);
+        if (toolsCall === "exact") {
+          await this.#toolsCall(request, era);
+        } else {
+          await this.#forward(raw, id);
+        }
         return;
+      }
       case "duplicate":
         await this.#refuse(id, "duplicate_id", INVALID_REQUEST);
         return;
@@ -642,8 +865,70 @@ export class StdioProxy {
     }
   }
 
-  /** Follows the protocol era of the connection. It decides nothing about what is relayed. */
-  #observeEra(request: ClientRequest): void {
+  /**
+   * Does to a `tools/call` request what the enforcer says, and nothing else.
+   * The request is already tracked: it stays so only when it is forwarded.
+   */
+  async #toolsCall(request: ClientRequest, era: Era): Promise<void> {
+    const { id } = request;
+    const verdict = this.#decide(request.message);
+    if (verdict.outcome === "malformed") {
+      this.#pending.settle(id);
+      await this.#refuse(id, "malformed_tools_call", INVALID_PARAMS);
+      return;
+    }
+    if (verdict.outcome === "forward") {
+      this.#report({
+        type: "call_decided",
+        decision: "allow",
+        ruleId: verdict.ruleId,
+        cause: undefined,
+        policyHash: verdict.policyHash,
+      });
+      await this.#forward(verdict.line, id);
+      return;
+    }
+    this.#pending.settle(id);
+    this.#report({
+      type: "call_decided",
+      decision: "deny",
+      ruleId: verdict.ruleId,
+      cause: verdict.cause,
+      policyHash: verdict.policyHash,
+    });
+    this.#report({ type: "call_completed", outcome: "not_forwarded", resultBytes: undefined });
+    const response = toolErrorResponse(id, era, verdict.text);
+    await this.#writeToClient(() => this.#writer.write(response));
+  }
+
+  /** Asks the enforcer. Whatever it does other than answering properly denies the call. */
+  #decide(message: JsonObject): Enforcement {
+    try {
+      const verdict = this.#enforce(message) as Partial<Enforcement> | null | undefined;
+      if (
+        (verdict?.outcome === "forward" &&
+          verdict.line instanceof Uint8Array &&
+          // What is written is held to the limit of what is read, whoever produced it.
+          verdict.line.length <= this.#maxMessageBytes) ||
+        (verdict?.outcome === "deny" && typeof verdict.text === "string") ||
+        verdict?.outcome === "malformed"
+      ) {
+        return verdict as Enforcement;
+      }
+    } catch {
+      // Denied below, like an answer that makes no sense.
+    }
+    return {
+      outcome: "deny",
+      text: ERROR_DENIAL_TEXT,
+      ruleId: ERROR_RULE_ID,
+      cause: "failure",
+      policyHash: undefined,
+    };
+  }
+
+  /** Follows the protocol era of the connection and tells which one this request is in. */
+  #observeEra(request: ClientRequest): Era {
     const before = this.#era.connection.era;
     const context = this.#era.observeRequest(request.method, request.message);
     const after = this.#era.connection.era;
@@ -654,6 +939,7 @@ export class StdioProxy {
       this.#eraAssumptionReported = true;
       this.#report({ type: "era_assumed", era: "legacy" });
     }
+    return context.era;
   }
 
   async #refuse(id: RequestId | null, reason: RefusalReason, error: GatewayError): Promise<void> {
@@ -661,7 +947,7 @@ export class StdioProxy {
     await this.#reply(id, error);
   }
 
-  /** Writes the original line to the upstream. `id` is set when the line is a tracked request. */
+  /** Writes a line to the upstream. `id` is set when the line is a tracked request. */
   async #forward(raw: Uint8Array, id: RequestId | undefined): Promise<void> {
     try {
       await this.#upstream?.sendRaw(withoutTrailingWhitespace(raw));

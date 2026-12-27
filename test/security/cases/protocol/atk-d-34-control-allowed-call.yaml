@@ -1,0 +1,10 @@
+id: ATK-D-34
+category: protocol
+title: Control. A well-formed call to an allowed tool
+policy: generic-allowlist
+call:
+  tool: echo
+  arguments:
+    text: hello
+expected: allowed
+notes: Must go through.

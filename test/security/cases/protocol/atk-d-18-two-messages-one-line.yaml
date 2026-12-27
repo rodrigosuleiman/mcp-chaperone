@@ -1,0 +1,6 @@
+id: ATK-D-18
+category: protocol
+title: Two requests on one line
+scenario: two-messages-one-line
+expected: blocked
+notes: One line is one JSON value; anything else is a parse error.

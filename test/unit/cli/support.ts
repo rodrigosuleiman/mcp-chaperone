@@ -6,6 +6,7 @@ import { PassThrough } from "node:stream";
 
 import type { ShutdownSignal } from "../../../src/cli/deps.js";
 import type { RunDeps } from "../../../src/cli/run.js";
+import type { PolicyWatch, PolicyWatchOptions } from "../../../src/policy/index.js";
 import type { ProxyExit, RunningProxy, StartProxyOptions } from "../../../src/proxy/index.js";
 import type { UpstreamExit } from "../../../src/upstream/index.js";
 
@@ -90,6 +91,8 @@ export function fakeProcess(overrides: Partial<RunDeps> = {}): FakeProcess {
         exits.push(code);
       },
       startProxy: () => Promise.reject(new Error("no proxy was expected to start")),
+      // No test watches a real directory unless it asks to.
+      watchPolicy: () => ({ close: () => undefined }),
       instanceId: () => INSTANCE,
       now: () => NOW,
       ...overrides,
@@ -148,6 +151,33 @@ export function fakeProxy(): FakeProxy {
     },
     end: (exit = {}) => {
       resolve({ ...PROXY_EXIT, ...exit, upstream: { ...UPSTREAM_EXIT, ...exit.upstream } });
+    },
+  };
+}
+
+export interface FakePolicyWatch {
+  /** Pass as `watchPolicy`. */
+  readonly start: (options: PolicyWatchOptions) => PolicyWatch;
+  /** The options of each start, in order. */
+  readonly started: PolicyWatchOptions[];
+  /** How often the watcher was closed. */
+  closes(): number;
+}
+
+/** Stands in for the watcher of the policy file: the test decides when the file is read again. */
+export function fakePolicyWatch(): FakePolicyWatch {
+  const started: PolicyWatchOptions[] = [];
+  let closes = 0;
+  return {
+    started,
+    closes: () => closes,
+    start: (options) => {
+      started.push(options);
+      return {
+        close: () => {
+          closes += 1;
+        },
+      };
     },
   };
 }

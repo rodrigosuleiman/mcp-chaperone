@@ -1,0 +1,6 @@
+id: ATK-D-13
+category: protocol
+title: Tool name of 1 MiB
+scenario: name-of-one-mib
+expected: blocked
+notes: A tool name above the configured length is refused before the policy is asked.

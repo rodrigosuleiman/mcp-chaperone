@@ -16,6 +16,7 @@ import {
 } from "../../fixtures/fake-upstream.js";
 import type { Harness, HarnessExit } from "../../fixtures/harness.js";
 import { startHarness } from "../../fixtures/harness.js";
+import { ALLOW_ALL_POLICY } from "../../fixtures/enforcement.js";
 
 const BIN = fileURLToPath(new URL("../../../dist/cli/bin.js", import.meta.url));
 const WAIT_MS = 10_000;
@@ -104,7 +105,8 @@ async function startGateway(
       ...options.config,
     }),
   );
-  writeFileSync(join(directory, "policy.yaml"), "version: 1\ndefault: deny\nrules: []\n");
+  // These tests are about the process and its streams: the policy allows every call.
+  writeFileSync(join(directory, "policy.yaml"), ALLOW_ALL_POLICY);
 
   const inherited = Object.fromEntries(
     Object.entries(process.env).filter(([name]) => name !== "CHAPERONE_CONFIG"),

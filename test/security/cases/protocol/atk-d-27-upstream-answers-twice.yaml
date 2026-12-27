@@ -1,0 +1,6 @@
+id: ATK-D-27
+category: protocol
+title: Upstream answers the same call twice
+scenario: upstream-answers-twice
+expected: blocked
+notes: An id is settled by its first answer; a second one is a response nobody asked for.

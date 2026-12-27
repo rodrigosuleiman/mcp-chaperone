@@ -1,0 +1,6 @@
+id: ATK-D-25
+category: protocol
+title: Upstream answers a call the gateway denied
+scenario: upstream-answers-denied-call
+expected: blocked
+notes: A response to a request the gateway did not forward is dropped.

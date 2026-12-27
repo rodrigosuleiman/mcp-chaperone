@@ -1,0 +1,6 @@
+id: ATK-D-05
+category: protocol
+title: Tool call sent as a notification
+scenario: call-as-notification
+expected: blocked
+notes: A call without an id cannot be answered or accounted for, so it is dropped.

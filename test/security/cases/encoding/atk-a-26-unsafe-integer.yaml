@@ -1,0 +1,6 @@
+id: ATK-A-26
+category: encoding
+title: Integer above 2^53 next to the only value the policy allows
+scenario: unsafe-integer
+expected: blocked
+notes: "The number is rounded when it is read, and the upstream receives the rounded value the policy evaluated. The argument changes, which the documentation says; the upstream sees nothing the policy did not."

@@ -1,0 +1,10 @@
+id: ATK-A-17
+category: encoding
+title: Argument name in another case
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    SQL: "SELECT 1"
+expected: blocked
+notes: Argument names are compared exactly, so the call has no statement the policy can allow.

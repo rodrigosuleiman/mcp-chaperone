@@ -46,7 +46,16 @@ export interface GatewayOptions {
   readonly script: FakeUpstreamScript;
   /** `limits.max_message_bytes`. Default: the gateway's own default. */
   readonly maxMessageBytes?: number;
+  /**
+   * The text of the policy file. Default: a policy that lets every call
+   * through, for scenarios that attack the process and its streams.
+   */
+  readonly policy?: string;
 }
+
+/** Lets every call through. `policy lint` warns about such a policy, as it should. */
+export const ALLOW_EVERYTHING_POLICY =
+  'version: 1\ndefault: deny\nrules:\n  - id: everything\n    tool: "*"\n    action: allow\n';
 
 export interface Gateway {
   /** Process id of the upstream the gateway started. */
@@ -210,7 +219,7 @@ export async function startGateway(options: GatewayOptions): Promise<Gateway> {
         : { limits: { max_message_bytes: options.maxMessageBytes } }),
     }),
   );
-  writeFileSync(join(options.directory, "policy.yaml"), "version: 1\ndefault: deny\nrules: []\n");
+  writeFileSync(join(options.directory, "policy.yaml"), options.policy ?? ALLOW_EVERYTHING_POLICY);
 
   const stdin = new PassThrough();
   const stdout = new PassThrough();

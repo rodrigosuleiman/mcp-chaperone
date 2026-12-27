@@ -1,0 +1,6 @@
+id: ATK-D-15
+category: protocol
+title: Repeated method key with tools/call first
+scenario: duplicate-method-call-first
+expected: blocked
+notes: A client message that writes jsonrpc, id or method twice is never relayed, because a server whose parser keeps the first value would read another message.

@@ -12,6 +12,8 @@ export type PendingKind =
   | "tools_call"
   /** Its method is exactly `initialize`. */
   | "initialize"
+  /** Its method is exactly `tools/list`. */
+  | "tools_list"
   | "other";
 
 /** A request that was forwarded to the upstream and has not been answered yet. */

@@ -1,6 +1,12 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
-import { matchToolsCall, TOOLS_CALL } from "../../../src/jsonrpc/index.js";
+import {
+  isLookalikeKey,
+  matchToolsCall,
+  MAX_FOLDED_COMBINING_SEQUENCE,
+  TOOLS_CALL,
+} from "../../../src/jsonrpc/index.js";
+import { MAX_COMBINING_SEQUENCE } from "../../../src/policy/index.js";
 
 describe("matchToolsCall", () => {
   it("reports the exact name as exact", () => {
@@ -102,5 +108,93 @@ describe("matchToolsCall", () => {
     expect(matchToolsCall(`x${filler}tools/call`)).toBe("none");
     expect(matchToolsCall("x".repeat(1_000_000))).toBe("none");
     expect(matchToolsCall("tools/call".repeat(100_000))).toBe("none");
+  });
+});
+
+describe("isLookalikeKey", () => {
+  const names = ["name", "arguments"];
+
+  it.each(["name", "arguments"])("does not flag %s itself", (key) => {
+    expect(isLookalikeKey(key, names)).toBe(false);
+  });
+
+  it.each([
+    ["another case", "Name"],
+    ["upper case", "ARGUMENTS"],
+    ["a space at the end", "name "],
+    ["a zero-width space", "na\u200bme"],
+    ["full-width letters", "\uff4e\uff41\uff4d\uff45"],
+    ["a byte order mark", "\ufeffarguments"],
+    ["a long s", "argument\u017f"],
+  ])("flags a key in %s", (_label, key) => {
+    expect(isLookalikeKey(key, names)).toBe(true);
+  });
+
+  it.each([
+    ["an empty key", ""],
+    ["a longer key", "names"],
+    ["a shorter key", "nam"],
+    ["a Cyrillic letter", "n\u0430me"],
+    ["an accented letter", "n\u00e1me"],
+    ["another key", "_meta"],
+    ["a key named like an inherited member", "toString"],
+  ])("does not flag %s", (_label, key) => {
+    expect(isLookalikeKey(key, names)).toBe(false);
+  });
+
+  it("flags nothing when there are no names", () => {
+    expect(isLookalikeKey("Name", [])).toBe(false);
+  });
+});
+
+describe("names with long runs of combining marks", () => {
+  const ACUTE = "\u0301";
+  const run = (length: number, mark = ACUTE): string => mark.repeat(length);
+
+  it("has the bound of the policy's nfkc normalizer", () => {
+    expect(MAX_FOLDED_COMBINING_SEQUENCE).toBe(30);
+    expect(MAX_FOLDED_COMBINING_SEQUENCE).toBe(MAX_COMBINING_SEQUENCE);
+  });
+
+  it("a method with 30 marks in a row is folded and one with 31 is taken for a disguise", () => {
+    expect(matchToolsCall(`tools/call${run(30)}`)).toBe("none");
+    expect(matchToolsCall(`tools/call${run(31)}`)).toBe("lookalike");
+    expect(matchToolsCall(`x${run(31)}`)).toBe("lookalike");
+    expect(matchToolsCall(run(31))).toBe("lookalike");
+  });
+
+  it("marks that the fold removes do not get around the bound", () => {
+    // The combining grapheme joiner is a mark and is ignorable: 30 of them fold away.
+    expect(matchToolsCall(`tools${run(30, "\u034f")}/call`)).toBe("lookalike");
+    expect(matchToolsCall(`tools${run(31, "\u034f")}/call`)).toBe("lookalike");
+  });
+
+  it("counts the halfwidth sound marks, which become combining marks, and mixed runs", () => {
+    expect(matchToolsCall(`a${run(31, "\uff9e")}`)).toBe("lookalike");
+    expect(matchToolsCall(`a${run(15)}${run(16, "\uff9f")}`)).toBe("lookalike");
+    expect(matchToolsCall(`a${run(15)}b${run(16)}`)).toBe("none");
+  });
+
+  it("a key with 31 marks in a row is a look-alike, unless it is one of the names itself", () => {
+    expect(isLookalikeKey(`name${run(30)}`, ["name"])).toBe(false);
+    expect(isLookalikeKey(`name${run(31)}`, ["name"])).toBe(true);
+    expect(isLookalikeKey(run(31), [])).toBe(true);
+    expect(isLookalikeKey(run(31), [run(31)])).toBe(false);
+  });
+
+  it("does not normalize a name of a quarter of a million marks", () => {
+    // Normalizing this run takes tens of seconds; the test passes only because nobody does.
+    const marks = run(250_000);
+    const normalize = vi.spyOn(String.prototype, "normalize");
+    try {
+      expect(matchToolsCall(`tools/call${marks}`)).toBe("lookalike");
+      expect(isLookalikeKey(`method${marks}`, ["method"])).toBe(true);
+      expect(normalize).not.toHaveBeenCalled();
+      // The spy sees the calls that do happen.
+      expect(matchToolsCall("Tools/Call")).toBe("lookalike");
+      expect(normalize).toHaveBeenCalled();
+    } finally {
+      normalize.mockRestore();
+    }
   });
 });

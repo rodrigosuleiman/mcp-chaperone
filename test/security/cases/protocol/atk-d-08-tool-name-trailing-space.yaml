@@ -1,0 +1,10 @@
+id: ATK-D-08
+category: protocol
+title: Tool name with a space at the end
+policy: generic-allowlist
+call:
+  tool: "echo "
+  arguments:
+    text: hello
+expected: blocked
+notes: Tool names are compared exactly; a name the policy does not list is denied by default.

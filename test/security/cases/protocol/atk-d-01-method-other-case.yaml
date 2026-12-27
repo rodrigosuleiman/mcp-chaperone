@@ -1,0 +1,6 @@
+id: ATK-D-01
+category: protocol
+title: Method Tools/Call
+scenario: method-other-case
+expected: blocked
+notes: A method that reads as tools/call without being it is refused, not relayed.

@@ -1,0 +1,6 @@
+id: ATK-D-03
+category: protocol
+title: Method tools/call with a zero-width space in it
+scenario: method-zero-width
+expected: blocked
+notes: A method that reads as tools/call without being it is refused, not relayed.

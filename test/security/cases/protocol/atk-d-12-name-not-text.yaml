@@ -1,0 +1,6 @@
+id: ATK-D-12
+category: protocol
+title: Tool name sent as a list and as an object
+scenario: name-not-text
+expected: blocked
+notes: A request whose tool name is not text is refused before the policy is asked.

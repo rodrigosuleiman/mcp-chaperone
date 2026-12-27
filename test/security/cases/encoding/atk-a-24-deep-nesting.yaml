@@ -1,0 +1,6 @@
+id: ATK-A-24
+category: encoding
+title: Statement wrapped in 1,000 levels of objects
+scenario: deep-nesting
+expected: blocked
+notes: A condition on text is false for an object, however deep the text is.

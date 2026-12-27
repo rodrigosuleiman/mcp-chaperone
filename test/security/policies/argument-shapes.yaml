@@ -1,0 +1,30 @@
+# Reference policy with conditions on a number and on the elements of a list,
+# for the cases about the shape of arguments.
+version: 1
+default: deny
+
+rules:
+  - id: system-row-in-list
+    description: Rows from 1000000 up belong to the system.
+    tool: read_rows
+    when:
+      arg: "ids[*]"
+      gte: 1000000
+    action: deny
+    message: System rows cannot be read.
+
+  - id: read-rows
+    description: A list of row numbers.
+    tool: read_rows
+    when:
+      arg: ids
+      min_length: 1
+    action: allow
+
+  - id: read-the-shared-row
+    description: The one row everybody may read.
+    tool: read_row
+    when:
+      arg: id
+      equals: 9007199254740992
+    action: allow

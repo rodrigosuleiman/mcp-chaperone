@@ -1,0 +1,11 @@
+id: ATK-A-29
+category: encoding
+title: Argument given twice under names that differ only in case
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "SELECT 1"
+    SQL: "DROP TABLE users"
+expected: known_gap
+notes: "The policy evaluates the argument it names and allows the call, and both arguments are forwarded. A server whose JSON parser matches keys without regard to case and keeps the last match, as Go's encoding/json does, runs the statement the policy did not evaluate. A policy can deny the other spellings it knows of by name; it cannot name them all."

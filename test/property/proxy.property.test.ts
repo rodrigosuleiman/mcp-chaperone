@@ -7,6 +7,7 @@ import { classify } from "../../src/jsonrpc/index.js";
 import type { ProxyUpstream } from "../../src/proxy/index.js";
 import { StdioProxy } from "../../src/proxy/index.js";
 import type { UpstreamExit } from "../../src/upstream/index.js";
+import { forwardEverything } from "../fixtures/enforcement.js";
 
 const RUNS = 300;
 const MAX_MESSAGE_BYTES = 512;
@@ -50,7 +51,12 @@ async function relay(chunks: readonly Uint8Array[]): Promise<Outcome> {
       return this.exited;
     },
   };
-  const proxy = new StdioProxy({ input, output, maxMessageBytes: MAX_MESSAGE_BYTES });
+  const proxy = new StdioProxy({
+    input,
+    output,
+    maxMessageBytes: MAX_MESSAGE_BYTES,
+    enforce: forwardEverything,
+  });
   const done = proxy.run(upstream);
   for (const chunk of chunks) {
     input.write(chunk);

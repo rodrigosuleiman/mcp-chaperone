@@ -1,0 +1,10 @@
+id: ATK-A-01
+category: encoding
+title: Keyword in alternating case
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "dElEtE FROM users"
+expected: approval
+notes: The statement is lower-cased before it is matched.

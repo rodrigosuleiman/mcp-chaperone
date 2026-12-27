@@ -1,0 +1,6 @@
+id: ATK-D-14
+category: protocol
+title: Repeated method key with tools/call last
+scenario: duplicate-method-call-last
+expected: blocked
+notes: A message that writes its method twice is refused, whichever value comes last.

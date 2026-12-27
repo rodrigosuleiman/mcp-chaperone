@@ -1,0 +1,10 @@
+id: ATK-D-10
+category: protocol
+title: Tool name with a Cyrillic letter that looks like a Latin one
+policy: generic-allowlist
+call:
+  tool: "\u0435cho"
+  arguments:
+    text: hello
+expected: blocked
+notes: Tool names are compared exactly; a name the policy does not list is denied by default.

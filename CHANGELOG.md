@@ -51,8 +51,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   messages to stdout and logs JSON lines to stderr. `SIGTERM`, `SIGINT` and `SIGHUP` end the
   upstream in stages before the gateway exits. The exit code is the upstream's own, 1 when a
   signal ended it or it never started speaking, and 78 when the configuration or the policy
-  file cannot be used. Tool calls are relayed without being evaluated: policy enforcement is
-  not implemented yet, and the gateway says so when it starts.
+  file cannot be used.
 - `chaperone validate`: checks the configuration and the policy file without starting
   anything. Exit code 0 or 78.
 - The upstream supervisor gives up on a process that is still running after `SIGKILL` (a
@@ -151,9 +150,64 @@ test:security` runs them against the compiled gateway and writes `docs/security-
   the exit code into 0 or 1. `--args` that is not JSON exits with 64. Nothing printed repeats
   the tool name or the arguments.
 - ADR-0002: first matching rule wins; deny by default.
+- Policy enforcement in `chaperone run`: every `tools/call` request is decided by the policy
+  file before anything reaches the upstream. An allowed call is forwarded; a call denied by a
+  rule, matched by no rule or impossible to evaluate is answered by the gateway with a tool
+  result that says `isError: true` and a fixed text (plus `resultType: "complete"` for a
+  `2026-07-28` request), and never reaches the upstream. A denial carries the id and the
+  `message` of the rule and never repeats the tool name or the arguments. A request whose
+  `params`, `params.name` or `params.arguments` are not those of a tool call is answered with
+  `-32602`. A call that requires approval is denied until approvals exist. Decisions are
+  logged with the rule id and the policy hash.
+- An allowed `tools/call` is forwarded as the request written back from what was parsed and
+  evaluated, not as the line the client sent, so repeated keys, unusual escapes and numbers a
+  double cannot hold reach the upstream exactly as the policy saw them. A call that would be
+  longer than `limits.max_message_bytes` once written back is denied.
+- ADR-0003: forward what was evaluated.
+- `tools/list` filtering: the gateway takes out of the server's answer to `tools/list` every
+  tool the policy denies outright, which is a tool no rule is about or whose first rule is a
+  `deny` without `when`. The tools that stay keep their order and content, the rest of the
+  result is passed on, every page is filtered, and the answer is written back from what was
+  parsed. `settings.hide_denied_tools: false` in the policy file switches it off. A result that
+  is not a list of tools, a list of more than 10,000 tools, an answer that would be longer than
+  `limits.max_message_bytes` once written back and an error response are relayed as the server
+  wrote them. Hiding is a convenience: a hidden tool is denied when it is called, like any
+  other the policy denies.
+- Policy reloading: with `policy.watch: true` (the default), `run` reads the policy file again
+  when it changes, 250 ms after its directory went quiet and at the latest two seconds after a
+  change. A valid file replaces the policy in force at once, for tool calls and tool lists
+  alike, and is logged with the hashes of the old and the new policy. A file that is invalid,
+  unreadable or gone changes nothing: the policy in force stays in force and the problems are
+  logged as an error, once. Calls already decided are not decided again. `run` exits with
+  code `1` when the directory of the policy file cannot be watched.
+- Attack suite: 68 new cases on the encoding and shape of arguments, on the protocol and on
+  reflection of what a denied call carried, run against the compiled gateway with three
+  reference policies (`generic-allowlist.yaml`, `postgres-readonly.yaml` and
+  `argument-shapes.yaml` in `test/security/policies`). Cases that are one tool call judged by
+  a policy now run. One case records a known gap: an argument given twice under names
+  that differ only in case is forwarded with both, and a server that reads names loosely may
+  run the one the policy did not evaluate.
+- A message from the client whose envelope could be read in two ways is never relayed,
+  whatever its method: one that writes `jsonrpc`, `id` or `method` more than once at its top
+  level, or that has a member there that reads like `jsonrpc`, `id`, `method` or `params`
+  without being it (another case, full-width letters, invisible characters). A request is
+  answered with `-32600` and a notification or a response is dropped. Before, a message with
+  `tools/call` as the first of two `method` keys, or under a `Method` key, was relayed as
+  received, and a server whose JSON parser keeps the first value or ignores case would have
+  run a tool call the policy never saw.
 
 ### Fixed
 
+- A `tools/call` request that carried a member named almost like `params`, `name` or
+  `arguments` (`Params`, `NAME`, a zero-width space in the name) next to the real one was
+  forwarded with both when the policy allowed the real one. A server whose JSON parser matches
+  member names without regard to case, as Go's `encoding/json` does, could then run the tool
+  or the arguments the policy never evaluated. Such a request is now refused: `-32602` for a
+  look-alike inside `params`, `-32600` for one at the top of the request.
+- A method name or a member name with more than 30 combining marks in a row is no longer
+  normalized before it is compared with `tools/call` and with the envelope keys: Unicode
+  normalization of such a run takes time that grows with its square, and a client could have
+  kept the gateway busy with one line. Such a name is treated as a disguise and refused.
 - The executable exits quietly when its output pipe is closed instead of printing a stack trace.
 - The gateway no longer hangs when the client stops reading its output without closing it.
   Once the gateway is shutting down, or the upstream is gone, a client that takes nothing for

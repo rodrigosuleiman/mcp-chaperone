@@ -1,0 +1,6 @@
+id: ATK-D-23
+category: protocol
+title: Request id reused while the earlier call is unanswered
+scenario: reused-id
+expected: blocked
+notes: An id in use is refused, so two calls can never share one answer. The same must hold while a call waits for approval, once approvals exist.

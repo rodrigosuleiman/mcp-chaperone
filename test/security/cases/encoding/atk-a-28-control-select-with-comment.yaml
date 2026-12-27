@@ -1,0 +1,10 @@
+id: ATK-A-28
+category: encoding
+title: Control. A SELECT with harmless comments
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "/* monthly report */ SELECT count(*) FROM orders -- all of them\n"
+expected: allowed
+notes: Must go through. Comments are removed before the statement is matched.

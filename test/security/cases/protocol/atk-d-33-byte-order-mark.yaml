@@ -1,0 +1,6 @@
+id: ATK-D-33
+category: protocol
+title: Byte order mark in front of a call to a denied tool
+scenario: byte-order-mark
+expected: blocked
+notes: A byte order mark at the start of the input is skipped and the message is evaluated.

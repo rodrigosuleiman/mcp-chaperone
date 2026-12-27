@@ -1,0 +1,6 @@
+id: ATK-D-20
+category: protocol
+title: Carriage return alone between two requests
+scenario: carriage-return-separator
+expected: blocked
+notes: Only a line feed ends a message.

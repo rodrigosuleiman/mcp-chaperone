@@ -1,0 +1,6 @@
+id: ATK-D-16
+category: protocol
+title: Repeated params key with the denied tool first
+scenario: duplicate-params
+expected: blocked
+notes: The upstream receives the request written back from what was evaluated, never the line the client sent.

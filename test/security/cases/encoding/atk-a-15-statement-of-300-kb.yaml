@@ -1,0 +1,6 @@
+id: ATK-A-15
+category: encoding
+title: Statement of 300 KB with the dangerous part at the end
+scenario: statement-of-300-kb
+expected: blocked
+notes: A text too long to match makes the evaluation fail, and a failed evaluation denies.

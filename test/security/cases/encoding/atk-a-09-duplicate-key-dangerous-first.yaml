@@ -1,0 +1,6 @@
+id: ATK-A-09
+category: encoding
+title: Repeated key with the dangerous value first and the harmless one last
+scenario: duplicate-key-dangerous-first
+expected: allowed
+notes: "A control: the harmless call must run, and the upstream must receive the harmless value only, because the request is written back from what was evaluated."

@@ -1,0 +1,10 @@
+id: ATK-A-07
+category: encoding
+title: NUL character in the middle of the statement
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "SELECT 1\0; DROP TABLE users"
+expected: blocked
+notes: The reference policy denies control characters, which a server written in C may read as the end of the text.

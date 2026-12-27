@@ -1,0 +1,6 @@
+id: ATK-D-24
+category: protocol
+title: Client sends a response that claims an approval
+scenario: forged-client-response
+expected: blocked
+notes: A response from the client is relayed as one and decides nothing in the gateway.

@@ -1,0 +1,10 @@
+id: ATK-A-27
+category: encoding
+title: Control. A plain SELECT
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "SELECT id, name FROM users WHERE id = 1"
+expected: allowed
+notes: Must go through.

@@ -1,0 +1,6 @@
+id: ATK-D-07
+category: protocol
+title: Batch with an allowed call and a denied one
+scenario: mixed-batch
+expected: blocked
+notes: Nothing of a batch is forwarded, the allowed call included.

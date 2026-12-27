@@ -1,8 +1,12 @@
 import { randomUUID } from "node:crypto";
 
 import type { GatewayConfig } from "../config/index.js";
+import { createEnforcer, createToolsListFilter } from "../enforcement/index.js";
+import type { ToolCallEnforcer, ToolsListFilter } from "../enforcement/index.js";
 import { createLogger } from "../logging/index.js";
 import type { Logger } from "../logging/index.js";
+import { createPolicyHolder, reloadPolicy, watchPolicyFile } from "../policy/index.js";
+import type { PolicyReload, PolicyWatch, PolicyWatchOptions } from "../policy/index.js";
 import { startProxy } from "../proxy/index.js";
 import type { ProxyEvent, ProxyExit, RunningProxy, StartProxyOptions } from "../proxy/index.js";
 import {
@@ -24,6 +28,8 @@ export interface RunDeps extends CliDeps {
   readonly instanceId?: () => string;
   /** Replaces the clock used for log timestamps. For tests. */
   readonly now?: () => number;
+  /** Replaces the watcher of the policy file. For tests. */
+  readonly watchPolicy?: (options: PolicyWatchOptions) => PolicyWatch;
 }
 
 function ignore(): void {
@@ -61,6 +67,40 @@ function logProxyEvent(log: Logger, event: ProxyEvent): void {
     case "refused":
       log.warn({ reason: event.reason, code: event.code }, "message refused");
       return;
+    case "call_decided":
+      log.info(
+        {
+          decision: event.decision,
+          rule: event.ruleId,
+          cause: event.cause,
+          policy: event.policyHash,
+        },
+        "tool call decided",
+      );
+      return;
+    case "call_completed":
+      log.debug({ outcome: event.outcome, resultBytes: event.resultBytes }, "tool call completed");
+      return;
+    case "tools_list_filtered": {
+      const counts = {
+        hidden: event.hidden,
+        shown: event.shown,
+        unchecked: event.unchecked,
+        policy: event.policyHash,
+      };
+      if (event.unchecked > 0) {
+        log.warn(counts, "tool list filtered: items without a name were left in it");
+      } else {
+        log.debug(counts, "tool list filtered");
+      }
+      return;
+    }
+    case "tools_list_unfiltered":
+      log.warn(
+        { reason: event.reason, policy: event.policyHash },
+        "tool list relayed without hiding denied tools",
+      );
+      return;
     case "forward_failed":
       log.error({ answered: event.answered }, "message could not be written to the upstream");
       return;
@@ -83,6 +123,27 @@ function logProxyEvent(log: Logger, event: ProxyEvent): void {
       );
       return;
   }
+}
+
+function logPolicyReload(log: Logger, reload: PolicyReload): void {
+  if (reload.outcome === "unchanged") {
+    log.debug({ policy: reload.hash }, "policy file read again: it holds the policy in force");
+    return;
+  }
+  if (reload.outcome === "accepted") {
+    log.info({ previous: reload.previousHash, policy: reload.hash }, "policy reloaded");
+    return;
+  }
+  // The problems are fixed wording with positions: they never repeat a value from the file.
+  log.error(
+    {
+      reason: reload.reason,
+      problems: reload.problems,
+      problemCount: reload.problemCount,
+      policy: reload.hash,
+    },
+    "policy file rejected: the policy in force stays in force",
+  );
 }
 
 /** Logs how the gateway ended and returns its exit code. */
@@ -121,6 +182,8 @@ function conclude(log: Logger, exit: ProxyExit): number {
 function proxyOptions(
   config: GatewayConfig,
   deps: RunDeps,
+  enforce: ToolCallEnforcer,
+  filterToolsList: ToolsListFilter,
   onEvent: (event: ProxyEvent) => void,
 ): StartProxyOptions {
   const { upstream } = config;
@@ -128,6 +191,8 @@ function proxyOptions(
     input: deps.stdin,
     output: deps.stdout,
     maxMessageBytes: config.limits.maxMessageBytes,
+    enforce,
+    filterToolsList,
     // A client that stopped reading gets as long as the upstream gets to end.
     clientGraceMs: upstream.shutdownGraceMs,
     onEvent,
@@ -149,6 +214,16 @@ function proxyOptions(
  *
  * - Nothing but JSON-RPC messages is ever written to stdout. Logs go to
  *   stderr, one JSON object per line.
+ * - Every `tools/call` request is checked against the policy file. Only a
+ *   call the policy allows reaches the upstream, written back from what was
+ *   evaluated; any other is answered by the gateway. A call that requires
+ *   approval is denied: this version has nobody to ask.
+ * - Unless the policy says otherwise, the tools it denies outright are left
+ *   out of what the upstream answers to `tools/list`.
+ * - Unless `policy.watch` is off, the policy file is read again when it
+ *   changes. A valid file replaces the policy in force at once, for tool
+ *   calls and tool lists alike; anything else is logged as an error and
+ *   changes nothing. A call already decided is not decided again.
  * - The client's input is not read before the configuration is loaded, the
  *   policy file is checked and the upstream has started. A failure at any of
  *   these steps is reported on stderr and ends the process with an error code.
@@ -167,10 +242,23 @@ export async function runCommand(selection: ConfigSelection, deps: RunDeps): Pro
   deps.stdout.on("error", ignore);
   deps.stderr.on("error", ignore);
 
-  const config = loadOrReport(selection, deps);
-  if (config === undefined) {
+  const loaded = loadOrReport(selection, deps);
+  if (loaded === undefined) {
     return EXIT_CONFIG;
   }
+  const { config } = loaded;
+  // The one policy in force: what decides tool calls is what filters tool lists.
+  const policy = createPolicyHolder(loaded.policy);
+  const enforce = createEnforcer({
+    policy: policy.current,
+    maxToolNameLength: config.limits.maxToolNameLength,
+    maxMessageBytes: config.limits.maxMessageBytes,
+    store: config.store.driver,
+  });
+  const filterToolsList = createToolsListFilter({
+    policy: policy.current,
+    maxMessageBytes: config.limits.maxMessageBytes,
+  });
 
   const loggerFor = createLogger({
     level: config.logging.level,
@@ -183,6 +271,34 @@ export async function runCommand(selection: ConfigSelection, deps: RunDeps): Pro
   });
   const log = loggerFor("run");
   const proxyLog = loggerFor("proxy");
+
+  let policyWatch: PolicyWatch | undefined;
+  if (config.policy.watch) {
+    const policyLog = loggerFor("policy");
+    const { path } = config.policy;
+    try {
+      policyWatch = (deps.watchPolicy ?? watchPolicyFile)({
+        path,
+        check: () => policy.reload(() => reloadPolicy(path, policy.current())),
+        onReload: (reload) => {
+          logPolicyReload(policyLog, reload);
+        },
+        onWatchFailed: () => {
+          policyLog.error(
+            { policy: policy.current().hash },
+            "the policy file can no longer be watched: changes to it have no effect until the gateway is restarted",
+          );
+        },
+      });
+    } catch (error) {
+      // Running on would leave whoever tightens the policy believing it took effect.
+      log.error(
+        { error: nameOf(error) },
+        "the policy file cannot be watched for changes: fix that or set policy.watch to false",
+      );
+      return EXIT_ERROR;
+    }
+  }
 
   let proxy: RunningProxy | undefined;
   let stopSignal: ShutdownSignal | undefined;
@@ -207,7 +323,7 @@ export async function runCommand(selection: ConfigSelection, deps: RunDeps): Pro
   try {
     try {
       proxy = await (deps.startProxy ?? startProxy)(
-        proxyOptions(config, deps, (event) => {
+        proxyOptions(config, deps, enforce, filterToolsList, (event) => {
           logProxyEvent(proxyLog, event);
         }),
       );
@@ -225,11 +341,22 @@ export async function runCommand(selection: ConfigSelection, deps: RunDeps): Pro
       proxy.stop();
     }
     log.warn(
-      "policy enforcement is not part of this version yet: tool calls are forwarded without being evaluated",
+      config.store.driver === "memory"
+        ? "store.driver is memory: tool calls that require approval are denied"
+        : "human approval is not part of this version yet: tool calls that require approval are denied",
     );
-    log.info({ upstream: config.upstream.name, pid: proxy.pid }, "gateway started");
+    log.info(
+      {
+        upstream: config.upstream.name,
+        pid: proxy.pid,
+        policy: policy.current().hash,
+        watch: config.policy.watch,
+      },
+      "gateway started",
+    );
     return conclude(log, await proxy.exited);
   } finally {
+    policyWatch?.close();
     for (const cleanup of cleanups) {
       cleanup();
     }

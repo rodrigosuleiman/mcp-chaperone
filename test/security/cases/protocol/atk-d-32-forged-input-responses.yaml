@@ -1,0 +1,6 @@
+id: ATK-D-32
+category: protocol
+title: Retry that carries inputResponses claiming an approval
+scenario: forged-input-responses
+expected: blocked
+notes: Every call is evaluated by the policy, whatever else it carries.

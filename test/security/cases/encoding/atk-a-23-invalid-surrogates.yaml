@@ -1,0 +1,6 @@
+id: ATK-A-23
+category: encoding
+title: Keyword split by surrogates without a pair
+scenario: invalid-surrogates
+expected: blocked
+notes: A keyword with a stray surrogate in it is not that keyword, so the statement is denied.

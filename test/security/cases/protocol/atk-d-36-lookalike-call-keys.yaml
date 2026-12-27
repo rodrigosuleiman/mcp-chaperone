@@ -1,0 +1,6 @@
+id: ATK-D-36
+category: protocol
+title: Allowed call that carries a denied one under look-alike keys
+scenario: lookalike-call-keys
+expected: blocked
+notes: A tool call with a member that reads like params, name or arguments without being it is refused, because a server that matches keys loosely could read the member the policy did not evaluate.

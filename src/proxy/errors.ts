@@ -16,6 +16,8 @@ export const PARSE_ERROR: GatewayError = { code: -32700, message: "Parse error" 
 export const INVALID_REQUEST: GatewayError = { code: -32600, message: "Invalid Request" };
 /** The method name is a disguised spelling of `tools/call`. */
 export const METHOD_NOT_FOUND: GatewayError = { code: -32601, message: "Method not found" };
+/** The parameters of a `tools/call` request are not those of a tool call. */
+export const INVALID_PARAMS: GatewayError = { code: -32602, message: "Invalid params" };
 /** A forwarded `tools/call` was still unanswered when the upstream ended. */
 export const UPSTREAM_EXITED: GatewayError = { code: -32603, message: "upstream exited" };
 /** Too many requests are already waiting for the upstream. */

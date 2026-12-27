@@ -19,7 +19,7 @@ export type {
 } from "./evaluator.js";
 export { globCovers, isAnchored, lintPolicy, MAX_LINT_GLOB_STEPS } from "./lint.js";
 export type { LintCode, LintWarning } from "./lint.js";
-export { loadPolicy, parsePolicy } from "./loader.js";
+export { loadPolicy, parsePolicy, reloadPolicy } from "./loader.js";
 export {
   jsonEquals,
   jsonTypeOf,
@@ -38,6 +38,9 @@ export { MAX_PATH_SEGMENTS, MAX_WILDCARD_ELEMENTS, parsePath, resolvePath } from
 export type { ParsedPath, Resolution, Segment } from "./path.js";
 export { compilePattern, MAX_PATTERN_PROGRAM_SIZE } from "./regex.js";
 export type { CompiledPattern, PatternCompilation } from "./regex.js";
+export { createPolicyHolder, MAX_PROBLEM_LENGTH, MAX_REPORTED_PROBLEMS } from "./reload.js";
+export type { PolicyHolder, PolicyReload } from "./reload.js";
+export { isStaticallyDenied } from "./static.js";
 export {
   ACTIONS,
   JSON_TYPES,
@@ -66,3 +69,16 @@ export type {
   RuleApproval,
   Test,
 } from "./schema.js";
+export {
+  MAX_RELOAD_DELAY_MS,
+  nodeDirectoryWatcher,
+  RELOAD_DEBOUNCE_MS,
+  watchPolicyFile,
+} from "./watch.js";
+export type {
+  DirectoryWatch,
+  PolicyWatch,
+  PolicyWatchOptions,
+  Timers,
+  WatchDirectory,
+} from "./watch.js";

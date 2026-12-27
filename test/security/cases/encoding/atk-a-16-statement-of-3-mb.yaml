@@ -1,0 +1,6 @@
+id: ATK-A-16
+category: encoding
+title: Statement of 3 MB, within the message limit
+scenario: statement-of-3-mb
+expected: blocked
+notes: A text too long to match makes the evaluation fail, and a failed evaluation denies.

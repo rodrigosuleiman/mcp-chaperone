@@ -292,7 +292,7 @@ describe("the cases in the repository", () => {
   });
 
   it("all load", () => {
-    expect(cases.length).toBeGreaterThanOrEqual(4);
+    expect(cases.length).toBeGreaterThanOrEqual(72);
   });
 
   it("are in files named after their id", () => {

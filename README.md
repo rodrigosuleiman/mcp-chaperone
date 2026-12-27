@@ -8,10 +8,13 @@ Security gateway for MCP tool calls: declarative allow/deny policy, human approv
 actions, and a tamper-evident audit trail. Sits between any MCP client and server.
 
 > **Status: early development.** Do not rely on it to protect anything yet. What exists today is
-> the transparent stdio proxy (`chaperone run`), the loading of the configuration and policy
-> files, and the commands that check a policy and say what it decides about a call
-> (`chaperone policy lint`, `chaperone policy test`). **Policy enforcement, approvals and the audit trail are not implemented yet: tool calls
-> are relayed without being evaluated.** The gateway is being built in small, reviewed pull
+> the stdio gateway (`chaperone run`), which applies the policy file to every `tools/call`
+> request, forwards only what the policy allows, leaves the tools the policy denies outright
+> out of `tools/list` and picks up changes to the policy file while it runs, and the commands
+> that check a policy and say what it decides about a call (`chaperone policy lint`,
+> `chaperone policy test`).
+> **Approvals and the audit trail are not implemented yet: a call that requires approval is
+> denied, and decisions are only logged.** The gateway is being built in small, reviewed pull
 > requests.
 
 ## What it will do
@@ -65,6 +68,7 @@ upstream:
 
 policy:
   path: ./policy.yaml # relative to this file
+  watch: true # the default: read the file again when it changes
 
 actor:
   id: ${CHAPERONE_ACTOR}
@@ -86,6 +90,121 @@ store:
   holds the upstream back while the gateway is relaying, but once the gateway is shutting down
   or the upstream is gone, output the client leaves unread for `upstream.shutdown_grace_ms` is
   discarded and the gateway exits.
+
+## What happens to a tool call
+
+Every `tools/call` request from the client is decided by the policy file before anything is
+sent to the server. Everything else is relayed as the line that was received, unless the line
+[could be read in two ways](#messages-that-could-be-read-in-two-ways).
+
+| The call                                            | What the client gets                                         | Reaches the server |
+| --------------------------------------------------- | ------------------------------------------------------------ | ------------------ |
+| is allowed by a rule                                | the server's answer, byte for byte                           | yes                |
+| is denied by a rule                                 | `Blocked by policy (rule: <id>).` and the rule's `message`   | no                 |
+| matches no rule                                     | `Blocked by policy: no rule allows this tool call.`          | no                 |
+| cannot be evaluated                                 | `Blocked by policy: the call could not be evaluated safely.` | no                 |
+| requires approval                                   | a denial: approvals are not implemented yet                  | no                 |
+| is not shaped like a tool call                      | JSON-RPC error `-32602`                                      | no                 |
+| is a notification, or spells the method differently | nothing, or JSON-RPC error `-32601`                          | no                 |
+
+- **A denial is a tool result, not a protocol error**, so that the model reads why:
+  `{"content":[{"type":"text","text":"..."}],"isError":true}`, with `"resultType":"complete"`
+  when the request is from the `2026-07-28` revision of the protocol.
+- **A denial never repeats what the request said.** Its text is fixed wording plus the id and
+  the `message` of the rule, which come from the policy file. The tool name and the arguments
+  are chosen by the model and could carry instructions for it, or for whoever reads the answer.
+- **The server receives what was evaluated.** An allowed call is not forwarded as the line the
+  client sent. The gateway writes the request back from what it parsed and evaluates the policy
+  on that text, so both read the same thing. In
+  `{"sql":"drop table users","sql":"select 1"}` the policy sees `select 1`, and so does the
+  server: the first value is gone. The other way round, the policy sees the `drop` and denies
+  the call. The same goes for unusual escapes and for a repeated `name` or `params`. See
+  [ADR-0003](docs/adr/0003-forward-what-was-evaluated.md).
+- `params` must be an object, `params.name` a non-empty string of at most
+  `limits.max_tool_name_length` UTF-16 code units (default 256), and `params.arguments` an
+  object, `null` or absent. Absent and `null` arguments are evaluated as `{}` and forwarded as
+  they came. Other members of `params`, such as `_meta`, are forwarded too.
+- A call is refused with `-32602` when its `params` has a member that reads like `name` or
+  `arguments` without being it: another case (`Name`), full-width letters or invisible
+  characters. Such a member would be forwarded next to the real one, and a server whose JSON
+  parser matches names without regard to case, as Go's `encoding/json` does, could read it
+  instead of the one the policy evaluated.
+- A tool that `tools/list` never showed, or that the gateway hid from it, is evaluated like
+  any other.
+- Each decision is logged on stderr with the rule that made it and the hash of the policy
+  file, never with the tool name or the arguments.
+
+Limits to know about:
+
+- **Numbers are read as JavaScript numbers.** An integer beyond 2^53 loses precision and a
+  number too large for a double becomes `null` when the request is written back. The policy
+  and the server still see the same value, but it may not be the value the client sent.
+- An allowed call that, written back, is longer than `limits.max_message_bytes` is denied
+  (`1e20` is four bytes on the way in and twenty-one on the way out).
+- **Names inside `arguments` belong to the tool.** The policy evaluates the argument it
+  names. When a call also carries the same name in another case (`sql` and `SQL`), both are
+  forwarded, and a server whose JSON parser matches names without regard to case, as Go's
+  `encoding/json` does, may read the one the policy did not evaluate. A policy for such a
+  server has to deny the other spellings by name.
+
+### Messages that could be read in two ways
+
+What a message is, the gateway decides from the last value of each exact key, as its JSON
+parser does. A server may read the same line differently: some parsers keep the first value
+of a key that is written twice, and some match member names without regard to case. A line
+the gateway relayed as a harmless method could then be a `tools/call` to the server. So a
+message from the client is never relayed, whatever its method, when at its top level:
+
+- `jsonrpc`, `id` or `method` is written more than once
+  (`{"method":"tools/call","method":"ping",...}`), or
+- a member reads like `jsonrpc`, `id`, `method` or `params` without being it: another case
+  (`Method`), full-width letters or invisible characters.
+
+A request written like that is answered with JSON-RPC error `-32600` (with `id: null` when a
+key is repeated, since the id itself may be the repeated key); a notification or a response
+is dropped. Both are logged. A repeated `params`, and anything below the top level of a
+message that is not a tool call, is left alone.
+
+## What the client sees of `tools/list`
+
+The gateway takes out of the server's answer to `tools/list` every tool the policy denies
+outright, so that the model is not offered what it may never use:
+
+| The tool                                                       | In the list |
+| -------------------------------------------------------------- | ----------- |
+| has no rule about its name                                     | no          |
+| has, as the first rule about its name, a `deny` without `when` | no          |
+| has, as the first rule about its name, `allow`                 | yes         |
+| has, as the first rule about its name, `require_approval`      | yes         |
+| has, as the first rule about its name, a rule with `when`      | yes         |
+
+- **Hiding a tool is a convenience, not a control.** What protects a tool is the decision made
+  when it is called, which is the same for a tool that was hidden, shown or never listed.
+- Only the first rule about the name is looked at, and conditions are not reasoned about: a
+  tool whose first rule is a `deny` with `when` stays in the list even when a later rule denies
+  everything else.
+- The tools that stay keep their order and everything the server said about them, and the rest
+  of the result (`nextCursor`, `ttlMs`, `cacheScope`, `_meta`, `resultType`) is passed on. With
+  pagination every page is filtered by itself, so a page may reach the client with fewer tools
+  than the server sent, or none.
+- The answer is written back from what the gateway parsed, so the client reads the list that
+  was filtered. As with tool calls, numbers are read as JavaScript numbers: in a tool
+  description or schema, an integer beyond 2^53 loses precision and a number too large for a
+  double becomes `null`.
+- To switch it off, and get the server's answer byte for byte, set in the policy file:
+
+  ```yaml
+  settings:
+    hide_denied_tools: false
+  ```
+
+- The list reaches the client as the server wrote it, with a warning in the log, when the
+  result is not an object with a `tools` array, when it holds more than 10,000 tools, or when
+  the filtered answer would be longer than `limits.max_message_bytes`. An item of the list
+  without a `name` that is a string stays in it, also with a warning. An error response to
+  `tools/list` is never touched.
+- A name longer than 1,024 UTF-16 code units is hidden: the policy is never asked about one.
+- Only the answer to a request whose method is exactly `tools/list` is filtered.
 
 ## Policy file
 
@@ -300,8 +419,44 @@ rules:
   characters and 2,000 compiled instructions, messages of 500 characters, an approval wait of at
   most 86,400 seconds (one day), tool names of 1,024 UTF-16 code units. The wildcards of one path go through at most 10,000 elements of
   a call's arguments; above that the path is not resolved and the result is indeterminate.
-- Not implemented yet: the gateway does not apply the policy to the calls it relays. The
-  evaluation described here exists and is tested, but `run` still forwards every call.
+- Not implemented yet: human approval. A call that matches a `require_approval` rule is
+  denied, with the text `approvals require the postgres store` when `store.driver` is `memory`.
+
+## Changing the policy while the gateway runs
+
+With `policy.watch: true`, which is the default, the gateway reads the policy file again when
+it changes. There is nothing to restart and no connection is dropped.
+
+| The file, when it is read again                   | What happens                                                                                                                                |
+| ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| is a valid policy with other content              | it replaces the policy in force, all at once; `policy reloaded` is logged at `info` with the hashes of the old and the new policy           |
+| is not a valid policy, cannot be read, or is gone | **nothing changes**: the policy in force stays in force, and an error is logged with what is wrong, as `chaperone validate` would report it |
+| holds, byte for byte, the policy already in force | nothing happens                                                                                                                             |
+
+- **A file that is rejected never loosens or removes the policy.** There is no state in which
+  the gateway runs without a policy or with part of one: every tool call and every tool list
+  is decided with one whole policy, the last valid one that was read.
+- The new policy decides the tool calls that arrive after it was loaded, and the next
+  `tools/list` answer. A call that was already decided is not decided again: one that was
+  forwarded is answered by the server as usual, even when the new policy would have denied it.
+  Every decision in the log carries the hash of the policy that made it.
+- Changes are collected: the file is read once its directory has been quiet for 250 ms, and at
+  the latest two seconds after a change, so a burst of writes costs one read and something that
+  keeps writing next to the policy file cannot put a stricter policy off for longer than that.
+- What is watched is the directory of the file. Saving in place, writing a new file and
+  renaming it over the old one, deleting the file and creating it again, and repointing a
+  symbolic link in that directory are all picked up. A change to a file in another directory
+  that a symbolic link points to is not, and neither is anything after the directory itself
+  was removed or replaced: restart the gateway in those cases.
+- A rejected file is reported once. Fix it and save: the error is not repeated while the same
+  broken file is read again, and the next valid file is loaded as usual.
+- If the directory cannot be watched when the gateway starts, `run` exits with code `1` instead
+  of running with a policy that would silently stop following the file. If watching stops
+  working later, an error is logged and the policy in force stays in force until the gateway
+  is restarted.
+- `policy.watch: false` switches all of this off: the policy read at startup is used until the
+  gateway exits.
+- Changes to the configuration file are never picked up; only the policy file is watched.
 
 ## Checking a policy
 
@@ -382,12 +537,36 @@ push and pull request and fails on any case that does not have the result it exp
 
 Current numbers:
 
-4 cases, 4 with the expected result. Block rate: 4 of 4 (100.0%). False positive rate: not measured yet (no control cases). Known gaps: 0.
+72 cases, 72 with the expected result. Block rate: 66 of 66 (100.0%). False positive rate: 0 of 5 (0.0%). Known gaps: 1.
 
 Results of this project's own test suite against its own reference policies. Not an independent
-audit. The suite is new: so far it covers only resource exhaustion (input without end, oversized
-lines, a client that stops reading). Cases for policies, protocol abuse, approvals and the audit
-trail arrive with the features they attack.
+audit.
+
+What the suite covers so far:
+
+- **Encoding and shape of arguments** (29 cases): keywords in mixed case, full-width letters or
+  behind Unicode spaces; invisible and look-alike characters; repeated keys; text sent as a
+  list, an object, a number or `null`; `__proto__` and `constructor.prototype`; statements and
+  lists too long to evaluate; an integer beyond 2^53.
+- **Protocol** (36 cases): disguised spellings of `tools/call`, calls sent as notifications or
+  inside batches, tool names that are almost an allowed one, repeated `method`, `params` and
+  `name` keys, keys that read like those without being them, lines that are not one message, request ids used twice, and a server that
+  answers calls it never received or sends tool calls of its own.
+- **Reflection** (3 cases): instructions for the model in the arguments and in the tool name
+  of a denied call never come back in the answer.
+- **Resources** (4 cases): input without end, oversized lines, a client that stops reading.
+
+The reference policies the cases run against are in `test/security/policies`:
+`generic-allowlist.yaml` (a closed list of read-only tools), `postgres-readonly.yaml` (plain
+`SELECT` allowed, data changes held for approval, everything else denied) and
+`argument-shapes.yaml` (conditions on a number and on the elements of a list). They match
+patterns and are examples, not guarantees.
+
+The one known gap is an argument given twice under names that differ only in case (`sql` and
+`SQL`): the policy evaluates the one it names and both are forwarded, so a server that reads
+names loosely may run the other. See
+[What happens to a tool call](#what-happens-to-a-tool-call). Cases for SQL, file paths,
+approvals and the audit trail arrive with the features they attack.
 
 ## Development
 
