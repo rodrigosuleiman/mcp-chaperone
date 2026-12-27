@@ -13,7 +13,8 @@ export interface ConfigSelection {
   readonly upstreamCommand: readonly string[] | undefined;
 }
 
-function report(stderr: Writable, error: ConfigError): void {
+/** Writes every problem of a configuration or policy file to stderr, one per line. */
+export function report(stderr: Writable, error: ConfigError): void {
   for (const line of error.lines()) {
     stderr.write(`chaperone: ${line}\n`);
   }

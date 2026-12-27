@@ -17,6 +17,8 @@ export type {
   ToolCall,
   Truth,
 } from "./evaluator.js";
+export { globCovers, isAnchored, lintPolicy, MAX_LINT_GLOB_STEPS } from "./lint.js";
+export type { LintCode, LintWarning } from "./lint.js";
 export { loadPolicy, parsePolicy } from "./loader.js";
 export {
   jsonEquals,

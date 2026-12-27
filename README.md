@@ -8,8 +8,9 @@ Security gateway for MCP tool calls: declarative allow/deny policy, human approv
 actions, and a tamper-evident audit trail. Sits between any MCP client and server.
 
 > **Status: early development.** Do not rely on it to protect anything yet. What exists today is
-> the transparent stdio proxy (`chaperone run`) and the loading of the configuration and policy
-> files. **Policy enforcement, approvals and the audit trail are not implemented yet: tool calls
+> the transparent stdio proxy (`chaperone run`), the loading of the configuration and policy
+> files, and the commands that check a policy and say what it decides about a call
+> (`chaperone policy lint`, `chaperone policy test`). **Policy enforcement, approvals and the audit trail are not implemented yet: tool calls
 > are relayed without being evaluated.** The gateway is being built in small, reviewed pull
 > requests.
 
@@ -301,6 +302,73 @@ rules:
   a call's arguments; above that the path is not resolved and the result is indeterminate.
 - Not implemented yet: the gateway does not apply the policy to the calls it relays. The
   evaluation described here exists and is tested, but `run` still forwards every call.
+
+## Checking a policy
+
+Two commands read a policy file and nothing else. Neither needs a configuration file, starts
+the upstream or runs a tool.
+
+```sh
+chaperone policy lint policy.yaml
+chaperone policy test policy.yaml --tool query --args '{"sql": "DELETE FROM users"}' --explain
+```
+
+`policy lint` prints one line per warning, as `file:line: warning: rule <id>: ... [code]`, and
+exits `0` with or without warnings (`78` when the file is not a valid policy). Warnings are
+about rules that are valid but probably not what was meant. They never keep a policy from
+being loaded, and a policy without warnings is not thereby a safe one.
+
+| Code                        | What it reports                                                                                                                                    |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `unreachable_rule`          | the rule never decides a call: rules without `when` that come first already decide every tool it names                                             |
+| `allow_without_condition`   | an `allow` rule without `when`, which allows every call of its tools whatever the arguments                                                        |
+| `allow_any_tool`            | an `allow` rule whose `tool` is `*`                                                                                                                |
+| `unanchored_match`          | in an `allow` rule, a pattern that has to be found and may be found anywhere in the text                                                           |
+| `no_normalizer`             | in an `allow` rule, a test that looks into a string (`matches`, `contains`, `starts_with`, `ends_with` and the negated ones) without `normalize`   |
+| `negated_without_exists`    | a negated operator, which is false when the argument is missing, where false lets the call go on, in a rule with no `exists` test on that argument |
+| `url_decode_fails_open`     | `url_decode`, which makes the test false for an invalid percent-encoding, where false lets the call go on                                          |
+| `unreachable_check_skipped` | the policy names too many long tool patterns for the first check to be made from that rule on                                                      |
+
+- "Where false lets the call go on" is a `deny` or `require_approval` rule, which a false test
+  keeps from matching so that the call moves on to the rules after it, and an `allow` rule
+  when the test is under `not`. A false test in an `allow` rule that is not under `not` only
+  keeps the call from being allowed, and is not reported.
+- A pattern counts as anchored when each of its top-level alternatives starts with `^` or `\A`
+  or ends with `$` or `\z`. With the `m` flag only `\A` and `\z` count, because `^` and `$`
+  then match at every line. The pattern is read as text: an anchor inside a group
+  (`(^a|^b)`) is not seen and is reported.
+- `unreachable_rule` is only reported when it is certain. A rule that is covered in a way the
+  comparison of globs does not see (`*a*` after `?*`) is not reported.
+
+`policy test` evaluates one call exactly as the gateway will and prints the decision, the rule
+that made it (`__default__` when no rule decided, `__error__` when the call could not be
+evaluated) and the hash of the policy file. With `--explain` it also lists every rule that was
+looked at, in order, and what became of each of its conditions. For the policy above:
+
+```text
+decision: require_approval
+rule: writes-need-approval (line 17)
+approval reason: Data modification requires sign-off.
+policy: f759549cbb8f713c0058110b0e9dcfcf4a0d042405918eb967fbad6738749b46
+rules looked at, in order:
+  read-only-sql (line 5): condition false
+    all: false
+      sql matches: false (not satisfied, 1 value)
+      sql not_contains: not evaluated
+  writes-need-approval (line 17): matched
+    sql matches: true (satisfied, 1 value)
+```
+
+- `--args` is the JSON text of the arguments. `null` and `{}` are a call without arguments;
+  JSON that is not an object is denied with `__error__`, as it would be by the gateway.
+- With `--expect allow`, `--expect deny` or `--expect require_approval` the exit code is `0`
+  when the decision is the expected one and `1` when it is not, which makes a list of such
+  commands a regression test for a policy.
+- Exit codes: `0` the call was evaluated, whatever the decision; `1` the decision is not the
+  expected one; `64` wrong usage, which includes `--args` that is not JSON; `78` the file is
+  not a valid policy.
+- Nothing printed repeats the tool name or any part of the arguments, and what comes from
+  the policy file is printed with control characters escaped.
 
 ## Security suite
 

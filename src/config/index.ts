@@ -1,4 +1,4 @@
-export { ConfigError } from "./errors.js";
+export { ConfigError, printable } from "./errors.js";
 export type { ConfigIssue } from "./errors.js";
 export { interpolate } from "./interpolate.js";
 export type { Environment, InterpolationResult } from "./interpolate.js";

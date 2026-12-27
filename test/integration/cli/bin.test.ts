@@ -8,6 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { NO_CONFIG_TEXT } from "../../../src/cli/deps.js";
 import { USAGE_ERROR_TEXT } from "../../../src/cli/main.js";
+import { INVALID_ARGS_TEXT, NO_WARNINGS_TEXT } from "../../../src/cli/policy.js";
 import { VALID_TEXT } from "../../../src/cli/validate.js";
 import { VERSION } from "../../../src/version.js";
 
@@ -62,6 +63,26 @@ function configFile(
   if (policy !== null) {
     writeFileSync(join(directory, "policy.yaml"), policy);
   }
+  return file;
+}
+
+const POLICY = `version: 1
+default: deny
+rules:
+  - id: reads
+    tool: query
+    when: {arg: sql, normalize: [trim, lower], matches: '^select\\s'}
+    action: allow
+  - id: rest
+    tool: query
+    action: deny
+`;
+
+/** Writes a policy file and returns its path. */
+function policyFile(text: string): string {
+  counter += 1;
+  const file = join(scratch, `policy-${String(counter)}.yaml`);
+  writeFileSync(file, text);
   return file;
 }
 
@@ -214,6 +235,123 @@ describe("compiled binary", () => {
       stdout: "",
       stderr: `chaperone: ${file}:1:1: version: must be 1\n`,
     });
+  });
+
+  it("CL-01 lists the policy commands in the help text", () => {
+    expect(runBin(["--help"]).stdout).toMatch(/^ {2}policy /m);
+    const outcome = runBin(["policy", "--help"]);
+    expect(outcome).toMatchObject({ status: 0, stderr: "" });
+    expect(outcome.stdout).toMatch(/^ {2}lint \[options\] <file> /m);
+    expect(outcome.stdout).toMatch(/^ {2}test \[options\] <file> /m);
+  });
+
+  it("CL-06 CL-34 policy lint lists the warnings on stdout and exits 0", () => {
+    const file = policyFile(
+      "version: 1\ndefault: deny\nrules:\n" +
+        "  - {id: open, tool: query, action: allow}\n" +
+        "  - {id: late, tool: query, action: deny}\n",
+    );
+    expect(runBin(["policy", "lint", file])).toEqual({
+      status: 0,
+      stdout:
+        `${file}:4: warning: rule open: allows every call of its tools, whatever the ` +
+        "arguments: it has no `when` [allow_without_condition]\n" +
+        `${file}:5: warning: rule late: never decides a call: every tool it names is already ` +
+        "decided by a rule without `when` that comes first (open on line 4) " +
+        "[unreachable_rule]\n" +
+        "chaperone: 2 warnings.\n",
+      stderr: "",
+    });
+    expect(runBin(["policy", "lint", policyFile(POLICY)])).toEqual({
+      status: 0,
+      stdout: NO_WARNINGS_TEXT,
+      stderr: "",
+    });
+  });
+
+  it("LN-09 a policy with warnings is still valid for validate", () => {
+    const config = configFile(
+      CONFIG,
+      "version: 1\ndefault: deny\nrules:\n  - {id: open, tool: query, action: allow}\n",
+    );
+    expect(runBin(["validate", "--config", config])).toMatchObject({ status: 0, stderr: "" });
+  });
+
+  it("policy lint exits 78 on a file that is not a valid policy, with the error on stderr only", () => {
+    const file = policyFile("version: 1\nrules: []\n");
+    expect(runBin(["policy", "lint", file])).toEqual({
+      status: 78,
+      stdout: "",
+      stderr: `chaperone: ${file}:1:1: default: is required\n`,
+    });
+  });
+
+  it("CL-07 policy test prints the decision and the rule", () => {
+    const file = policyFile(POLICY);
+    const outcome = runBin([
+      "policy",
+      "test",
+      file,
+      "--tool",
+      "query",
+      "--args",
+      '{"sql":"select 1"}',
+    ]);
+    expect(outcome).toMatchObject({ status: 0, stderr: "" });
+    expect(outcome.stdout).toMatch(
+      /^decision: allow\nrule: reads \(line 4\)\npolicy: [0-9a-f]{64}\n$/,
+    );
+    expect(runBin(["policy", "test", file, "--tool", "other", "--args", "{}"]).stdout).toMatch(
+      /^decision: deny\nrule: __default__\n/,
+    );
+  });
+
+  it("CL-08 policy test --explain lists the rules that were looked at", () => {
+    const file = policyFile(POLICY);
+    const outcome = runBin([
+      "policy",
+      "test",
+      file,
+      "--tool",
+      "query",
+      "--args",
+      '{"sql":"drop table t"}',
+      "--explain",
+    ]);
+    expect(outcome).toMatchObject({ status: 0, stderr: "" });
+    expect(outcome.stdout.split("\n").slice(0, 2)).toEqual([
+      "decision: deny",
+      "rule: rest (line 8)",
+    ]);
+    expect(outcome.stdout.split("\n").slice(-5)).toEqual([
+      "rules looked at, in order:",
+      "  reads (line 4): condition false",
+      "    sql matches: false (not satisfied, 1 value)",
+      "  rest (line 8): matched",
+      "",
+    ]);
+  });
+
+  it("CL-09 policy test --expect exits 0 when the decision is the expected one and 1 when not", () => {
+    const file = policyFile(POLICY);
+    const call = ["policy", "test", file, "--tool", "query", "--args", '{"sql":"select 1"}'];
+    expect(runBin([...call, "--expect", "allow"])).toMatchObject({ status: 0, stderr: "" });
+    expect(runBin([...call, "--expect", "deny"])).toMatchObject({
+      status: 1,
+      stderr: "chaperone: expected deny, the decision is allow.\n",
+    });
+    expect(runBin([...call, "--expect", "maybe"])).toEqual({
+      status: 64,
+      stdout: "",
+      stderr: USAGE_ERROR_TEXT,
+    });
+  });
+
+  it("CL-10 policy test exits 64 when --args is not JSON, and does not repeat it", () => {
+    const file = policyFile(POLICY);
+    expect(
+      runBin(["policy", "test", file, "--tool", "query", "--args", "{<script>alert(1)</script>"]),
+    ).toEqual({ status: 64, stdout: "", stderr: INVALID_ARGS_TEXT });
   });
 
   it("exits 0 without a stack trace when the reader closes the pipe first", async () => {
