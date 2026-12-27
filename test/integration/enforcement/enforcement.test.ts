@@ -441,6 +441,18 @@ describe("the shape of a tools/call", () => {
     ["EN-11 arguments that are an array", JSON.stringify(call(1, "echo", ["a"]))],
     ["EN-11 arguments that are a string", JSON.stringify(call(1, "echo", '{"a":1}'))],
     ["EN-11 arguments that are a number", JSON.stringify(call(1, "echo", 1))],
+    [
+      "a Params member next to params",
+      '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo"},"Params":{"name":"shell"}}',
+    ],
+    [
+      "a Name member next to name",
+      '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","Name":"shell"}}',
+    ],
+    [
+      "an ARGUMENTS member next to arguments",
+      '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{},"ARGUMENTS":{"a":1}}}',
+    ],
   ])("%s: answered with -32602 and not forwarded", async (_, line) => {
     const gateway = await startGateway();
     await gateway.harness.sendRaw(`${line}\n`);

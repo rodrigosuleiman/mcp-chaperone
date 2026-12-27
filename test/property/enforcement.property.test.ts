@@ -221,6 +221,72 @@ describe("enforcement properties", () => {
     );
   });
 
+  it("what is forwarded names one tool and one set of arguments, also to a reader that ignores the case of member names", async () => {
+    /** The word, or the word with some of its letters in upper case. */
+    const spelled = (word: string): fc.Arbitrary<string> =>
+      fc.oneof(
+        fc.constant(word),
+        fc
+          .array(fc.boolean(), { minLength: word.length, maxLength: word.length })
+          .map((upper) =>
+            Array.from(word, (letter, index) =>
+              upper[index] === true ? letter.toUpperCase() : letter,
+            ).join(""),
+          ),
+      );
+    const member = fc.oneof(
+      fc.tuple(spelled("name"), fc.constantFrom('"echo"', '"shell"', '"query"')),
+      fc.tuple(
+        spelled("arguments"),
+        fc.constantFrom("{}", '{"sql":"select 1"}', '{"sql":"drop table t"}'),
+      ),
+    );
+    const paramsText = fc
+      .array(member, { minLength: 1, maxLength: 4 })
+      .map((members) => `{${members.map(([key, value]) => `"${key}":${value}`).join(",")}}`);
+    const requestText = fc
+      .array(fc.tuple(spelled("params"), paramsText), { minLength: 1, maxLength: 3 })
+      .map(
+        (members) =>
+          `{"jsonrpc":"2.0","id":1,"method":"tools/call",${members
+            .map(([key, value]) => `"${key}":${value}`)
+            .join(",")}}`,
+      );
+    /** The member a reader that ignores case and keeps the last match would take. */
+    const loose = (value: unknown, name: string): unknown => {
+      let found: unknown;
+      for (const [key, member] of Object.entries(value as Record<string, unknown>)) {
+        if (key.toLowerCase() === name) {
+          found = member;
+        }
+      }
+      return found;
+    };
+
+    let forwards = 0;
+    await fc.assert(
+      fc.property(requestText, (text) => {
+        const verdict = enforce(JSON.parse(text));
+        if (verdict.outcome !== "forward") {
+          return;
+        }
+        forwards += 1;
+        const request: unknown = JSON.parse(decoder.decode(verdict.line));
+        const params = loose(request, "params");
+        const tool = loose(params, "name");
+        expect(typeof tool).toBe("string");
+        expect(
+          evaluate(policy, {
+            tool: tool as string,
+            arguments: loose(params, "arguments") as JsonValue | undefined,
+          }).action,
+        ).toBe("allow");
+      }),
+      { numRuns: RUNS },
+    );
+    expect(forwards).toBeGreaterThan(0);
+  });
+
   it("without an allow rule nothing is ever forwarded, whatever the message is", async () => {
     await fc.assert(
       fc.property(

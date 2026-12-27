@@ -1,3 +1,4 @@
+import { isLookalikeKey } from "../jsonrpc/index.js";
 import { DEFAULT_RULE_ID, ERROR_RULE_ID, evaluate } from "../policy/index.js";
 import type { Decision, JsonValue, Policy } from "../policy/index.js";
 
@@ -43,8 +44,14 @@ export type DenialCause =
  * - `name`: `params.name` is missing, is not a string or is empty.
  * - `name_too_long`: `params.name` is longer than the configured limit.
  * - `arguments`: `params.arguments` is present and is neither an object nor `null`.
+ * - `lookalike_key`: the request or its `params` has a member whose name reads
+ *   like one the gateway interprets without being it, such as `Params` or `NAME`.
  */
-export type MalformedProblem = "params" | "name" | "name_too_long" | "arguments";
+export type MalformedProblem = "params" | "name" | "name_too_long" | "arguments" | "lookalike_key";
+
+/** The members of a request that decide what it is, and those of `params` that decide the call. */
+const ENVELOPE_KEYS: readonly string[] = ["jsonrpc", "id", "method", "params"];
+const CALL_KEYS: readonly string[] = ["name", "arguments"];
 
 /** What to do with one `tools/call` request. Frozen. */
 export type Enforcement =
@@ -113,6 +120,13 @@ function own(object: Readonly<Record<string, unknown>>, key: string): unknown {
   return Object.hasOwn(object, key) ? object[key] : undefined;
 }
 
+function hasLookalikeKey(
+  object: Readonly<Record<string, unknown>>,
+  names: readonly string[],
+): boolean {
+  return Object.keys(object).some((key) => isLookalikeKey(key, names));
+}
+
 function malformed(problem: MalformedProblem): Enforcement {
   return Object.freeze({ outcome: "malformed", ruleId: MALFORMED_RULE_ID, problem });
 }
@@ -169,9 +183,18 @@ function enforce(message: unknown, options: EnforcementOptions): Enforcement {
     return denied("not_serializable", ERROR_RULE_ID, ERROR_DENIAL_TEXT, policyHash);
   }
 
-  const params = isObject(request) ? own(request, "params") : undefined;
+  if (!isObject(request)) {
+    return malformed("params");
+  }
+  const params = own(request, "params");
   if (!isObject(params)) {
     return malformed("params");
+  }
+  // What is forwarded carries every member of the request. A server that
+  // matches member names loosely would read `Name` where the policy read
+  // `name`, so a request with both, or with the look-alike alone, is refused.
+  if (hasLookalikeKey(request, ENVELOPE_KEYS) || hasLookalikeKey(params, CALL_KEYS)) {
+    return malformed("lookalike_key");
   }
   const name = own(params, "name");
   if (typeof name !== "string" || name.length === 0) {
@@ -212,6 +235,11 @@ function enforce(message: unknown, options: EnforcementOptions): Enforcement {
  * - `params` must be an object, `params.name` a non-empty string within the
  *   limit, and `params.arguments` an object, `null` or absent. Anything else
  *   is `malformed`, and is not evaluated.
+ * - A request with a member that reads like `jsonrpc`, `id`, `method` or
+ *   `params` without being it, or whose `params` has one that reads like
+ *   `name` or `arguments`, is `malformed` too: the upstream might read that
+ *   member in place of the one that was evaluated. Members of `arguments`
+ *   are not looked at: their names belong to the tool.
  * - Absent and `null` arguments are evaluated as an empty object and
  *   forwarded as they came: absent stays absent, `null` stays `null`.
  * - Everything else in the request is forwarded too: other members of

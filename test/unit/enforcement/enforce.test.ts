@@ -173,6 +173,66 @@ describe("createEnforcer, the shape of a tool call", () => {
     expect(enforce(call({ name: "echo", arguments: args }))).toEqual(malformed("arguments"));
   });
 
+  it.each([
+    ["Params next to params", '"params":{"name":"echo"},"Params":{"name":"shell"}'],
+    ["PARAMS before params", '"PARAMS":{"name":"shell"},"params":{"name":"echo"}'],
+    ["Method next to method", '"Method":"ping","params":{"name":"echo"}'],
+    ["Id next to id", '"Id":2,"params":{"name":"echo"}'],
+    ["JSONRPC next to jsonrpc", '"JSONRPC":"1.0","params":{"name":"echo"}'],
+    [
+      "params in full-width letters",
+      '"params":{"name":"echo"},"\uff50\uff41\uff52\uff41\uff4d\uff53":{}',
+    ],
+    ["params with a zero-width space", '"params":{"name":"echo"},"par\u200bams":{}'],
+    ["method with a space at the end", '"method ":"ping","params":{"name":"echo"}'],
+    ["Name next to name", '"params":{"name":"echo","Name":"shell"}'],
+    ["NAME before name", '"params":{"NAME":"shell","name":"echo"}'],
+    ["name with a zero-width space", '"params":{"name":"echo","n\u200bame":"shell"}'],
+    ["Arguments next to arguments", '"params":{"name":"echo","arguments":{},"Arguments":{"a":1}}'],
+    ["ARGUMENTS without arguments", '"params":{"name":"echo","ARGUMENTS":{"a":1}}'],
+    ["arguments with a soft hyphen", '"params":{"name":"echo","argu\u00adments":{"a":1}}'],
+  ])("a call with %s is malformed: a server could read the other member", (_, members) => {
+    expect(enforce(parsed(`{"jsonrpc":"2.0","id":1,"method":"tools/call",${members}}`))).toEqual(
+      malformed("lookalike_key"),
+    );
+  });
+
+  it("a look-alike key is malformed whatever the policy would say, and before the name is looked at", () => {
+    expect(
+      enforce(
+        parsed(
+          '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"shell","Name":"echo"}}',
+        ),
+      ),
+    ).toEqual(malformed("lookalike_key"));
+    expect(
+      enforce(parsed('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"Name":"echo"}}')),
+    ).toEqual(malformed("lookalike_key"));
+    expect(enforcerFor(ALLOW_ALL_POLICY)(call({ name: "echo", Name: "shell" }))).toEqual(
+      malformed("lookalike_key"),
+    );
+  });
+
+  it("members that only resemble the interpreted ones in part are forwarded as they are", () => {
+    const request = {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: {
+        name: "echo",
+        arguments: { Name: "a", name: "b", NAME: "c", Arguments: {}, params: 1, Params: 2 },
+        names: 1,
+        argument: 2,
+        _meta: { Name: "x", Params: {} },
+        "n\u0430me": 3,
+      },
+      param: 1,
+      methods: 2,
+      "i\u0434": 3,
+    };
+    expect(forwarded(enforce(request))).toBe(JSON.stringify(request));
+  });
+
   it("checks the shape before the policy: a malformed call to a denied tool is malformed", () => {
     expect(enforce(call({ name: "shell", arguments: [] }))).toEqual(malformed("arguments"));
   });

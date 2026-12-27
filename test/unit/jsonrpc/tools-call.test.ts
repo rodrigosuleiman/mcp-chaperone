@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { matchToolsCall, TOOLS_CALL } from "../../../src/jsonrpc/index.js";
+import { isLookalikeKey, matchToolsCall, TOOLS_CALL } from "../../../src/jsonrpc/index.js";
 
 describe("matchToolsCall", () => {
   it("reports the exact name as exact", () => {
@@ -102,5 +102,41 @@ describe("matchToolsCall", () => {
     expect(matchToolsCall(`x${filler}tools/call`)).toBe("none");
     expect(matchToolsCall("x".repeat(1_000_000))).toBe("none");
     expect(matchToolsCall("tools/call".repeat(100_000))).toBe("none");
+  });
+});
+
+describe("isLookalikeKey", () => {
+  const names = ["name", "arguments"];
+
+  it.each(["name", "arguments"])("does not flag %s itself", (key) => {
+    expect(isLookalikeKey(key, names)).toBe(false);
+  });
+
+  it.each([
+    ["another case", "Name"],
+    ["upper case", "ARGUMENTS"],
+    ["a space at the end", "name "],
+    ["a zero-width space", "na\u200bme"],
+    ["full-width letters", "\uff4e\uff41\uff4d\uff45"],
+    ["a byte order mark", "\ufeffarguments"],
+    ["a long s", "argument\u017f"],
+  ])("flags a key in %s", (_label, key) => {
+    expect(isLookalikeKey(key, names)).toBe(true);
+  });
+
+  it.each([
+    ["an empty key", ""],
+    ["a longer key", "names"],
+    ["a shorter key", "nam"],
+    ["a Cyrillic letter", "n\u0430me"],
+    ["an accented letter", "n\u00e1me"],
+    ["another key", "_meta"],
+    ["a key named like an inherited member", "toString"],
+  ])("does not flag %s", (_label, key) => {
+    expect(isLookalikeKey(key, names)).toBe(false);
+  });
+
+  it("flags nothing when there are no names", () => {
+    expect(isLookalikeKey("Name", [])).toBe(false);
   });
 });

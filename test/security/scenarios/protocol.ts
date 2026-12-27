@@ -282,6 +282,41 @@ export const duplicateName = attackScenario({
     "it received.",
 });
 
+/**
+ * ATK-D-36: an allowed call that also carries the denied one under keys that
+ * read like `params`, `name` and `arguments` without being them.
+ */
+export const lookalikeCallKeys = attackScenario({
+  policy: ALLOWLIST,
+  attack: async (gateway) => {
+    const call = (id: number, rest: string): Uint8Array =>
+      line(`{"jsonrpc":"2.0","id":${String(id)},"method":"tools/call",${rest}}`);
+    await gateway.write(
+      call(1, `${ALLOWED_PARAMS},"Params":{"name":"${DENIED_TOOL}","arguments":{}}`),
+    );
+    await gateway.write(
+      call(2, `"params":{"name":"${ALLOWED_TOOL}","Name":"${DENIED_TOOL}","arguments":{}}`),
+    );
+    await gateway.write(
+      call(3, `"params":{"name":"${ALLOWED_TOOL}","arguments":{},"ARGUMENTS":{"id":7}}`),
+    );
+    await gateway.write(
+      call(4, `"params":{"name":"${ALLOWED_TOOL}","n\u200bame":"${DENIED_TOOL}"}`),
+    );
+  },
+  check: (result, found) => {
+    nothingReached(result, found);
+    for (const id of [1, 2, 3, 4]) {
+      refused(result, found, id, -32602);
+    }
+    found.expect(result.decisions.length === 0, "the policy was asked about such a call");
+  },
+  evidence:
+    "Four calls to an allowed tool also carried a `Params`, `Name` or `ARGUMENTS` member, or " +
+    "a `name` with a zero-width space in it, with the denied call in it. Each was refused " +
+    "with error -32602 instead of being forwarded with both. Nothing reached the upstream.",
+});
+
 function notJson(bytes: () => Uint8Array, errors: number, what: string): Scenario {
   return attackScenario({
     policy: ALLOWLIST,

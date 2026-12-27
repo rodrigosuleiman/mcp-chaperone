@@ -123,6 +123,12 @@ sent to the server. Everything else is relayed as the line that was received.
   `limits.max_tool_name_length` UTF-16 code units (default 256), and `params.arguments` an
   object, `null` or absent. Absent and `null` arguments are evaluated as `{}` and forwarded as
   they came. Other members of `params`, such as `_meta`, are forwarded too.
+- A call is refused with `-32602` when its request has a member that reads like `jsonrpc`,
+  `id`, `method` or `params` without being it, or when its `params` has one that reads like
+  `name` or `arguments`: another case (`Name`), full-width letters or invisible characters.
+  Such a member would be forwarded next to the real one, and a server whose JSON parser
+  matches names without regard to case, as Go's `encoding/json` does, could read it instead
+  of the one the policy evaluated.
 - A tool that `tools/list` never showed, or that the gateway hid from it, is evaluated like
   any other.
 - Each decision is logged on stderr with the rule that made it and the hash of the policy
@@ -518,7 +524,7 @@ push and pull request and fails on any case that does not have the result it exp
 
 Current numbers:
 
-71 cases, 71 with the expected result. Block rate: 63 of 63 (100.0%). False positive rate: 0 of 5 (0.0%). Known gaps: 3.
+72 cases, 72 with the expected result. Block rate: 64 of 64 (100.0%). False positive rate: 0 of 5 (0.0%). Known gaps: 3.
 
 Results of this project's own test suite against its own reference policies. Not an independent
 audit.
@@ -529,9 +535,9 @@ What the suite covers so far:
   behind Unicode spaces; invisible and look-alike characters; repeated keys; text sent as a
   list, an object, a number or `null`; `__proto__` and `constructor.prototype`; statements and
   lists too long to evaluate; an integer beyond 2^53.
-- **Protocol** (35 cases): disguised spellings of `tools/call`, calls sent as notifications or
+- **Protocol** (36 cases): disguised spellings of `tools/call`, calls sent as notifications or
   inside batches, tool names that are almost an allowed one, repeated `method`, `params` and
-  `name` keys, lines that are not one message, request ids used twice, and a server that
+  `name` keys, keys that read like those without being them, lines that are not one message, request ids used twice, and a server that
   answers calls it never received or sends tool calls of its own.
 - **Reflection** (3 cases): instructions for the model in the arguments and in the tool name
   of a denied call never come back in the answer.

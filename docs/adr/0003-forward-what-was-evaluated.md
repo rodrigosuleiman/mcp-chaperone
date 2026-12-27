@@ -92,9 +92,20 @@ written back as `null`. The policy would be asked about a number and the server 
   handling.
 - Every tool call is parsed twice and serialized once. This is on the path of every call and
   is part of what the performance measurements have to cover.
+- "The same text" is not "the same reading" for a server that matches member names loosely.
+  Go's `encoding/json` ignores case, so to it `{"name":"echo","Name":"shell"}` names `shell`,
+  while the policy evaluated `echo`; and other members of the request are forwarded as they
+  are. A tool call whose request has a member that reads like `jsonrpc`, `id`, `method` or
+  `params` without being it, or whose `params` has one that reads like `name` or `arguments`
+  (another case, full-width letters, invisible characters), is therefore refused with
+  `-32602`. The members of `arguments` are not checked this way, because their names belong to
+  the tool: a call that carries `sql` and `SQL` is forwarded with both, and a policy for a
+  server that reads names loosely has to deny the other spellings itself.
 - Responses are not touched: the answer to an allowed call is relayed as the server wrote it.
 - This covers what goes through the enforcer, which is every request whose method is
   `tools/call`. It does not cover a message that repeats `method` in its envelope with
   `tools/call` first and something else last: the gateway reads the last one and relays the
-  line as received, and a server that keeps the first value would run a tool. Refusing client
-  messages that repeat an envelope key closes it and is still to be done.
+  line as received, and a server that keeps the first value would run a tool. The same goes for
+  a relayed message with a `Method` key next to `method`, for a server that ignores the case of
+  member names. Refusing client messages that repeat an envelope key, or that carry a key that
+  reads like one, closes both and is still to be done.

@@ -180,7 +180,7 @@ test:security` runs them against the compiled gateway and writes `docs/security-
   unreadable or gone changes nothing: the policy in force stays in force and the problems are
   logged as an error, once. Calls already decided are not decided again. `run` exits with
   code `1` when the directory of the policy file cannot be watched.
-- Attack suite: 67 new cases on the encoding and shape of arguments, on the protocol and on
+- Attack suite: 68 new cases on the encoding and shape of arguments, on the protocol and on
   reflection of what a denied call carried, run against the compiled gateway with three
   reference policies (`generic-allowlist.yaml`, `postgres-readonly.yaml` and
   `argument-shapes.yaml` in `test/security/policies`). Cases that are one tool call judged by
@@ -191,6 +191,12 @@ test:security` runs them against the compiled gateway and writes `docs/security-
 
 ### Fixed
 
+- A `tools/call` request that carried a member named almost like `params`, `name` or
+  `arguments` (`Params`, `NAME`, a zero-width space in the name) next to the real one was
+  forwarded with both when the policy allowed the real one. A server whose JSON parser matches
+  member names without regard to case, as Go's `encoding/json` does, could then run the tool
+  or the arguments the policy never evaluated. Such a request is now refused with `-32602`,
+  and so is one with a look-alike of `jsonrpc`, `id` or `method`.
 - The executable exits quietly when its output pipe is closed instead of printing a stack trace.
 - The gateway no longer hangs when the client stops reading its output without closing it.
   Once the gateway is shutting down, or the upstream is gone, a client that takes nothing for
