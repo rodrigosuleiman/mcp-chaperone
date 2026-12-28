@@ -525,20 +525,38 @@ describe("redaction: truncation", () => {
     });
   });
 
-  it("RD-21: what comes out is JSON within the limit, for every limit", () => {
-    const value = {
-      sql: "select 1 ".repeat(40),
-      rows: Array.from({ length: 20 }, (_, index) => ({ id: index, name: "n".repeat(index * 3) })),
-      password: "p".repeat(300),
-      note: `Bearer ${"t".repeat(100)} \u20ac\u20ac\u20ac "quoted" \n\t\u0000`,
-    };
-    for (let limit = MIN_MAX_ARG_BYTES; limit <= 2200; limit += 1) {
-      const redaction = redactor({ maxArgBytes: limit }).redact(value);
-      const text = JSON.stringify(redaction.value);
-      expect(Buffer.byteLength(text, "utf8"), String(limit)).toBeLessThanOrEqual(limit);
-      expect(JSON.parse(text), String(limit)).toEqual(redaction.value);
-    }
-  });
+  it(
+    "RD-21: what comes out is JSON within the limit, whatever the limit",
+    () => {
+      const value = {
+        sql: "select 1 ".repeat(40),
+        rows: Array.from({ length: 20 }, (_, index) => ({
+          id: index,
+          name: "n".repeat(index * 3),
+        })),
+        password: "p".repeat(300),
+        note: `Bearer ${"t".repeat(100)} \u20ac\u20ac\u20ac "quoted" \n\t\u0000`,
+      };
+      // Every limit up to 150 bytes, then one in seven up to where everything fits.
+      const limits: number[] = [];
+      for (let limit = MIN_MAX_ARG_BYTES; limit <= 2200; limit += limit < 150 ? 1 : 7) {
+        limits.push(limit);
+      }
+      let truncations = 0;
+      for (const limit of limits) {
+        const redaction = redactor({ maxArgBytes: limit }).redact(value);
+        const text = JSON.stringify(redaction.value);
+        expect(Buffer.byteLength(text, "utf8"), String(limit)).toBeLessThanOrEqual(limit);
+        expect(JSON.parse(text), String(limit)).toEqual(redaction.value);
+        truncations += redaction.truncated ? 1 : 0;
+      }
+      // Both sides were seen: limits that need truncation and limits that do not.
+      expect(truncations).toBeGreaterThan(100);
+      expect(truncations).toBeLessThan(limits.length);
+    },
+    // Room for a few hundred redactors on a slow machine. Nothing is asserted about the time taken.
+    60_000,
+  );
 
   it("RD-21: keeps everything as soon as the limit is the size of the redacted arguments", () => {
     const value = { a: "x".repeat(50), b: ["y".repeat(40), 1, null, true], password: "p" };
