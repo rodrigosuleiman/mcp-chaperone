@@ -27,6 +27,44 @@ export interface Loaded {
   readonly policy: Policy;
 }
 
+/** Runs `load`. Problems of a configuration or policy file are written to stderr and `undefined` is returned. */
+function orReport<T>(stderr: Writable, load: () => T): T | undefined {
+  try {
+    return load();
+  } catch (error) {
+    if (error instanceof ConfigError) {
+      report(stderr, error);
+      return undefined;
+    }
+    throw error;
+  }
+}
+
+/**
+ * Loads the configuration alone. Problems are written to stderr, one per
+ * line, and `undefined` is returned.
+ */
+export function loadConfigOrReport(
+  selection: ConfigSelection,
+  deps: Pick<CliDeps, "env" | "cwd" | "stderr">,
+): GatewayConfig | undefined {
+  const path = configPath(selection.config, deps.env);
+  if (path === undefined) {
+    deps.stderr.write(NO_CONFIG_TEXT);
+    return undefined;
+  }
+  return orReport(deps.stderr, () =>
+    loadConfig({
+      path,
+      env: deps.env,
+      cwd: deps.cwd,
+      ...(selection.upstreamCommand === undefined
+        ? {}
+        : { upstreamCommand: selection.upstreamCommand }),
+    }),
+  );
+}
+
 /**
  * Loads the configuration and the policy file it names. Problems are
  * written to stderr, one per line, and `undefined` is returned.
@@ -35,26 +73,9 @@ export function loadOrReport(
   selection: ConfigSelection,
   deps: Pick<CliDeps, "env" | "cwd" | "stderr">,
 ): Loaded | undefined {
-  const path = configPath(selection.config, deps.env);
-  if (path === undefined) {
-    deps.stderr.write(NO_CONFIG_TEXT);
+  const config = loadConfigOrReport(selection, deps);
+  if (config === undefined) {
     return undefined;
   }
-  try {
-    const config = loadConfig({
-      path,
-      env: deps.env,
-      cwd: deps.cwd,
-      ...(selection.upstreamCommand === undefined
-        ? {}
-        : { upstreamCommand: selection.upstreamCommand }),
-    });
-    return { config, policy: loadPolicy(config.policy.path) };
-  } catch (error) {
-    if (error instanceof ConfigError) {
-      report(deps.stderr, error);
-      return undefined;
-    }
-    throw error;
-  }
+  return orReport(deps.stderr, () => ({ config, policy: loadPolicy(config.policy.path) }));
 }

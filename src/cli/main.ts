@@ -1,6 +1,7 @@
 import { Command, CommanderError, Option } from "commander";
 
 import { VERSION } from "../version.js";
+import { dbMigrateCommand, dbStatusCommand } from "./db.js";
 import type { CliDeps } from "./deps.js";
 import { EXIT_OK, EXIT_USAGE } from "./exit-codes.js";
 import { exitOnBrokenPipe } from "./pipes.js";
@@ -161,6 +162,31 @@ export async function main(argv: readonly string[], deps: RunDeps): Promise<numb
           deps,
         ),
       );
+    });
+
+  const db = program
+    .command("db")
+    .description("bring the schema of the audit database up to date, or see which version it is at")
+    .helpCommand(false);
+
+  db.command("migrate")
+    .description(
+      "apply the migrations the database is missing, each in a transaction of its own; " +
+        "nothing else ever changes the schema",
+    )
+    .option(CONFIG_OPTION, CONFIG_HELP)
+    .action((options: CommandOptions) => {
+      outcome.code = dbMigrateCommand(options.config, deps);
+    });
+
+  db.command("status")
+    .description(
+      "print the version of the database schema and the version this gateway needs; " +
+        "exits 0 when they are the same and 1 when they are not",
+    )
+    .option(CONFIG_OPTION, CONFIG_HELP)
+    .action((options: CommandOptions) => {
+      outcome.code = dbStatusCommand(options.config, deps);
     });
 
   try {

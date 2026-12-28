@@ -35,7 +35,7 @@
     "dist"
   ],
   "scripts": {
-    "build": "node scripts/clean.js && tsc -p tsconfig.build.json",
+    "build": "node scripts/clean.js && tsc -p tsconfig.build.json && node scripts/copy-migrations.js",
     "lint": "eslint . && prettier --check .",
     "format": "prettier --write .",
     "typecheck": "tsc --noEmit",
@@ -44,6 +44,8 @@
     "test:e2e": "npm run build && vitest run --project e2e",
     "test:security": "npm run build && node --expose-gc test/security/runner.ts",
     "test:coverage": "npm run build && vitest run --project unit --project property --project integration --coverage",
+    "db:up": "docker compose up --detach --wait",
+    "db:down": "docker compose down --volumes",
     "check": "npm run lint && npm run typecheck && npm test && npm run test:integration && npm run test:e2e && npm run test:coverage"
   },
   "devDependencies": {
@@ -52,6 +54,7 @@
     "@modelcontextprotocol/sdk": "1.32.3",
     "@modelcontextprotocol/server": "2.6.0",
     "@types/node": "24.19.5",
+    "@types/pg": "8.23.1",
     "@vitest/coverage-v8": "5.1.2",
     "eslint": "10.17.0",
     "eslint-config-prettier": "10.2.0",
@@ -63,6 +66,7 @@
   },
   "dependencies": {
     "commander": "^15.1.0",
+    "pg": "^8.23.1",
     "pino": "^10.4.0",
     "re2js": "2.11.0",
     "yaml": "^2.9.1",

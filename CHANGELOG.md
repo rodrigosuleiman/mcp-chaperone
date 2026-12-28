@@ -223,6 +223,28 @@ test:security` runs them against the compiled gateway and writes `docs/security-
   lookaround or a backreference, is too complex, is longer than 1,000 characters or matches
   the empty text is a configuration error with its file, line and column, and so are a list of
   more than 100 patterns and an `audit.max_arg_bytes` below 19.
+- Store: one interface for what the gateway keeps beyond a tool call (the audit trail and the
+  approvers) with two drivers that pass the same contract tests. The PostgreSQL driver sends
+  every value as a parameter, keeps at most five connections with time limits to connect and
+  per statement, bounds how many operations may wait, serializes appends to the audit trail
+  across processes with an advisory lock and chains each event to the one before it with
+  SHA-256. Strings PostgreSQL cannot hold (a NUL character, half of a surrogate pair) are
+  escaped when written and restored when read, so that no event is lost because of what it
+  contains. The memory driver keeps the most recent 10,000 events and is for tests and for
+  trying the gateway. An audit event larger than 1 MiB is refused.
+- Database migrations: numbered, forward-only SQL files, each applied in a transaction under
+  a lock, so that concurrent runs do not conflict and a failed migration leaves nothing
+  behind. The first one creates the audit, approval and approver tables.
+- `chaperone db migrate` and `chaperone db status`. `status` exits 0 when the schema is the
+  one this version works with and 1 when it is not.
+- `chaperone run` opens the store at startup and never migrates it: with `store.driver:
+postgres` it exits with 78, saying to run `chaperone db migrate`, on a schema that is not the
+  one it works with, and with 1 when the database cannot be used. Nothing is written to the
+  database yet.
+- Docker Compose file and `npm run db:up` / `db:down` for a development database. The
+  integration tests of the store run against a real PostgreSQL, in continuous integration on
+  Linux and macOS; there a missing database is an error, not a skip.
+- ADR-0006: PostgreSQL as the only durable store.
 
 ### Fixed
 

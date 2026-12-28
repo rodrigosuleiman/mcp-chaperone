@@ -14,7 +14,8 @@ actions, and a tamper-evident audit trail. Sits between any MCP client and serve
 > that check a policy and say what it decides about a call (`chaperone policy lint`,
 > `chaperone policy test`).
 > **Approvals and the audit trail are not implemented yet: a call that requires approval is
-> denied, and decisions are only logged.** The gateway is being built in small, reviewed pull
+> denied, and decisions are only logged.** The [database](#the-database) they will be kept in
+> exists, and nothing is written to it yet. The gateway is being built in small, reviewed pull
 > requests.
 
 ## What it will do
@@ -94,6 +95,45 @@ store:
   holds the upstream back while the gateway is relaying, but once the gateway is shutting down
   or the upstream is gone, output the client leaves unread for `upstream.shutdown_grace_ms` is
   discarded and the gateway exits.
+
+## The database
+
+The audit trail and the approvals are kept in PostgreSQL, the only store that keeps anything
+([ADR-0006](docs/adr/0006-postgresql-only-durable-store.md)). The gateway opens it and checks
+its schema at startup. **Nothing is written to it yet.**
+
+```yaml
+store:
+  driver: postgres
+  url: ${CHAPERONE_DATABASE_URL} # postgres://user:password@host:5432/database
+```
+
+```sh
+chaperone db status    # schema version, expected version; exit code 0 when they match, 1 otherwise
+chaperone db migrate   # applies what is missing, each migration in a transaction of its own
+```
+
+- **Only `db migrate` changes the schema.** `chaperone run` never does: on a database that was
+  not migrated, or that a newer version migrated, it logs what to do and exits with 78 before
+  starting the server. On a database it cannot reach it exits with 1.
+- Migrations are numbered SQL files, applied in order and only forward. Two `db migrate` at
+  the same time do not conflict; one that fails is rolled back whole and is not recorded.
+- The connection URL is never printed or logged, and neither is anything the database
+  answers except its five-character error code. The variables whose name starts with
+  `CHAPERONE_`, this URL among them, do not reach the server the gateway starts.
+- Each process keeps at most five connections, gives up connecting after 5 seconds and on a
+  statement after 10, and refuses further operations while 1,000 are already waiting. A
+  database that is down or slow makes operations fail; it does not make the gateway hang.
+- Every value is sent to the database as a parameter. Nothing a client or a model supplies
+  is ever made part of a statement.
+- A string PostgreSQL cannot hold (one with a NUL character or half of a surrogate pair) is
+  stored as `[ESCAPED]` followed by the string as JSON text, and read back as it was. Someone
+  reading the tables with SQL sees that form in the rows that needed it.
+- An audit event is at most 1 MiB of JSON; a larger one is refused, never cut.
+
+With `store.driver: memory` there is no database: nothing survives the process, only the
+10,000 most recent audit events are kept, and the `db` commands exit with 78. It is for tests
+and for trying the gateway, not for running it.
 
 ## What happens to a tool call
 
@@ -581,20 +621,21 @@ npm ci
 npm run check   # lint, typecheck, every test layer and the coverage gates
 ```
 
-| Script                     | What it does                                             |
-| -------------------------- | -------------------------------------------------------- |
-| `npm run build`            | compiles to `dist/`                                      |
-| `npm run lint`             | ESLint and Prettier in check mode                        |
-| `npm run typecheck`        | `tsc --noEmit`                                           |
-| `npm test`                 | unit and property tests                                  |
-| `npm run test:integration` | integration tests against the compiled binary            |
-| `npm run test:e2e`         | end-to-end tests with the official MCP SDKs              |
-| `npm run test:security`    | attack suite; writes `docs/security-report.md`           |
-| `npm run test:coverage`    | unit, property and integration tests with coverage gates |
-| `npm run check`            | everything above except the attack suite; must be green  |
+| Script                     | What it does                                                                                                       |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `npm run build`            | compiles to `dist/`                                                                                                |
+| `npm run lint`             | ESLint and Prettier in check mode                                                                                  |
+| `npm run typecheck`        | `tsc --noEmit`                                                                                                     |
+| `npm test`                 | unit and property tests                                                                                            |
+| `npm run test:integration` | integration tests against the compiled binary and, when `CHAPERONE_TEST_DATABASE_URL` names one, a real PostgreSQL |
+| `npm run db:up`, `db:down` | starts and removes a PostgreSQL for development with Docker Compose                                                |
+| `npm run test:e2e`         | end-to-end tests with the official MCP SDKs                                                                        |
+| `npm run test:security`    | attack suite; writes `docs/security-report.md`                                                                     |
+| `npm run test:coverage`    | unit, property and integration tests with coverage gates                                                           |
+| `npm run check`            | everything above except the attack suite; must be green                                                            |
 
-Continuous integration runs the same steps on Linux and macOS with Node.js 24 and 26, and the
-attack suite in a workflow of its own.
+Continuous integration runs the same steps on Linux and macOS with Node.js 24 and 26, against
+a PostgreSQL started for the job, and the attack suite in a workflow of its own.
 
 Protocol facts the gateway relies on are recorded, with links to the specification, in
 [docs/protocol-notes.md](docs/protocol-notes.md).

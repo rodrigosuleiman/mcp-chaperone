@@ -9,6 +9,8 @@ import { createPolicyHolder, reloadPolicy, watchPolicyFile } from "../policy/ind
 import type { PolicyReload, PolicyWatch, PolicyWatchOptions } from "../policy/index.js";
 import { startProxy } from "../proxy/index.js";
 import type { ProxyEvent, ProxyExit, RunningProxy, StartProxyOptions } from "../proxy/index.js";
+import { latestSchemaVersion, openStore, StoreError } from "../store/index.js";
+import type { Store, StoreSelection } from "../store/index.js";
 import {
   buildUpstreamEnv,
   exitCodeFor,
@@ -28,6 +30,8 @@ export interface RunDeps extends CliDeps {
   readonly instanceId?: () => string;
   /** Replaces the clock used for log timestamps. For tests. */
   readonly now?: () => number;
+  /** Replaces the store that is opened. For tests. */
+  readonly openStore?: (selection: StoreSelection) => Store;
   /** Replaces the watcher of the policy file. For tests. */
   readonly watchPolicy?: (options: PolicyWatchOptions) => PolicyWatch;
 }
@@ -179,6 +183,55 @@ function conclude(log: Logger, exit: ProxyExit): number {
   return EXIT_OK;
 }
 
+/**
+ * Opens the store of the configuration and checks that its schema is the one
+ * this version works with. The gateway never changes the schema by itself:
+ * with any other version it does not start, and says how to migrate.
+ * Returns the store, or the exit code when it cannot be used.
+ */
+async function openCheckedStore(
+  config: GatewayConfig,
+  deps: RunDeps,
+  log: Logger,
+): Promise<Store | number> {
+  let store: Store;
+  try {
+    store = (deps.openStore ?? openStore)(config.store);
+  } catch (error) {
+    if (!(error instanceof StoreError)) {
+      throw error;
+    }
+    log.error({ reason: error.problem }, "the store cannot be opened: check store.url");
+    return EXIT_CONFIG;
+  }
+  let schema: number;
+  try {
+    schema = await store.schemaVersion();
+  } catch (error) {
+    await store.close();
+    if (!(error instanceof StoreError)) {
+      throw error;
+    }
+    log.error(
+      { reason: error.problem, sqlState: error.sqlState },
+      "the database of the store cannot be used",
+    );
+    return EXIT_ERROR;
+  }
+  const expected = latestSchemaVersion();
+  if (schema !== expected) {
+    await store.close();
+    log.error(
+      { schema, expected },
+      schema < expected
+        ? "the database schema is older than this version of chaperone needs: run 'chaperone db migrate'"
+        : "the database schema is newer than this version of chaperone: upgrade chaperone",
+    );
+    return EXIT_CONFIG;
+  }
+  return store;
+}
+
 function proxyOptions(
   config: GatewayConfig,
   deps: RunDeps,
@@ -224,8 +277,13 @@ function proxyOptions(
  *   changes. A valid file replaces the policy in force at once, for tool
  *   calls and tool lists alike; anything else is logged as an error and
  *   changes nothing. A call already decided is not decided again.
+ * - With `store.driver: postgres`, the database must be reachable and its
+ *   schema at the version this gateway works with, or nothing starts: exit
+ *   code 78 and the instruction to run `chaperone db migrate` for a schema
+ *   that is not, 1 for a database that cannot be used. The gateway never
+ *   migrates by itself.
  * - The client's input is not read before the configuration is loaded, the
- *   policy file is checked and the upstream has started. A failure at any of
+ *   policy file is checked, the store is checked and the upstream has started. A failure at any of
  *   these steps is reported on stderr and ends the process with an error code.
  * - `SIGTERM`, `SIGINT` and `SIGHUP` shut down the same way as the client
  *   closing its end: the upstream is ended in stages and the gateway exits
@@ -272,6 +330,11 @@ export async function runCommand(selection: ConfigSelection, deps: RunDeps): Pro
   const log = loggerFor("run");
   const proxyLog = loggerFor("proxy");
 
+  const store = await openCheckedStore(config, deps, log);
+  if (typeof store === "number") {
+    return store;
+  }
+
   let policyWatch: PolicyWatch | undefined;
   if (config.policy.watch) {
     const policyLog = loggerFor("policy");
@@ -296,6 +359,7 @@ export async function runCommand(selection: ConfigSelection, deps: RunDeps): Pro
         { error: nameOf(error) },
         "the policy file cannot be watched for changes: fix that or set policy.watch to false",
       );
+      await store.close();
       return EXIT_ERROR;
     }
   }
@@ -360,5 +424,6 @@ export async function runCommand(selection: ConfigSelection, deps: RunDeps): Pro
     for (const cleanup of cleanups) {
       cleanup();
     }
+    await store.close();
   }
 }

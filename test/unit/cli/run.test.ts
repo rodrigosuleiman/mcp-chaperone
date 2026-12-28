@@ -11,6 +11,8 @@ import { loadPolicy } from "../../../src/policy/index.js";
 import type { PolicyReload } from "../../../src/policy/index.js";
 import type { ProxyEvent, ProxyExit } from "../../../src/proxy/index.js";
 import type { UpstreamExit } from "../../../src/upstream/index.js";
+import { createMemoryStore, StoreError } from "../../../src/store/index.js";
+import type { Store, StoreSelection } from "../../../src/store/index.js";
 import { UpstreamStartError } from "../../../src/upstream/index.js";
 import {
   CONFIG_TEXT,
@@ -321,6 +323,221 @@ describe("run: starting the proxy", () => {
     });
     proxy.end();
     await running;
+  });
+});
+
+describe("run: the store", () => {
+  const POSTGRES = CONFIG_TEXT.replace(
+    "driver: memory",
+    "driver: postgres\n  url: postgres://gateway:hunter2@db.internal/audit",
+  );
+
+  function storeAt(
+    version: number | StoreError,
+    closes: { count: number } = { count: 0 },
+  ): (selection: StoreSelection) => Store {
+    return () => ({
+      ...createMemoryStore(),
+      schemaVersion: () =>
+        typeof version === "number" ? Promise.resolve(version) : Promise.reject(version),
+      close: () => {
+        closes.count += 1;
+        return Promise.resolve();
+      },
+    });
+  }
+
+  it("opens the store the configuration names, before the policy is watched or the upstream started", async () => {
+    const order: string[] = [];
+    const opened: StoreSelection[] = [];
+    const proxy = fakeProxy();
+    const watch = fakePolicyWatch();
+    const process = fakeProcess({
+      startProxy: (options) => {
+        order.push("proxy");
+        return proxy.start(options);
+      },
+      watchPolicy: (options) => {
+        order.push("watch");
+        return watch.start(options);
+      },
+      openStore: (selection) => {
+        order.push("store");
+        opened.push(selection);
+        return storeAt(1)(selection);
+      },
+    });
+    const running = runCommand({ config: files.config(POSTGRES), ...NO_COMMAND }, process.deps);
+    await settle();
+
+    expect(order).toEqual(["store", "watch", "proxy"]);
+    expect(opened).toEqual([
+      { driver: "postgres", url: "postgres://gateway:hunter2@db.internal/audit" },
+    ]);
+    proxy.end();
+    expect(await running).toBe(0);
+  });
+
+  it.each([
+    [
+      0,
+      "the database schema is older than this version of chaperone needs: run 'chaperone db migrate'",
+    ],
+    [2, "the database schema is newer than this version of chaperone: upgrade chaperone"],
+  ])(
+    "CL-12 exits 78 and says what to do when the schema is at version %i, and starts nothing",
+    async (version, msg) => {
+      const closes = { count: 0 };
+      const proxy = fakeProxy();
+      const watch = fakePolicyWatch();
+      const process = fakeProcess({
+        startProxy: proxy.start,
+        watchPolicy: watch.start,
+        openStore: storeAt(version, closes),
+      });
+
+      const code = await runCommand(
+        { config: files.config(POSTGRES), ...NO_COMMAND },
+        process.deps,
+      );
+
+      expect(code).toBe(78);
+      expect(process.logs()).toEqual([
+        {
+          level: "error",
+          time: NOW,
+          instance: INSTANCE,
+          component: "run",
+          schema: version,
+          expected: 1,
+          msg,
+        },
+      ]);
+      expect(process.stdout()).toBe("");
+      expect(proxy.started).toEqual([]);
+      expect(watch.started).toEqual([]);
+      expect(process.handlers()).toBe(0);
+      expect(closes.count).toBe(1);
+    },
+  );
+
+  it("CL-32 exits 1 when the database cannot be used, naming the reason and never the URL", async () => {
+    for (const [error, record] of [
+      [new StoreError("unavailable"), { reason: "unavailable" }],
+      [new StoreError("timeout", { sqlState: "57014" }), { reason: "timeout", sqlState: "57014" }],
+    ] as const) {
+      const closes = { count: 0 };
+      const proxy = fakeProxy();
+      const process = fakeProcess({ startProxy: proxy.start, openStore: storeAt(error, closes) });
+
+      const code = await runCommand(
+        { config: files.config(POSTGRES), ...NO_COMMAND },
+        process.deps,
+      );
+
+      expect(code).toBe(1);
+      expect(process.logs()).toEqual([
+        {
+          level: "error",
+          time: NOW,
+          instance: INSTANCE,
+          component: "run",
+          ...record,
+          msg: "the database of the store cannot be used",
+        },
+      ]);
+      expect(process.stderr()).not.toMatch(/hunter2|db\.internal/);
+      expect(proxy.started).toEqual([]);
+      expect(closes.count).toBe(1);
+    }
+  });
+
+  it("exits 78 for a store.url that is not a PostgreSQL URL, without repeating it", async () => {
+    const proxy = fakeProxy();
+    const process = fakeProcess({ startProxy: proxy.start });
+    const deps: RunDeps = { ...process.deps };
+    delete (deps as { openStore?: unknown }).openStore;
+    const file = files.config(
+      CONFIG_TEXT.replace("driver: memory", "driver: postgres\n  url: mysql://u:hunter2@h/db"),
+    );
+
+    expect(await runCommand({ config: file, ...NO_COMMAND }, deps)).toBe(78);
+
+    expect(process.logs()).toEqual([
+      {
+        level: "error",
+        time: NOW,
+        instance: INSTANCE,
+        component: "run",
+        reason: "invalid_url",
+        msg: "the store cannot be opened: check store.url",
+      },
+    ]);
+    expect(process.stderr()).not.toContain("hunter2");
+    expect(proxy.started).toEqual([]);
+  });
+
+  it("opens the memory store by default when the configuration names it", async () => {
+    const proxy = fakeProxy();
+    const process = fakeProcess({ startProxy: proxy.start });
+    const deps: RunDeps = { ...process.deps };
+    delete (deps as { openStore?: unknown }).openStore;
+    const running = runCommand({ config: files.config(), ...NO_COMMAND }, deps);
+    await settle();
+    expect(proxy.started).toHaveLength(1);
+    proxy.end();
+    expect(await running).toBe(0);
+  });
+
+  it("does not hide an error that is not the store's, when opening it or when asking its version", async () => {
+    const opening = fakeProcess({
+      openStore: () => {
+        throw new TypeError("opening");
+      },
+    });
+    await expect(
+      runCommand({ config: files.config(), ...NO_COMMAND }, opening.deps),
+    ).rejects.toThrow("opening");
+
+    const closes = { count: 0 };
+    const asking = fakeProcess({
+      openStore: storeAt(new RangeError("asking") as never, closes),
+    });
+    await expect(
+      runCommand({ config: files.config(), ...NO_COMMAND }, asking.deps),
+    ).rejects.toThrow("asking");
+    expect(closes.count).toBe(1);
+  });
+
+  it("closes the store when the gateway ends, however it ends", async () => {
+    // After the upstream is gone.
+    const closes = { count: 0 };
+    const proxy = fakeProxy();
+    const process = fakeProcess({ startProxy: proxy.start, openStore: storeAt(1, closes) });
+    const running = runCommand({ config: files.config(), ...NO_COMMAND }, process.deps);
+    await settle();
+    expect(closes.count).toBe(0);
+    proxy.end();
+    await running;
+    expect(closes.count).toBe(1);
+
+    // When the upstream could not be started.
+    const failed = fakeProcess({
+      startProxy: () => Promise.reject(new UpstreamStartError("spawn failed", "ENOENT")),
+      openStore: storeAt(1, closes),
+    });
+    expect(await runCommand({ config: files.config(), ...NO_COMMAND }, failed.deps)).toBe(1);
+    expect(closes.count).toBe(2);
+
+    // When the policy file cannot be watched.
+    const unwatched = fakeProcess({
+      watchPolicy: () => {
+        throw new Error("cannot watch");
+      },
+      openStore: storeAt(1, closes),
+    });
+    expect(await runCommand({ config: files.config(), ...NO_COMMAND }, unwatched.deps)).toBe(1);
+    expect(closes.count).toBe(3);
   });
 });
 

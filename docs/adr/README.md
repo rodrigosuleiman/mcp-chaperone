@@ -7,10 +7,11 @@ survives longer than the discussion that produced it.
 - An accepted ADR is not edited to change its decision. Write a new ADR that supersedes it and
   update the status of the old one.
 
-| No.                                         | Title                                                                | Status   |
-| ------------------------------------------- | -------------------------------------------------------------------- | -------- |
-| [0001](0001-message-level-proxy.md)         | Message-level proxy, no MCP SDK in the core                          | Accepted |
-| [0002](0002-first-match-deny-by-default.md) | First matching rule wins; deny by default                            | Accepted |
-| [0003](0003-forward-what-was-evaluated.md)  | Forward what was evaluated                                           | Accepted |
-| [0007](0007-patterns-instead-of-parsers.md) | Linear-time patterns and normalizers instead of parsers              | Accepted |
-| [0008](0008-one-connection-one-upstream.md) | One connection, one upstream; coordination only through the database | Accepted |
+| No.                                           | Title                                                                | Status   |
+| --------------------------------------------- | -------------------------------------------------------------------- | -------- |
+| [0001](0001-message-level-proxy.md)           | Message-level proxy, no MCP SDK in the core                          | Accepted |
+| [0002](0002-first-match-deny-by-default.md)   | First matching rule wins; deny by default                            | Accepted |
+| [0003](0003-forward-what-was-evaluated.md)    | Forward what was evaluated                                           | Accepted |
+| [0006](0006-postgresql-only-durable-store.md) | PostgreSQL as the only durable store                                 | Accepted |
+| [0007](0007-patterns-instead-of-parsers.md)   | Linear-time patterns and normalizers instead of parsers              | Accepted |
+| [0008](0008-one-connection-one-upstream.md)   | One connection, one upstream; coordination only through the database | Accepted |

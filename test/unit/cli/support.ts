@@ -8,6 +8,7 @@ import type { ShutdownSignal } from "../../../src/cli/deps.js";
 import type { RunDeps } from "../../../src/cli/run.js";
 import type { PolicyWatch, PolicyWatchOptions } from "../../../src/policy/index.js";
 import type { ProxyExit, RunningProxy, StartProxyOptions } from "../../../src/proxy/index.js";
+import { createMemoryStore } from "../../../src/store/index.js";
 import type { UpstreamExit } from "../../../src/upstream/index.js";
 
 export const INSTANCE = "00000000-0000-4000-8000-000000000001";
@@ -91,6 +92,8 @@ export function fakeProcess(overrides: Partial<RunDeps> = {}): FakeProcess {
         exits.push(code);
       },
       startProxy: () => Promise.reject(new Error("no proxy was expected to start")),
+      // No test connects to a database unless it asks to.
+      openStore: () => createMemoryStore(),
       // No test watches a real directory unless it asks to.
       watchPolicy: () => ({ close: () => undefined }),
       instanceId: () => INSTANCE,

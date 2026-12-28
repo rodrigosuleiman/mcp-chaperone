@@ -46,6 +46,12 @@ macOS with Node.js 24 and 26.
 | End-to-end  | `test/e2e`         | `npm run test:e2e`         |
 | Security    | `test/security`    | `npm run test:security`    |
 
+The integration tests of the store run against a real PostgreSQL, named by
+`CHAPERONE_TEST_DATABASE_URL`. `npm run db:up` starts one with Docker Compose (and
+`npm run db:down` throws it away); the file says which URL to export. Each test file creates
+a schema of its own in that database and drops it afterwards. Without the variable those
+tests are skipped on your machine; in continuous integration a missing database is an error.
+
 Tests must be deterministic: inject the clock and ids, wait for conditions instead of sleeping,
 and never depend on test order or on external network access. A flaky test is fixed or removed,
 never retried.
