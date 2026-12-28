@@ -3,7 +3,7 @@
  * when a test database is named, against PostgreSQL: what one driver does,
  * the other does too.
  */
-import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import {
   auditEventHash,
@@ -196,7 +196,8 @@ describe.each([memoryDriver(), postgresDriver()])("store contract: $name", (driv
     store = await driver.fresh();
   });
 
-  afterAll(async () => {
+  // After every test, not once at the end: a database takes only so many connections.
+  afterEach(async () => {
     await driver.cleanup();
   });
 
