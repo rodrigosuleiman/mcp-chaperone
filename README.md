@@ -9,14 +9,13 @@ actions, and a tamper-evident audit trail. Sits between any MCP client and serve
 
 > **Status: early development.** Do not rely on it to protect anything yet. What exists today is
 > the stdio gateway (`chaperone run`), which applies the policy file to every `tools/call`
-> request, forwards only what the policy allows, leaves the tools the policy denies outright
-> out of `tools/list` and picks up changes to the policy file while it runs, and the commands
-> that check a policy and say what it decides about a call (`chaperone policy lint`,
-> `chaperone policy test`).
-> **Approvals and the audit trail are not implemented yet: a call that requires approval is
-> denied, and decisions are only logged.** The [database](#the-database) they will be kept in
-> exists, and nothing is written to it yet. The gateway is being built in small, reviewed pull
-> requests.
+> request, forwards only what the policy allows, [records every decision](#the-audit-trail)
+> before anything is forwarded, leaves the tools the policy denies outright out of `tools/list`
+> and picks up changes to the policy file while it runs, and the commands that check a policy
+> and say what it decides about a call (`chaperone policy lint`, `chaperone policy test`).
+> **Approvals are not implemented yet: a call that requires approval is denied. The audit
+> trail is written, but the commands that read and verify it are not there yet.** The gateway
+> is being built in small, reviewed pull requests.
 
 ## What it will do
 
@@ -84,8 +83,8 @@ store:
   messages never repeat a value.
 - `audit.redact_keys` and `audit.redact_values` take patterns in the same syntax as the
   policy's `matches` (RE2: no lookahead, lookbehind or backreference). They are compiled when
-  the file is loaded, and one that cannot be used is an error like any other. The audit trail
-  that applies them is not implemented yet.
+  the file is loaded, and one that cannot be used is an error like any other. They decide what
+  the [audit trail](#the-audit-trail) keeps of a call's arguments.
 - The upstream is started directly, never through a shell. It inherits the gateway's
   environment without the variables whose name starts with `CHAPERONE_`, so the gateway's own
   credentials do not reach it.
@@ -100,7 +99,8 @@ store:
 
 The audit trail and the approvals are kept in PostgreSQL, the only store that keeps anything
 ([ADR-0006](docs/adr/0006-postgresql-only-durable-store.md)). The gateway opens it and checks
-its schema at startup. **Nothing is written to it yet.**
+its schema at startup, and writes the [audit trail](#the-audit-trail) to it. Approvals are not
+written yet.
 
 ```yaml
 store:
@@ -132,8 +132,81 @@ chaperone db migrate   # applies what is missing, each migration in a transactio
 - An audit event is at most 1 MiB of JSON; a larger one is refused, never cut.
 
 With `store.driver: memory` there is no database: nothing survives the process, only the
-10,000 most recent audit events are kept, and the `db` commands exit with 78. It is for tests
-and for trying the gateway, not for running it.
+10,000 most recent audit events are kept, and the `db` commands exit with 78. Every audit
+event is written to stderr as one JSON line instead, whatever `logging.level` says. It is for
+tests and for trying the gateway, not for running it.
+
+## The audit trail
+
+Every tool call leaves two events in the `audit_events` table, tied by a `call_id`:
+`call_decision`, written **before** anything is sent to the server, and `call_completed`,
+written when the call has ended.
+
+```yaml
+audit:
+  on_failure: deny # or allow: forward a call even when its decision cannot be recorded
+  max_arg_bytes: 8192 # the most the recorded arguments may take, as JSON
+  redact_keys: ["ssn"] # added to the built-in key patterns
+  redact_values: default # or off, or a list of patterns
+```
+
+- **Nothing is forwarded before its decision is committed.** The gateway waits for the
+  database to confirm the `call_decision` event and only then writes the call to the server.
+  A gateway that dies in between leaves a decision without its completion: evidence that the
+  call may have run.
+- **A decision that cannot be recorded stops the call.** When the database is down, slow or
+  refuses the event, a call the policy allows is answered with
+  `Blocked: the audit log is unavailable.` and nothing reaches the server. With
+  `audit.on_failure: allow` the call is forwarded instead; the gateway warns about that
+  setting every time it starts. A call the policy denies stays denied either way.
+- **An event that did not get into the table is logged whole**, as an error on stderr, with
+  the reason: that record is then the only place the event exists. A `call_completed` that
+  cannot be recorded changes nothing for the client, who already has the answer.
+- **What an event holds.** When, which gateway process, the configured `actor.id`, the
+  operating system user, the upstream's name, the request id with its type (`n:7` for the
+  number 7, `s:7` for the string), the tool, the decision (`allow`, `deny`, or `error` when
+  an allowed call was stopped by the audit itself), the rule and the hash of the policy that
+  decided, and for the completion how the call ended (`forwarded_ok`, `forwarded_tool_error`,
+  `forwarded_rpc_error`, `not_forwarded`, `upstream_unavailable`), how long it took and the
+  size of the answer in bytes. A forwarded call the client cancelled has no outcome and says
+  `cancelled` in its detail: whether the server ran it is not known.
+- **The client's name, its version and the protocol version are whatever the client said.**
+  They describe it; they do not identify it. The trace id is taken from a well-formed
+  `traceparent` in the request's `_meta`.
+- **Arguments are recorded redacted.** A value under a key that looks like a secret
+  (`password`, `token`, `api_key`, `authorization`, `cookie`...) becomes `"[REDACTED]"`, and
+  so does each part of a string that looks like one (a JSON Web Token, `Bearer ...`, an AWS
+  access key id, a PEM private key, a password in a URL). What is left is cut to
+  `audit.max_arg_bytes`. Redaction is by pattern: a secret under an ordinary key and of no
+  known form is recorded as it is. The server always receives the arguments as they came.
+- **The fingerprint** (`args_fingerprint`) is the SHA-256 of the upstream's name, the tool and
+  the arguments as they were evaluated, not as they were redacted: two calls have the same
+  one exactly when they ask for the same thing. A secret with few possible values could in
+  principle be recovered from it by trying them all.
+- **The result of a tool is never recorded**, only its size and whether it reported an error.
+- **Calls the gateway refuses to carry are recorded too**, as denied under the rule id
+  `__malformed__`, with the reason in the event's detail: a `tools/call` that is not shaped
+  like one or reuses an id, one sent as a notification, a method that is a disguised
+  spelling of `tools/call`, and a message that
+  [could be read in two ways](#messages-that-could-be-read-in-two-ways) and names
+  `tools/call` to one of its readers or repeats a key. Such events have no arguments and no
+  fingerprint.
+- **The gateway itself is on record**: `gateway_start` and `gateway_stop` (with how it ended
+  and its exit code), and `policy_reload` for every change of the policy file, accepted (with
+  the hash it replaced) or rejected (with what was wrong; the hash is the one that stays in
+  force). With `audit.on_failure: deny`, a gateway that cannot record its own start does not
+  start.
+- Events of one gateway are written one at a time, in the order things happened, and each is
+  chained to the one before it by a hash. Recording takes five round trips to the database
+  per event, and **while a decision is being recorded the gateway reads nothing further from
+  the client**: a slow database slows every message down, and one that is down delays each
+  call by up to the connection time limit before it is denied.
+- An event is at most 1 MiB. With `audit.max_arg_bytes` raised near that, or a tool name of
+  that size allowed, events stop fitting, and a call whose event does not fit is treated like
+  any other that cannot be recorded.
+- `audit.hash_chain: false` has no effect: events are always chained. The commands that
+  read, export and verify the trail, and the trigger that makes the table insert-only, are
+  not part of this version yet.
 
 ## What happens to a tool call
 
@@ -148,6 +221,7 @@ sent to the server. Everything else is relayed as the line that was received, un
 | matches no rule                                     | `Blocked by policy: no rule allows this tool call.`          | no                 |
 | cannot be evaluated                                 | `Blocked by policy: the call could not be evaluated safely.` | no                 |
 | requires approval                                   | a denial: approvals are not implemented yet                  | no                 |
+| is allowed, and the decision cannot be recorded     | `Blocked: the audit log is unavailable.`                     | no                 |
 | is not shaped like a tool call                      | JSON-RPC error `-32602`                                      | no                 |
 | is a notification, or spells the method differently | nothing, or JSON-RPC error `-32601`                          | no                 |
 

@@ -17,6 +17,9 @@ export const MEMORY_STORE_APPROVAL_TEXT = "approvals require the postgres store"
 export const APPROVAL_UNAVAILABLE_TEXT =
   "This action requires human approval, which this version of the gateway cannot ask for.";
 
+/** Answer to a call the policy allows whose decision could not be put on record. */
+export const AUDIT_UNAVAILABLE_TEXT = "Blocked: the audit log is unavailable.";
+
 /**
  * Why a call was denied.
  *
@@ -27,6 +30,9 @@ export const APPROVAL_UNAVAILABLE_TEXT =
  * - `not_serializable`: the request could not be written back as JSON.
  * - `too_large`: written back as JSON, the request is longer than a message may be.
  * - `failure`: something threw.
+ * - `audit_unavailable`: the policy allowed the call, and the decision could
+ *   not be recorded. Never an answer of the enforcer: whoever records the
+ *   decision denies with it.
  */
 export type DenialCause =
   | "rule"
@@ -35,7 +41,8 @@ export type DenialCause =
   | "approval_unavailable"
   | "not_serializable"
   | "too_large"
-  | "failure";
+  | "failure"
+  | "audit_unavailable";
 
 /**
  * What is wrong with a `tools/call` request that is not shaped like one.
@@ -52,6 +59,13 @@ export type MalformedProblem = "params" | "name" | "name_too_long" | "arguments"
 /** The members of `params` that decide the call. */
 const CALL_KEYS: readonly string[] = ["name", "arguments"];
 
+/** The call a request asks for, as the policy evaluated it. */
+export interface EvaluatedCall {
+  readonly tool: string;
+  /** As the request has them: an object, `null`, or `undefined` when the request has none. */
+  readonly arguments: JsonValue | undefined;
+}
+
 /** What to do with one `tools/call` request. Frozen. */
 export type Enforcement =
   /** Send `line` to the upstream: the request exactly as it was evaluated. */
@@ -61,6 +75,8 @@ export type Enforcement =
       readonly line: Uint8Array;
       readonly ruleId: string;
       readonly policyHash: string;
+      /** What was evaluated. For the audit trail only: it is never shown to the client. */
+      readonly call: EvaluatedCall;
     }
   /** Answer the client with a tool result that reports an error and says `text`. Nothing is sent to the upstream. */
   | {
@@ -71,12 +87,18 @@ export type Enforcement =
       readonly cause: DenialCause;
       /** `undefined` when the policy could not even be obtained. */
       readonly policyHash: string | undefined;
+      /** What was evaluated, or `undefined` when the request never got that far. For the audit trail only. */
+      readonly call: EvaluatedCall | undefined;
     }
   /** Answer the client with the JSON-RPC error for invalid parameters. Nothing is sent to the upstream. */
   | {
       readonly outcome: "malformed";
       readonly ruleId: typeof MALFORMED_RULE_ID;
       readonly problem: MalformedProblem;
+      /** The tool the request names, when the name itself is in order. For the audit trail only. */
+      readonly tool: string | undefined;
+      /** Hash of the policy in force when the request was refused. */
+      readonly policyHash: string;
     };
 
 /** Decides what to do with a parsed `tools/call` request. Never throws. */
@@ -126,8 +148,14 @@ function hasLookalikeKey(
   return Object.keys(object).some((key) => isLookalikeKey(key, names));
 }
 
-function malformed(problem: MalformedProblem): Enforcement {
-  return Object.freeze({ outcome: "malformed", ruleId: MALFORMED_RULE_ID, problem });
+function malformed(problem: MalformedProblem, policyHash: string, tool?: string): Enforcement {
+  return Object.freeze({
+    outcome: "malformed",
+    ruleId: MALFORMED_RULE_ID,
+    problem,
+    tool,
+    policyHash,
+  });
 }
 
 function denied(
@@ -135,8 +163,9 @@ function denied(
   ruleId: string,
   text: string,
   policyHash: string | undefined,
+  call?: EvaluatedCall,
 ): Enforcement {
-  return Object.freeze({ outcome: "deny", text, ruleId, cause, policyHash });
+  return Object.freeze({ outcome: "deny", text, ruleId, cause, policyHash, call });
 }
 
 /**
@@ -148,7 +177,11 @@ export function ruleDenialText(ruleId: string, message: string | undefined): str
   return message === undefined ? text : `${text} ${message}`;
 }
 
-function denialOf(decision: Decision, store: EnforcementOptions["store"]): Enforcement {
+function denialOf(
+  decision: Decision,
+  store: EnforcementOptions["store"],
+  call: EvaluatedCall,
+): Enforcement {
   const { ruleId, policyHash } = decision;
   if (decision.action === "require_approval") {
     return denied(
@@ -156,15 +189,16 @@ function denialOf(decision: Decision, store: EnforcementOptions["store"]): Enfor
       ruleId,
       store === "memory" ? MEMORY_STORE_APPROVAL_TEXT : APPROVAL_UNAVAILABLE_TEXT,
       policyHash,
+      call,
     );
   }
   if (ruleId === ERROR_RULE_ID) {
-    return denied("evaluation", ruleId, ERROR_DENIAL_TEXT, policyHash);
+    return denied("evaluation", ruleId, ERROR_DENIAL_TEXT, policyHash, call);
   }
   if (ruleId === DEFAULT_RULE_ID) {
-    return denied("default", ruleId, DEFAULT_DENIAL_TEXT, policyHash);
+    return denied("default", ruleId, DEFAULT_DENIAL_TEXT, policyHash, call);
   }
-  return denied("rule", ruleId, ruleDenialText(ruleId, decision.message), policyHash);
+  return denied("rule", ruleId, ruleDenialText(ruleId, decision.message), policyHash, call);
 }
 
 function enforce(message: unknown, options: EnforcementOptions): Enforcement {
@@ -183,40 +217,44 @@ function enforce(message: unknown, options: EnforcementOptions): Enforcement {
   }
 
   if (!isObject(request)) {
-    return malformed("params");
+    return malformed("params", policyHash);
   }
   const params = own(request, "params");
   if (!isObject(params)) {
-    return malformed("params");
+    return malformed("params", policyHash);
   }
   // What is forwarded carries every member of the request. A server that
   // matches member names loosely would read `Name` where the policy read
   // `name`, so a request with both, or with the look-alike alone, is refused.
   if (hasLookalikeKey(request, ENVELOPE_KEYS) || hasLookalikeKey(params, CALL_KEYS)) {
-    return malformed("lookalike_key");
+    return malformed("lookalike_key", policyHash);
   }
   const name = own(params, "name");
   if (typeof name !== "string" || name.length === 0) {
-    return malformed("name");
+    return malformed("name", policyHash);
   }
   if (name.length > options.maxToolNameLength) {
-    return malformed("name_too_long");
+    return malformed("name_too_long", policyHash);
   }
   const args = own(params, "arguments");
   if (args !== undefined && args !== null && !isObject(args)) {
-    return malformed("arguments");
+    return malformed("arguments", policyHash, name);
   }
 
-  const decision = evaluate(policy, { tool: name, arguments: args as JsonValue | undefined });
+  const call: EvaluatedCall = Object.freeze({
+    tool: name,
+    arguments: args as JsonValue | undefined,
+  });
+  const decision = evaluate(policy, call);
   if (decision.action !== "allow") {
-    return denialOf(decision, options.store);
+    return denialOf(decision, options.store, call);
   }
 
   const line = Buffer.from(text, "utf8");
   if (line.length > options.maxMessageBytes) {
-    return denied("too_large", ERROR_RULE_ID, ERROR_DENIAL_TEXT, policyHash);
+    return denied("too_large", ERROR_RULE_ID, ERROR_DENIAL_TEXT, policyHash, call);
   }
-  return Object.freeze({ outcome: "forward", line, ruleId: decision.ruleId, policyHash });
+  return Object.freeze({ outcome: "forward", line, ruleId: decision.ruleId, policyHash, call });
 }
 
 /**

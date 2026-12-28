@@ -1,5 +1,12 @@
 import type { Readable, Writable } from "node:stream";
 
+import type {
+  CallAuditor,
+  CallContext,
+  CallDecision,
+  CallEnd,
+  CallTicket,
+} from "../audit/index.js";
 import { FrameReader, FrameWriter } from "../framing/index.js";
 import type { FrameEvent } from "../framing/index.js";
 import type {
@@ -10,10 +17,22 @@ import type {
   ToolsListFiltering,
   ToolsListRelayReason,
 } from "../enforcement/index.js";
-import { ERROR_DENIAL_TEXT, ERROR_RULE_ID, TOOLS_LIST_METHOD } from "../enforcement/index.js";
+import {
+  AUDIT_UNAVAILABLE_TEXT,
+  ERROR_DENIAL_TEXT,
+  ERROR_RULE_ID,
+  MALFORMED_RULE_ID,
+  TOOLS_LIST_METHOD,
+} from "../enforcement/index.js";
 import { EraTracker, INITIALIZE_METHOD, toolErrorResponse } from "../era/index.js";
-import type { ConnectionEra, Era } from "../era/index.js";
-import { classify, envelopeProblem, isRequestId } from "../jsonrpc/index.js";
+import type { ConnectionEra, Era, RequestContext } from "../era/index.js";
+import {
+  classify,
+  envelopeProblem,
+  isLookalikeKey,
+  isRequestId,
+  matchToolsCall,
+} from "../jsonrpc/index.js";
 import type { Classification, JsonObject, RequestId } from "../jsonrpc/index.js";
 import { startUpstream, UpstreamClosedError } from "../upstream/index.js";
 import type { UpstreamExit, UpstreamOptions } from "../upstream/index.js";
@@ -202,6 +221,12 @@ export interface ProxyOptions {
    */
   readonly enforce: ToolCallEnforcer;
   /**
+   * Records what was decided about each tool call, and how the call ended.
+   * There is no default either: a call is forwarded only once this has
+   * recorded the decision and says the call may proceed.
+   */
+  readonly audit: CallAuditor;
+  /**
    * Decides what the client gets for each result of a `tools/list` request.
    * Without it, every such result is relayed as the upstream wrote it.
    * Nothing depends on it for protection: a tool it would have hidden is
@@ -284,6 +309,25 @@ function outcomeOf(response: Extract<Classification, { kind: "response" }>): Cal
     : "forwarded_ok";
 }
 
+const METHOD_KEY: readonly string[] = ["method"];
+
+/**
+ * Whether some reader could take the message for a tool call: its `method`,
+ * or a member that reads like `method`, names `tools/call` in any spelling.
+ */
+function readsAsToolsCall(message: JsonObject): boolean {
+  return Object.keys(message).some((key) => {
+    if (key !== "method" && !isLookalikeKey(key, METHOD_KEY)) {
+      return false;
+    }
+    const value = message[key];
+    return typeof value === "string" && matchToolsCall(value) !== "none";
+  });
+}
+
+/** Stands in for the ticket of a decision that the auditor failed to hand out. Nothing proceeds with it. */
+const NO_TICKET: CallTicket = Object.freeze({ proceed: false });
+
 /** The id named by a cancellation notification, when it names one. */
 function cancelledRequestId(message: JsonObject): RequestId | undefined {
   const params = message["params"];
@@ -310,8 +354,22 @@ function cancelledRequestId(message: JsonObject): RequestId | undefined {
  * - `malformed`: the client is answered with `-32602`. Nothing reaches the
  *   upstream.
  *
+ * Whatever the enforcer says, the decision is handed to the auditor given in
+ * the options before anything else happens, and the proxy waits for it. A
+ * call the enforcer allows is forwarded only when the auditor says it may
+ * proceed; otherwise the client is told the audit log is unavailable and
+ * nothing reaches the upstream. While the proxy waits, the request's id is
+ * taken, and nothing the upstream writes can answer it. How each decided
+ * call ended is handed to the auditor too: answered by the upstream (after
+ * the answer went to the client), answered by the gateway, cancelled by the
+ * client, or left unanswered by an upstream that ended or could not be
+ * written to. A message that is refused or dropped because it is, or could
+ * be read as, a tool call the gateway will not carry is recorded as a denied
+ * call under the reserved rule id for malformed calls.
+ *
  * An enforcer that throws, or that returns something else or a line longer
- * than a message may be, denies the call. A line with a line feed in it is
+ * than a message may be, denies the call. An auditor that throws or rejects
+ * stops the call. A line with a line feed in it is
  * not written, and the client is told the request could not be forwarded.
  * There is no path on which a `tools/call` request reaches the upstream
  * without a `forward` from the enforcer.
@@ -362,9 +420,10 @@ export class StdioProxy {
   readonly #output: Writable;
   readonly #writer: FrameWriter;
   readonly #reader: FrameReader;
-  readonly #pending: PendingRequests;
+  readonly #pending: PendingRequests<CallTicket>;
   readonly #era = new EraTracker();
   readonly #enforce: ToolCallEnforcer;
+  readonly #audit: CallAuditor;
   readonly #filterToolsList: ToolsListFilter | undefined;
   readonly #maxMessageBytes: number;
   readonly #observer: ((event: ProxyEvent) => void) | undefined;
@@ -403,6 +462,11 @@ export class StdioProxy {
       throw new TypeError("enforce must be a function");
     }
     this.#enforce = options.enforce;
+    const audit = options.audit as Partial<CallAuditor> | null | undefined;
+    if (typeof audit?.decided !== "function" || typeof audit.completed !== "function") {
+      throw new TypeError("audit must record decisions and completions");
+    }
+    this.#audit = options.audit;
     if (options.filterToolsList !== undefined && typeof options.filterToolsList !== "function") {
       throw new TypeError("filterToolsList must be a function");
     }
@@ -527,7 +591,7 @@ export class StdioProxy {
         return this.#relayToClient(raw);
       case "response": {
         const request =
-          classification.id === null ? undefined : this.#pending.settle(classification.id);
+          classification.id === null ? undefined : this.#pending.answer(classification.id);
         if (request === undefined) {
           this.#dropped("upstream", "unsolicited_response", raw);
           return undefined;
@@ -536,11 +600,12 @@ export class StdioProxy {
           this.#era.observeInitializeResponse(classification.message);
         }
         if (request.kind === "tools_call") {
-          this.#report({
-            type: "call_completed",
-            outcome: outcomeOf(classification),
-            resultBytes: raw.length,
-          });
+          const outcome = outcomeOf(classification);
+          this.#report({ type: "call_completed", outcome, resultBytes: raw.length });
+          // The client gets the answer first: recording how the call ended never holds it back.
+          return this.#relayToClient(raw).then(() =>
+            this.#conclude(request.attachment, outcome, raw.length),
+          );
         }
         if (request.kind === "tools_list" && classification.outcome === "result") {
           return this.#toolsListResult(raw, classification.message);
@@ -785,15 +850,23 @@ export class StdioProxy {
     // reader could take for something else is not relayed, whatever it is to the gateway.
     const problem = envelopeProblem(raw, classification.message);
     if (problem !== undefined) {
-      if (classification.kind === "request") {
-        // With the id written twice, nobody can say which request is being answered.
-        await this.#refuse(
-          problem === "repeated_key" ? null : classification.id,
-          problem,
-          INVALID_REQUEST,
-        );
+      // With the id written twice, nobody can say which request is being answered.
+      const id =
+        classification.kind === "request" && problem !== "repeated_key"
+          ? classification.id
+          : undefined;
+      const answer: () => Promise<void> =
+        classification.kind === "request"
+          ? () => this.#refuse(id ?? null, problem, INVALID_REQUEST)
+          : () => {
+              this.#dropped("client", problem, raw);
+              return Promise.resolve();
+            };
+      // Which value of a repeated key another reader takes cannot be told from the last one.
+      if (problem === "repeated_key" || readsAsToolsCall(classification.message)) {
+        await this.#refuseCall(this.#connectionContext(id), problem, answer);
       } else {
-        this.#dropped("client", problem, raw);
+        await answer();
       }
       return;
     }
@@ -803,21 +876,24 @@ export class StdioProxy {
         return;
       case "notification":
         if (classification.toolsCall !== "none") {
-          this.#dropped(
-            "client",
+          const reason =
             classification.toolsCall === "exact"
               ? "tools_call_notification"
-              : "tools_call_lookalike",
-            raw,
-          );
+              : "tools_call_lookalike";
+          await this.#refuseCall(this.#connectionContext(undefined), reason, () => {
+            this.#dropped("client", reason, raw);
+          });
           return;
         }
         if (classification.method === CANCELLED_METHOD) {
           const cancelled = cancelledRequestId(classification.message);
-          if (cancelled !== undefined) {
-            // A cancelled request is not answered; a late response to it is dropped.
-            this.#pending.settle(cancelled);
+          // A cancelled request is not answered; a late response to it is dropped.
+          const request = cancelled === undefined ? undefined : this.#pending.settle(cancelled);
+          await this.#forward(raw, undefined);
+          if (request?.attachment !== undefined) {
+            await this.#conclude(request.attachment, "cancelled", undefined);
           }
+          return;
         }
         await this.#forward(raw, undefined);
         return;
@@ -831,7 +907,9 @@ export class StdioProxy {
   async #requestFromClient(raw: Uint8Array, request: ClientRequest): Promise<void> {
     const { id, method, toolsCall } = request;
     if (toolsCall === "lookalike") {
-      await this.#refuse(id, "tools_call_lookalike", METHOD_NOT_FOUND);
+      await this.#refuseCall(this.#connectionContext(id), "tools_call_lookalike", () =>
+        this.#refuse(id, "tools_call_lookalike", METHOD_NOT_FOUND),
+      );
       return;
     }
     let kind: PendingKind = "other";
@@ -842,26 +920,106 @@ export class StdioProxy {
     } else if (method === TOOLS_LIST_METHOD) {
       kind = "tools_list";
     }
-    switch (this.#pending.track(id, kind)) {
+    // A tool call holds its id while it is being decided: the upstream has not seen it yet.
+    switch (this.#pending.track(id, kind, toolsCall === "exact")) {
       case "tracked": {
         // Only a request that is forwarded or answered says anything about the connection.
-        const era = this.#observeEra(request);
+        const context = this.#observeEra(request);
         if (toolsCall === "exact") {
-          await this.#toolsCall(request, era);
+          await this.#toolsCall(request, context);
         } else {
           await this.#forward(raw, id);
         }
         return;
       }
       case "duplicate":
-        await this.#refuse(id, "duplicate_id", INVALID_REQUEST);
+        await this.#refuseRequest(request, "duplicate_id", INVALID_REQUEST);
         return;
       case "id_too_long":
-        await this.#refuse(id, "id_too_long", INVALID_REQUEST);
+        await this.#refuseRequest(request, "id_too_long", INVALID_REQUEST);
         return;
       case "full":
-        await this.#refuse(id, "too_many_pending", TOO_MANY_PENDING);
+        await this.#refuseRequest(request, "too_many_pending", TOO_MANY_PENDING);
         return;
+    }
+  }
+
+  /** Refuses a request that cannot be tracked. A tool call among them goes on record as denied. */
+  async #refuseRequest(
+    request: ClientRequest,
+    reason: "duplicate_id" | "id_too_long" | "too_many_pending",
+    error: GatewayError,
+  ): Promise<void> {
+    const { id } = request;
+    if (request.toolsCall === "exact") {
+      await this.#refuseCall(this.#connectionContext(id), reason, () =>
+        this.#refuse(id, reason, error),
+      );
+    } else {
+      await this.#refuse(id, reason, error);
+    }
+  }
+
+  /** What is known about where a message came from when all there is to go by is the connection. */
+  #connectionContext(id: RequestId | undefined): CallContext {
+    const { clientInfo, protocolVersion } = this.#era.connection;
+    return {
+      requestId: id,
+      clientName: clientInfo?.name,
+      clientVersion: clientInfo?.version,
+      protocolVersion,
+      traceId: undefined,
+    };
+  }
+
+  /**
+   * Puts on record, as a denied call, a message that was or could be read as
+   * a tool call and is not carried: first the decision, then `answer` (the
+   * refusal or the drop), then how it ended.
+   */
+  async #refuseCall(
+    context: CallContext,
+    reason: string,
+    answer: () => void | Promise<void>,
+    details: { readonly tool?: string | undefined; readonly policyHash?: string | undefined } = {},
+  ): Promise<void> {
+    const ticket = await this.#record(context, {
+      decision: "deny",
+      ruleId: MALFORMED_RULE_ID,
+      policyHash: details.policyHash,
+      tool: details.tool,
+      evaluated: false,
+      arguments: undefined,
+      reason,
+    });
+    await answer();
+    await this.#conclude(ticket, "not_forwarded", undefined);
+  }
+
+  /** Hands a decision to the auditor. Whatever it does other than answering properly stops the call. */
+  async #record(context: CallContext, decision: CallDecision): Promise<CallTicket> {
+    try {
+      const ticket = (await this.#audit.decided(context, decision)) as
+        Partial<CallTicket> | null | undefined;
+      if (typeof ticket?.proceed === "boolean") {
+        return ticket as CallTicket;
+      }
+    } catch {
+      // Stopped below, like an answer that makes no sense.
+    }
+    return NO_TICKET;
+  }
+
+  /** Tells the auditor how a decided call ended. What it does with that changes nothing here. */
+  async #conclude(
+    ticket: CallTicket | undefined,
+    end: CallEnd,
+    resultBytes: number | undefined,
+  ): Promise<void> {
+    try {
+      await this.#audit.completed(ticket ?? NO_TICKET, { end, resultBytes });
+    } catch {
+      // The call ended the way it ended, recorded or not.
     }
   }
 
@@ -869,15 +1027,53 @@ export class StdioProxy {
    * Does to a `tools/call` request what the enforcer says, and nothing else.
    * The request is already tracked: it stays so only when it is forwarded.
    */
-  async #toolsCall(request: ClientRequest, era: Era): Promise<void> {
+  async #toolsCall(request: ClientRequest, requestContext: RequestContext): Promise<void> {
     const { id } = request;
+    const { era, clientInfo } = requestContext;
+    const context: CallContext = {
+      requestId: id,
+      clientName: clientInfo?.name,
+      clientVersion: clientInfo?.version,
+      protocolVersion: requestContext.protocolVersion,
+      traceId: requestContext.traceId,
+    };
     const verdict = this.#decide(request.message);
     if (verdict.outcome === "malformed") {
       this.#pending.settle(id);
-      await this.#refuse(id, "malformed_tools_call", INVALID_PARAMS);
+      await this.#refuseCall(
+        context,
+        `malformed_${verdict.problem}`,
+        () => this.#refuse(id, "malformed_tools_call", INVALID_PARAMS),
+        {
+          tool: typeof verdict.tool === "string" ? verdict.tool : undefined,
+          policyHash: typeof verdict.policyHash === "string" ? verdict.policyHash : undefined,
+        },
+      );
       return;
     }
     if (verdict.outcome === "forward") {
+      // Nothing is sent anywhere before the decision is on record.
+      const ticket = await this.#record(context, {
+        decision: "allow",
+        ruleId: verdict.ruleId,
+        policyHash: verdict.policyHash,
+        tool: verdict.call.tool,
+        evaluated: true,
+        arguments: verdict.call.arguments,
+        reason: undefined,
+      });
+      if (!ticket.proceed) {
+        this.#pending.settle(id);
+        this.#report({
+          type: "call_decided",
+          decision: "deny",
+          ruleId: verdict.ruleId,
+          cause: "audit_unavailable",
+          policyHash: verdict.policyHash,
+        });
+        await this.#answerDenied(id, era, AUDIT_UNAVAILABLE_TEXT, ticket);
+        return;
+      }
       this.#report({
         type: "call_decided",
         decision: "allow",
@@ -885,20 +1081,38 @@ export class StdioProxy {
         cause: undefined,
         policyHash: verdict.policyHash,
       });
+      this.#pending.release(id, ticket);
       await this.#forward(verdict.line, id);
       return;
     }
     this.#pending.settle(id);
+    const { cause } = verdict;
+    const ticket = await this.#record(context, {
+      decision: "deny",
+      ruleId: verdict.ruleId,
+      policyHash: verdict.policyHash,
+      tool: verdict.call?.tool,
+      evaluated: verdict.call !== undefined,
+      arguments: verdict.call?.arguments,
+      // The rule id already says so when a rule, or the lack of one, denied the call.
+      reason: cause === "rule" || cause === "default" ? undefined : cause,
+    });
     this.#report({
       type: "call_decided",
       decision: "deny",
       ruleId: verdict.ruleId,
-      cause: verdict.cause,
+      cause,
       policyHash: verdict.policyHash,
     });
+    await this.#answerDenied(id, era, verdict.text, ticket);
+  }
+
+  /** Answers a call the gateway does not forward, and puts on record that it ended that way. */
+  async #answerDenied(id: RequestId, era: Era, text: string, ticket: CallTicket): Promise<void> {
     this.#report({ type: "call_completed", outcome: "not_forwarded", resultBytes: undefined });
-    const response = toolErrorResponse(id, era, verdict.text);
+    const response = toolErrorResponse(id, era, text);
     await this.#writeToClient(() => this.#writer.write(response));
+    await this.#conclude(ticket, "not_forwarded", undefined);
   }
 
   /** Asks the enforcer. Whatever it does other than answering properly denies the call. */
@@ -909,7 +1123,10 @@ export class StdioProxy {
         (verdict?.outcome === "forward" &&
           verdict.line instanceof Uint8Array &&
           // What is written is held to the limit of what is read, whoever produced it.
-          verdict.line.length <= this.#maxMessageBytes) ||
+          verdict.line.length <= this.#maxMessageBytes &&
+          // A call nobody can name cannot be put on record.
+          isObject(verdict.call) &&
+          typeof verdict.call.tool === "string") ||
         (verdict?.outcome === "deny" && typeof verdict.text === "string") ||
         verdict?.outcome === "malformed"
       ) {
@@ -924,11 +1141,12 @@ export class StdioProxy {
       ruleId: ERROR_RULE_ID,
       cause: "failure",
       policyHash: undefined,
+      call: undefined,
     };
   }
 
-  /** Follows the protocol era of the connection and tells which one this request is in. */
-  #observeEra(request: ClientRequest): Era {
+  /** Follows the protocol era of the connection and tells how to treat this request. */
+  #observeEra(request: ClientRequest): RequestContext {
     const before = this.#era.connection.era;
     const context = this.#era.observeRequest(request.method, request.message);
     const after = this.#era.connection.era;
@@ -939,7 +1157,7 @@ export class StdioProxy {
       this.#eraAssumptionReported = true;
       this.#report({ type: "era_assumed", era: "legacy" });
     }
-    return context.era;
+    return context;
   }
 
   async #refuse(id: RequestId | null, reason: RefusalReason, error: GatewayError): Promise<void> {
@@ -953,13 +1171,16 @@ export class StdioProxy {
       await this.#upstream?.sendRaw(withoutTrailingWhitespace(raw));
     } catch (error) {
       // When the upstream is ending, what is still pending is settled once it has ended.
-      const answer =
-        id !== undefined &&
-        !(error instanceof UpstreamClosedError) &&
-        this.#pending.settle(id) !== undefined;
-      this.#report({ type: "forward_failed", answered: answer });
-      if (answer) {
-        await this.#reply(id, NOT_FORWARDED);
+      const request =
+        id !== undefined && !(error instanceof UpstreamClosedError)
+          ? this.#pending.settle(id)
+          : undefined;
+      this.#report({ type: "forward_failed", answered: request !== undefined });
+      if (request !== undefined) {
+        await this.#reply(request.id, NOT_FORWARDED);
+        if (request.kind === "tools_call") {
+          await this.#conclude(request.attachment, "upstream_unavailable", undefined);
+        }
       }
     }
   }
@@ -1002,6 +1223,7 @@ export class StdioProxy {
     }
     for (const call of calls) {
       await this.#reply(call.id, UPSTREAM_EXITED);
+      await this.#conclude(call.attachment, "upstream_unavailable", undefined);
     }
     // The client's end goes back to its owner, who may close it now.
     this.#output.removeListener("error", this.#onOutputGone);

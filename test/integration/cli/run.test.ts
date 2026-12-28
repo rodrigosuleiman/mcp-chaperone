@@ -68,13 +68,29 @@ async function gone(pid: number): Promise<void> {
   }
 }
 
+/** The message of the records that carry an audit event, which the memory store writes to stderr. */
+const AUDIT_EVENT = '"msg":"audit event"';
+
+/**
+ * The log records, without the audit events. Those are the audit trail of a
+ * gateway that has no database, not what it logs about its work: they name
+ * the tool, the client and the arguments as redacted.
+ */
 function parseLogs(lines: readonly string[]): Record<string, unknown>[] {
   return lines.flatMap((line) => {
-    if (!line.startsWith("{")) {
+    if (!line.startsWith("{") || line.includes(AUDIT_EVENT)) {
       return [];
     }
     return [JSON.parse(line) as Record<string, unknown>];
   });
+}
+
+/** Everything written to stderr except the audit events. */
+function logText(harness: Harness): string {
+  return harness
+    .stderrLines()
+    .filter((line) => !line.includes(AUDIT_EVENT))
+    .join("\n");
 }
 
 /** Runs the compiled gateway as a process, in front of a fake upstream it starts itself. */
@@ -327,7 +343,7 @@ describe("chaperone run: relaying", () => {
         ["message refused", "client", "tools_call_lookalike"],
       ]),
     );
-    const stderr = harness.stderrLines().join("\n");
+    const stderr = logText(harness);
     expect(stderr).not.toContain("leaked-content-marker");
     expect(stderr).not.toContain(HUGE_LINE_METHOD);
     for (const record of logs()) {
@@ -379,7 +395,7 @@ describe("chaperone run: protocol era", () => {
     // The calls were relayed, and nothing about them went to the log.
     expect(harness.messages()).toHaveLength(3);
     expect(harness.invalidStdoutLines()).toEqual([]);
-    expect(harness.stderrLines().join("\n")).not.toContain("secret-tool-name");
+    expect(logText(harness)).not.toContain("secret-tool-name");
   });
 
   it("ER-01 ER-03 logs the era a client shows, and never what the client says about itself", async () => {
@@ -411,7 +427,7 @@ describe("chaperone run: protocol era", () => {
       ["info", "proxy", "legacy", "protocol era detected"],
       ["info", "proxy", "modern", "protocol era detected"],
     ]);
-    const stderr = harness.stderrLines().join("\n");
+    const stderr = logText(harness);
     for (const marker of [
       "client-name-marker",
       "client-version-marker",

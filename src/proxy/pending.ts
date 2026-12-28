@@ -16,10 +16,23 @@ export type PendingKind =
   | "tools_list"
   | "other";
 
-/** A request that was forwarded to the upstream and has not been answered yet. */
-export interface PendingRequest {
+/**
+ * A request the client sent that has not been answered yet. `T` is what the
+ * owner of the table attaches to a request once it is forwarded.
+ */
+export interface PendingRequest<T = never> {
   readonly id: RequestId;
   readonly kind: PendingKind;
+  /** What was attached when the request was released to the upstream, if anything. */
+  readonly attachment: T | undefined;
+}
+
+interface Entry<T> {
+  readonly id: RequestId;
+  readonly kind: PendingKind;
+  /** Not handed to the upstream yet: the upstream cannot have answered it. */
+  held: boolean;
+  attachment: T | undefined;
 }
 
 /** What happened to a request that asked to be tracked. Only `tracked` adds an entry. */
@@ -46,15 +59,19 @@ function requirePositiveInteger(value: number, name: string): void {
 }
 
 /**
- * The requests the client sent that the upstream has not answered yet.
+ * The requests the client sent that have not been answered yet.
+ *
+ * A request can be tracked before it is handed to the upstream (`held`), so
+ * that its id is taken while the gateway is still deciding about it. Until it
+ * is released, nothing the upstream says can answer it.
  *
  * Ids are keyed together with their type, so the number `1` and the string
  * `"1"` are two different requests. The table is bounded both in the number
  * of entries and in the size of each id: a client that never gets answers, or
  * that uses enormous ids, cannot make it grow without limit.
  */
-export class PendingRequests {
-  readonly #entries = new Map<RequestIdKey, PendingRequest>();
+export class PendingRequests<T = never> {
+  readonly #entries = new Map<RequestIdKey, Entry<T>>();
   readonly #maxPendingRequests: number;
   readonly #maxRequestIdLength: number;
 
@@ -70,8 +87,12 @@ export class PendingRequests {
     return this.#entries.size;
   }
 
-  /** Records a request about to be forwarded, unless one of the limits or a pending duplicate forbids it. */
-  track(id: RequestId, kind: PendingKind): TrackOutcome {
+  /**
+   * Records a request, unless one of the limits or a pending duplicate
+   * forbids it. With `held`, the request is not expected at the upstream
+   * until {@link PendingRequests.release} is called for it.
+   */
+  track(id: RequestId, kind: PendingKind, held = false): TrackOutcome {
     if (typeof id === "string" && id.length > this.#maxRequestIdLength) {
       return "id_too_long";
     }
@@ -82,23 +103,52 @@ export class PendingRequests {
     if (this.#entries.size >= this.#maxPendingRequests) {
       return "full";
     }
-    this.#entries.set(key, { id, kind });
+    this.#entries.set(key, { id, kind, held, attachment: undefined });
     return "tracked";
   }
 
-  /** Removes and returns the request with this id, or `undefined` when none is waiting. */
-  settle(id: RequestId): PendingRequest | undefined {
+  /**
+   * Marks a held request as handed to the upstream, with something to keep
+   * for when it is answered. Returns whether the request is still tracked.
+   */
+  release(id: RequestId, attachment?: T): boolean {
+    const entry = this.#entries.get(requestIdKey(id));
+    if (entry === undefined) {
+      return false;
+    }
+    entry.held = false;
+    entry.attachment = attachment;
+    return true;
+  }
+
+  /**
+   * Removes and returns the request the upstream answered with this id.
+   * `undefined` when none is waiting, and also when the request is held: the
+   * upstream never saw it, so what it says is not an answer to it.
+   */
+  answer(id: RequestId): PendingRequest<T> | undefined {
+    const entry = this.#entries.get(requestIdKey(id));
+    return entry === undefined || entry.held ? undefined : this.settle(id);
+  }
+
+  /** Removes and returns the request with this id, held or not, or `undefined` when none is waiting. */
+  settle(id: RequestId): PendingRequest<T> | undefined {
     const key = requestIdKey(id);
     const entry = this.#entries.get(key);
-    if (entry !== undefined) {
-      this.#entries.delete(key);
+    if (entry === undefined) {
+      return undefined;
     }
-    return entry;
+    this.#entries.delete(key);
+    return { id: entry.id, kind: entry.kind, attachment: entry.attachment };
   }
 
   /** Empties the table and returns what it held, oldest first. */
-  drain(): PendingRequest[] {
-    const entries = [...this.#entries.values()];
+  drain(): PendingRequest<T>[] {
+    const entries = [...this.#entries.values()].map((entry) => ({
+      id: entry.id,
+      kind: entry.kind,
+      attachment: entry.attachment,
+    }));
     this.#entries.clear();
     return entries;
   }

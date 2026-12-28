@@ -11,6 +11,9 @@ import type { ProxyExit, RunningProxy, StartProxyOptions } from "../../../src/pr
 import { createMemoryStore } from "../../../src/store/index.js";
 import type { UpstreamExit } from "../../../src/upstream/index.js";
 
+/** The message of the log records that carry an audit event of the memory store. */
+export const AUDIT_EVENT_MESSAGE = "audit event";
+
 export const INSTANCE = "00000000-0000-4000-8000-000000000001";
 export const NOW = 1_800_000_000_000;
 
@@ -21,8 +24,13 @@ export interface FakeProcess {
   readonly stderrStream: PassThrough;
   stdout(): string;
   stderr(): string;
-  /** The JSON log records written to stderr so far. Lines that are not JSON are skipped. */
+  /**
+   * The JSON log records written to stderr so far, without the audit events
+   * the memory store has written out. Lines that are not JSON are skipped.
+   */
   logs(): Record<string, unknown>[];
+  /** The audit events written to stderr so far, as the records carry them. */
+  auditEvents(): Record<string, unknown>[];
   /** Delivers a signal to the handlers registered for it. */
   signal(signal: ShutdownSignal): void;
   /** Reports an error nobody handled. */
@@ -44,17 +52,22 @@ export function fakeProcess(overrides: Partial<RunDeps> = {}): FakeProcess {
   const signalHandlers = new Map<ShutdownSignal, Set<() => void>>();
   const fatalHandlers = new Set<(error: unknown) => void>();
   const exits: number[] = [];
+  const records = (): Record<string, unknown>[] =>
+    stderr
+      .split("\n")
+      .filter((line) => line.startsWith("{"))
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
   return {
     stdin,
     stdoutStream,
     stderrStream,
     stdout: () => stdout,
     stderr: () => stderr,
-    logs: () =>
-      stderr
-        .split("\n")
-        .filter((line) => line.startsWith("{"))
-        .map((line) => JSON.parse(line) as Record<string, unknown>),
+    logs: () => records().filter((record) => record["msg"] !== AUDIT_EVENT_MESSAGE),
+    auditEvents: () =>
+      records()
+        .filter((record) => record["msg"] === AUDIT_EVENT_MESSAGE)
+        .map((record) => record["event"] as Record<string, unknown>),
     signal: (signal) => {
       for (const handler of [...(signalHandlers.get(signal) ?? [])]) {
         handler();

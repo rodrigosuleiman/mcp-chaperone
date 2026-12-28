@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 
 import {
+  auditEventColumns,
   auditEventHash,
   jsonDepth,
   prepareAuditEvent,
@@ -208,6 +209,108 @@ describe("the hash of an audit event", () => {
       },
     );
     expect(() => prepareAuditEvent({ ...MINIMAL, detail: proxy })).toThrow(TypeError);
+  });
+});
+
+describe("an audit event under its column names", () => {
+  it("has every column, with null where the event has no value", () => {
+    expect(auditEventColumns(MINIMAL)).toEqual({
+      id: ID,
+      ts: "2026-12-27T12:34:56.789Z",
+      event_type: "gateway_start",
+      gateway_instance: null,
+      actor: null,
+      os_user: null,
+      client_name: null,
+      client_version: null,
+      protocol_version: null,
+      upstream: null,
+      call_id: null,
+      request_id: null,
+      tool: null,
+      args_redacted: null,
+      args_truncated: null,
+      args_fingerprint: null,
+      decision: null,
+      rule_id: null,
+      policy_hash: null,
+      approval_id: null,
+      decided_by: null,
+      outcome: null,
+      duration_ms: null,
+      result_bytes: null,
+      trace_id: null,
+      detail: null,
+    });
+    expect(auditEventColumns(EMPTY)).toEqual(auditEventColumns(MINIMAL));
+  });
+
+  it("carries each value under the name of its column", () => {
+    const call = "00000000-0000-4000-8000-000000000002";
+    expect(
+      auditEventColumns({
+        id: ID,
+        ts: TS,
+        eventType: "call_completed",
+        gatewayInstance: ID,
+        actor: "alice",
+        osUser: "svc",
+        clientName: "c",
+        clientVersion: "1",
+        protocolVersion: "2025-11-25",
+        upstream: "db",
+        callId: call,
+        requestId: "n:1",
+        tool: "query",
+        argsRedacted: { sql: "select 1" },
+        argsTruncated: false,
+        argsFingerprint: "f",
+        decision: "allow",
+        ruleId: "r",
+        policyHash: "p",
+        approvalId: call,
+        decidedBy: "bob",
+        outcome: "forwarded_ok",
+        durationMs: 0,
+        resultBytes: 12,
+        traceId: "t",
+        detail: { reason: "x" },
+      }),
+    ).toEqual({
+      id: ID,
+      ts: "2026-12-27T12:34:56.789Z",
+      event_type: "call_completed",
+      gateway_instance: ID,
+      actor: "alice",
+      os_user: "svc",
+      client_name: "c",
+      client_version: "1",
+      protocol_version: "2025-11-25",
+      upstream: "db",
+      call_id: call,
+      request_id: "n:1",
+      tool: "query",
+      args_redacted: { sql: "select 1" },
+      args_truncated: false,
+      args_fingerprint: "f",
+      decision: "allow",
+      rule_id: "r",
+      policy_hash: "p",
+      approval_id: call,
+      decided_by: "bob",
+      outcome: "forwarded_ok",
+      duration_ms: 0,
+      result_bytes: 12,
+      trace_id: "t",
+      detail: { reason: "x" },
+    });
+  });
+
+  it("writes a time that is not one as null, so that any event can be written out", () => {
+    expect(auditEventColumns({ ...MINIMAL, ts: new Date(Number.NaN) })).toMatchObject({
+      id: ID,
+      ts: null,
+    });
   });
 });
 

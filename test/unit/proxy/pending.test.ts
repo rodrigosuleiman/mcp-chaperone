@@ -112,4 +112,48 @@ describe("PendingRequests", () => {
     expect(pending.size).toBe(0);
     expect(pending.drain()).toEqual([]);
   });
+  it("a held request takes its id, and only what the upstream was handed can be answered", () => {
+    const pending = new PendingRequests<string>({ maxPendingRequests: 10, maxRequestIdLength: 8 });
+    expect(pending.track(1, "tools_call", true)).toBe("tracked");
+    expect(pending.size).toBe(1);
+    expect(pending.track(1, "tools_call", true)).toBe("duplicate");
+    // The upstream has not seen it: nothing it says answers it, and it stays where it is.
+    expect(pending.answer(1)).toBeUndefined();
+    expect(pending.size).toBe(1);
+
+    expect(pending.release(1, "ticket")).toBe(true);
+    expect(pending.answer(1)).toEqual({ id: 1, kind: "tools_call", attachment: "ticket" });
+    expect(pending.size).toBe(0);
+    expect(pending.answer(1)).toBeUndefined();
+  });
+
+  it("answers a request that was never held, and one released without anything attached", () => {
+    const pending = new PendingRequests<string>({ maxPendingRequests: 10, maxRequestIdLength: 8 });
+    expect(pending.track("a", "other")).toBe("tracked");
+    expect(pending.answer("a")).toEqual({ id: "a", kind: "other", attachment: undefined });
+    expect(pending.track("b", "tools_call", true)).toBe("tracked");
+    expect(pending.release("b")).toBe(true);
+    expect(pending.answer("b")).toEqual({ id: "b", kind: "tools_call", attachment: undefined });
+  });
+
+  it("releases nothing that is not tracked", () => {
+    const pending = new PendingRequests<string>({ maxPendingRequests: 10, maxRequestIdLength: 8 });
+    expect(pending.release(1, "ticket")).toBe(false);
+    expect(pending.size).toBe(0);
+    expect(pending.answer(1)).toBeUndefined();
+  });
+
+  it("settles and drains held requests like any other, with what was attached", () => {
+    const pending = new PendingRequests<string>({ maxPendingRequests: 10, maxRequestIdLength: 8 });
+    pending.track(1, "tools_call", true);
+    pending.track(2, "tools_call", true);
+    pending.track(3, "tools_call", true);
+    pending.release(2, "two");
+    expect(pending.settle(1)).toEqual({ id: 1, kind: "tools_call", attachment: undefined });
+    expect(pending.drain()).toEqual([
+      { id: 2, kind: "tools_call", attachment: "two" },
+      { id: 3, kind: "tools_call", attachment: undefined },
+    ]);
+    expect(pending.size).toBe(0);
+  });
 });

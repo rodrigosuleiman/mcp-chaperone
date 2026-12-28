@@ -245,6 +245,23 @@ postgres` it exits with 78, saying to run `chaperone db migrate`, on a schema th
   integration tests of the store run against a real PostgreSQL, in continuous integration on
   Linux and macOS; there a missing database is an error, not a skip.
 - ADR-0006: PostgreSQL as the only durable store.
+- Audit trail: every tool call leaves a `call_decision` event, committed before anything is
+  sent to the upstream, and a `call_completed` event with how it ended, how long it took and
+  the size of the answer. Events carry the actor, the operating system user, the upstream,
+  what the client says of itself, the request id with its type, the trace id, the rule and
+  the policy hash, the arguments redacted and cut, and the fingerprint of the arguments as
+  they were evaluated. The result of a tool is never recorded.
+- A call the policy allows whose decision cannot be recorded is denied with
+  `Blocked: the audit log is unavailable.`; `audit.on_failure: allow` forwards it instead,
+  with a warning at startup. An event that did not get into the trail is logged whole, as an
+  error. A call whose arguments have no canonical form is never forwarded.
+- Calls the gateway refuses to carry (malformed, sent as a notification, a disguised method,
+  an envelope that could be read as a tool call, a reused id) are recorded as denied under
+  the rule id `__malformed__`.
+- `gateway_start`, `gateway_stop` and `policy_reload` events. With `audit.on_failure: deny`
+  the gateway does not start when its start cannot be recorded.
+- With `store.driver: memory`, every audit event is written to stderr as one JSON line,
+  whatever the log level.
 
 ### Fixed
 

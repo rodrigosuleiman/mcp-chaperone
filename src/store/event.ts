@@ -228,6 +228,44 @@ export function prepareAuditEvent(input: AuditEventInput): PreparedEvent {
 }
 
 /**
+ * An event under the column names of the audit table: every field present
+ * (`null` when it has no value) and `ts` as an ISO 8601 string in UTC with
+ * milliseconds. This is the form the hash covers and the form an event has
+ * wherever it is written as JSON. Nothing is checked: a field holds whatever
+ * the event holds, and a time that is not one is written as `null`.
+ */
+export function auditEventColumns(event: AuditEventInput): Record<string, JsonValue> {
+  return {
+    id: event.id,
+    ts: Number.isNaN(event.ts.getTime()) ? null : event.ts.toISOString(),
+    event_type: event.eventType,
+    gateway_instance: event.gatewayInstance ?? null,
+    actor: event.actor ?? null,
+    os_user: event.osUser ?? null,
+    client_name: event.clientName ?? null,
+    client_version: event.clientVersion ?? null,
+    protocol_version: event.protocolVersion ?? null,
+    upstream: event.upstream ?? null,
+    call_id: event.callId ?? null,
+    request_id: event.requestId ?? null,
+    tool: event.tool ?? null,
+    args_redacted: event.argsRedacted ?? null,
+    args_truncated: event.argsTruncated ?? null,
+    args_fingerprint: event.argsFingerprint ?? null,
+    decision: event.decision ?? null,
+    rule_id: event.ruleId ?? null,
+    policy_hash: event.policyHash ?? null,
+    approval_id: event.approvalId ?? null,
+    decided_by: event.decidedBy ?? null,
+    outcome: event.outcome ?? null,
+    duration_ms: event.durationMs ?? null,
+    result_bytes: event.resultBytes ?? null,
+    trace_id: event.traceId ?? null,
+    detail: event.detail ?? null,
+  };
+}
+
+/**
  * The hash that chains an event to the one before it: SHA-256, in lower-case
  * hex, over the previous event's hash (nothing for the first event), a line
  * feed, and the canonical JSON of the event. The event is written with the
@@ -242,35 +280,7 @@ export function auditEventHash(prevHash: string | null, fields: AuditEventFields
   let text: string;
   try {
     text = canonicalize(
-      {
-        id: fields.id,
-        ts: fields.ts.toISOString(),
-        event_type: fields.eventType,
-        gateway_instance: fields.gatewayInstance,
-        actor: fields.actor,
-        os_user: fields.osUser,
-        client_name: fields.clientName,
-        client_version: fields.clientVersion,
-        protocol_version: fields.protocolVersion,
-        upstream: fields.upstream,
-        call_id: fields.callId,
-        request_id: fields.requestId,
-        tool: fields.tool,
-        args_redacted: fields.argsRedacted,
-        args_truncated: fields.argsTruncated,
-        args_fingerprint: fields.argsFingerprint,
-        decision: fields.decision,
-        rule_id: fields.ruleId,
-        policy_hash: fields.policyHash,
-        approval_id: fields.approvalId,
-        decided_by: fields.decidedBy,
-        outcome: fields.outcome,
-        duration_ms: fields.durationMs,
-        result_bytes: fields.resultBytes,
-        trace_id: fields.traceId,
-        detail: fields.detail,
-        prev_hash: prevHash,
-      },
+      { ...auditEventColumns(fields), prev_hash: prevHash },
       { maxLength: MAX_AUDIT_EVENT_LENGTH },
     );
   } catch (error) {

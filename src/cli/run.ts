@@ -1,5 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { userInfo } from "node:os";
 
+import { createAuditor } from "../audit/index.js";
+import type { Auditor, CallAuditor, UnrecordedProblem } from "../audit/index.js";
 import type { GatewayConfig } from "../config/index.js";
 import { createEnforcer, createToolsListFilter } from "../enforcement/index.js";
 import type { ToolCallEnforcer, ToolsListFilter } from "../enforcement/index.js";
@@ -8,15 +11,17 @@ import type { Logger } from "../logging/index.js";
 import { createPolicyHolder, reloadPolicy, watchPolicyFile } from "../policy/index.js";
 import type { PolicyReload, PolicyWatch, PolicyWatchOptions } from "../policy/index.js";
 import { startProxy } from "../proxy/index.js";
+import { createRedactor } from "../redaction/index.js";
 import type { ProxyEvent, ProxyExit, RunningProxy, StartProxyOptions } from "../proxy/index.js";
-import { latestSchemaVersion, openStore, StoreError } from "../store/index.js";
-import type { Store, StoreSelection } from "../store/index.js";
+import { auditEventColumns, latestSchemaVersion, openStore, StoreError } from "../store/index.js";
+import type { AuditEventInput, AuditEventRecord, Store, StoreSelection } from "../store/index.js";
 import {
   buildUpstreamEnv,
   exitCodeFor,
   failedToStart,
   UpstreamStartError,
 } from "../upstream/index.js";
+import { VERSION } from "../version.js";
 import type { CliDeps, ShutdownSignal } from "./deps.js";
 import { SHUTDOWN_SIGNALS } from "./deps.js";
 import { EXIT_CONFIG, EXIT_ERROR, EXIT_OK } from "./exit-codes.js";
@@ -34,6 +39,10 @@ export interface RunDeps extends CliDeps {
   readonly openStore?: (selection: StoreSelection) => Store;
   /** Replaces the watcher of the policy file. For tests. */
   readonly watchPolicy?: (options: PolicyWatchOptions) => PolicyWatch;
+  /** Replaces the random ids of audit events and calls. For tests. */
+  readonly newAuditId?: () => string;
+  /** Replaces the lookup of the operating system user the gateway runs as. For tests. */
+  readonly osUser?: () => string;
 }
 
 function ignore(): void {
@@ -150,6 +159,81 @@ function logPolicyReload(log: Logger, reload: PolicyReload): void {
   );
 }
 
+/** The name of the operating system user, or `undefined` where the system has none to give. */
+function osUserOf(deps: RunDeps): string | undefined {
+  try {
+    return (deps.osUser ?? (() => userInfo().username))();
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Builds what records the audit trail of this gateway process.
+ *
+ * - An event the store did not take is logged as an error with the whole
+ *   event: the log is then the only place it exists.
+ * - With `store.driver: memory` nothing outlives the process, so every event
+ *   is also written to stderr as it is recorded, whatever the log level.
+ *
+ * Events hold arguments only as they were redacted.
+ */
+function auditorFor(
+  config: GatewayConfig,
+  deps: RunDeps,
+  store: Store,
+  instance: string,
+  policyHash: () => string,
+  log: Logger,
+  eventLog: Logger,
+): Auditor {
+  const redactor = createRedactor({
+    maxArgBytes: config.audit.maxArgBytes,
+    redactKeys: config.audit.redactKeys,
+    redactValues: config.audit.redactValues,
+  });
+  if (!redactor.ok) {
+    // Loading the configuration created the same redactor: it cannot fail here.
+    throw new Error("the redaction options of the configuration cannot be used");
+  }
+  const { now } = deps;
+  return createAuditor({
+    store,
+    redactor: redactor.redactor,
+    onFailure: config.audit.onFailure,
+    gatewayInstance: instance,
+    actor: config.actor.id,
+    osUser: osUserOf(deps),
+    upstream: config.upstream.name,
+    policyHash,
+    ...(now === undefined ? {} : { now: () => new Date(now()) }),
+    ...(deps.newAuditId === undefined ? {} : { newId: deps.newAuditId }),
+    ...(config.store.driver === "memory"
+      ? {
+          onRecorded: (record: AuditEventRecord) => {
+            eventLog.info(
+              {
+                event: {
+                  seq: record.seq,
+                  ...auditEventColumns(record),
+                  prev_hash: record.prevHash,
+                  hash: record.hash,
+                },
+              },
+              "audit event",
+            );
+          },
+        }
+      : {}),
+    onUnrecorded: (event: AuditEventInput, problem: UnrecordedProblem) => {
+      log.error(
+        { reason: problem, event: auditEventColumns(event) },
+        "audit event could not be recorded",
+      );
+    },
+  });
+}
+
 /** Logs how the gateway ended and returns its exit code. */
 function conclude(log: Logger, exit: ProxyExit): number {
   const { upstream } = exit;
@@ -236,6 +320,7 @@ function proxyOptions(
   config: GatewayConfig,
   deps: RunDeps,
   enforce: ToolCallEnforcer,
+  audit: CallAuditor,
   filterToolsList: ToolsListFilter,
   onEvent: (event: ProxyEvent) => void,
 ): StartProxyOptions {
@@ -245,6 +330,7 @@ function proxyOptions(
     output: deps.stdout,
     maxMessageBytes: config.limits.maxMessageBytes,
     enforce,
+    audit,
     filterToolsList,
     // A client that stopped reading gets as long as the upstream gets to end.
     clientGraceMs: upstream.shutdownGraceMs,
@@ -277,6 +363,13 @@ function proxyOptions(
  *   changes. A valid file replaces the policy in force at once, for tool
  *   calls and tool lists alike; anything else is logged as an error and
  *   changes nothing. A call already decided is not decided again.
+ * - Every tool call is recorded in the audit trail: what was decided, before
+ *   anything is forwarded, and then how the call ended. A call the policy
+ *   allows whose decision cannot be recorded is denied, unless
+ *   `audit.on_failure` is `allow`. The trail also holds the start and the
+ *   stop of the gateway and every change of policy, accepted or rejected.
+ *   The gateway does not start when its start cannot be recorded, again
+ *   unless `audit.on_failure` is `allow`.
  * - With `store.driver: postgres`, the database must be reachable and its
  *   schema at the version this gateway works with, or nothing starts: exit
  *   code 78 and the instruction to run `chaperone db migrate` for a schema
@@ -318,15 +411,16 @@ export async function runCommand(selection: ConfigSelection, deps: RunDeps): Pro
     maxMessageBytes: config.limits.maxMessageBytes,
   });
 
-  const loggerFor = createLogger({
-    level: config.logging.level,
-    instance: (deps.instanceId ?? randomUUID)(),
-    write: (line) => {
+  const instance = (deps.instanceId ?? randomUUID)();
+  const loggerOptions = {
+    instance,
+    write: (line: string) => {
       deps.stderr.write(line);
     },
     backlog: () => deps.stderr.writableLength,
     ...(deps.now === undefined ? {} : { now: deps.now }),
-  });
+  };
+  const loggerFor = createLogger({ ...loggerOptions, level: config.logging.level });
   const log = loggerFor("run");
   const proxyLog = loggerFor("proxy");
 
@@ -334,6 +428,16 @@ export async function runCommand(selection: ConfigSelection, deps: RunDeps): Pro
   if (typeof store === "number") {
     return store;
   }
+  const audit = auditorFor(
+    config,
+    deps,
+    store,
+    instance,
+    () => policy.current().hash,
+    loggerFor("audit"),
+    // Events written out because nothing else keeps them are not subject to the log level.
+    createLogger({ ...loggerOptions, level: "info" })("audit"),
+  );
 
   let policyWatch: PolicyWatch | undefined;
   if (config.policy.watch) {
@@ -345,6 +449,9 @@ export async function runCommand(selection: ConfigSelection, deps: RunDeps): Pro
         check: () => policy.reload(() => reloadPolicy(path, policy.current())),
         onReload: (reload) => {
           logPolicyReload(policyLog, reload);
+          if (reload.outcome !== "unchanged") {
+            audit.policyChanged(reload);
+          }
         },
         onWatchFailed: () => {
           policyLog.error(
@@ -384,10 +491,32 @@ export async function runCommand(selection: ConfigSelection, deps: RunDeps): Pro
     }),
   );
 
+  if (config.audit.onFailure === "allow") {
+    log.warn(
+      "audit.on_failure is allow: tool calls the policy allows are forwarded even when they cannot be recorded in the audit trail",
+    );
+  }
+  /** How the gateway ended, for the audit trail. */
+  let ending: { reason: string; exitCode: number } = {
+    reason: "start_failed",
+    exitCode: EXIT_ERROR,
+  };
   try {
+    const started = await audit.gatewayStarted({
+      version: VERSION,
+      store: config.store.driver,
+      on_failure: config.audit.onFailure,
+      policy_watch: config.policy.watch,
+    });
+    if (!started && config.audit.onFailure === "deny") {
+      // A gateway whose audit trail does not work would deny every call anyway.
+      log.error("the start of the gateway could not be recorded in the audit trail");
+      ending = { reason: "audit_unavailable", exitCode: EXIT_ERROR };
+      return EXIT_ERROR;
+    }
     try {
       proxy = await (deps.startProxy ?? startProxy)(
-        proxyOptions(config, deps, enforce, filterToolsList, (event) => {
+        proxyOptions(config, deps, enforce, audit, filterToolsList, (event) => {
           logProxyEvent(proxyLog, event);
         }),
       );
@@ -406,7 +535,7 @@ export async function runCommand(selection: ConfigSelection, deps: RunDeps): Pro
     }
     log.warn(
       config.store.driver === "memory"
-        ? "store.driver is memory: tool calls that require approval are denied"
+        ? "store.driver is memory: the audit trail is written to stderr and kept nowhere else, and tool calls that require approval are denied"
         : "human approval is not part of this version yet: tool calls that require approval are denied",
     );
     log.info(
@@ -418,12 +547,16 @@ export async function runCommand(selection: ConfigSelection, deps: RunDeps): Pro
       },
       "gateway started",
     );
-    return conclude(log, await proxy.exited);
+    const exit = await proxy.exited;
+    const exitCode = conclude(log, exit);
+    ending = { reason: exit.reason, exitCode };
+    return exitCode;
   } finally {
     policyWatch?.close();
     for (const cleanup of cleanups) {
       cleanup();
     }
+    await audit.gatewayStopped({ reason: ending.reason, exit_code: ending.exitCode });
     await store.close();
   }
 }

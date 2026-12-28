@@ -14,7 +14,13 @@ import type { UpstreamExit } from "../../../src/upstream/index.js";
 import { UpstreamClosedError } from "../../../src/upstream/index.js";
 import { createToolsListFilter } from "../../../src/enforcement/index.js";
 import type { ToolsListFilter } from "../../../src/enforcement/index.js";
-import { enforcerFor, forwardEverything, policyOf } from "../../fixtures/enforcement.js";
+import {
+  enforcerFor,
+  FORWARDED_CALL,
+  forwardEverything,
+  policyOf,
+} from "../../fixtures/enforcement.js";
+import { unaudited } from "../../fixtures/audit.js";
 
 const WAIT_MS = 3000;
 const encoder = new TextEncoder();
@@ -132,6 +138,7 @@ function setup(options: Partial<ProxyOptions> = {}, start = true): Setup {
     output,
     maxMessageBytes: 1024,
     enforce: forwardEverything,
+    audit: unaudited,
     onEvent: (event) => {
       if (event.type === "era_detected" || event.type === "era_assumed") {
         eraEvents.push(event);
@@ -197,6 +204,7 @@ describe("StdioProxy options", () => {
           output,
           maxMessageBytes: 1024,
           enforce: forwardEverything,
+          audit: unaudited,
           ...options,
         }),
     ).toThrow(new RangeError(message));
@@ -703,6 +711,7 @@ describe("StdioProxy, client to upstream", () => {
       output,
       maxMessageBytes: 1024,
       enforce: forwardEverything,
+      audit: unaudited,
     });
     const upstream = new FakeUpstream();
     const done = proxy.run(upstream);
@@ -839,6 +848,7 @@ describe("StdioProxy, upstream to client", () => {
       output,
       maxMessageBytes: 1024,
       enforce: forwardEverything,
+      audit: unaudited,
     });
     const line = '{"jsonrpc":"2.0","method":"notifications/x"}';
     let settled = false;
@@ -896,6 +906,7 @@ describe("StdioProxy, upstream to client", () => {
       output,
       maxMessageBytes: 1024,
       enforce: forwardEverything,
+      audit: unaudited,
       onEvent: (event) => events.push(event),
     });
     const upstream = new FakeUpstream();
@@ -1100,6 +1111,7 @@ describe("StdioProxy, ending", () => {
       output,
       maxMessageBytes: 1024,
       enforce: forwardEverything,
+      audit: unaudited,
     });
     proxy.stop();
     const upstream = new FakeUpstream();
@@ -1197,6 +1209,7 @@ describe("StdioProxy, a client that stopped reading", () => {
       output,
       maxMessageBytes: 1024,
       enforce: forwardEverything,
+      audit: unaudited,
       clientGraceMs: GRACE_MS,
       onEvent: (event) => {
         if (
@@ -1423,6 +1436,7 @@ describe("StdioProxy, a client that stopped reading", () => {
       output,
       maxMessageBytes: 1024,
       enforce: forwardEverything,
+      audit: unaudited,
       clientGraceMs: 0,
       onEvent: (event) => events.push(event),
     });
@@ -1674,6 +1688,7 @@ describe("StdioProxy, protocol era", () => {
       output,
       maxMessageBytes: 1024,
       enforce: forwardEverything,
+      audit: unaudited,
       onEvent: () => {
         throw new Error("observer failed");
       },
@@ -1753,6 +1768,7 @@ rules:
             output,
             maxMessageBytes: 1024,
             enforce,
+            audit: unaudited,
           } as unknown as ProxyOptions),
       ).toThrow(new TypeError("enforce must be a function"));
     }
@@ -1921,6 +1937,7 @@ rules:
         line: encoder.encode(line),
         ruleId: "r",
         policyHash: "h",
+        call: FORWARDED_CALL,
       }),
     });
     s.client(`${call(1, "echo", { text: "hi" })}\n`);
@@ -1938,6 +1955,7 @@ rules:
         line: encoder.encode(line),
         ruleId: "r",
         policyHash: "h",
+        call: FORWARDED_CALL,
       }),
     });
     s.client(`${call(1, "echo")}\n`);
@@ -2002,7 +2020,27 @@ rules:
     ["a denial without a text", { outcome: "deny", ruleId: "r", cause: "rule" }],
     [
       "a line longer than a message may be",
-      { outcome: "forward", line: new Uint8Array(1025).fill(0x20), ruleId: "r", policyHash: "h" },
+      {
+        outcome: "forward",
+        line: new Uint8Array(1025).fill(0x20),
+        ruleId: "r",
+        policyHash: "h",
+        call: FORWARDED_CALL,
+      },
+    ],
+    [
+      "a forward that does not say which call it is",
+      { outcome: "forward", line: new Uint8Array([123, 125]), ruleId: "r", policyHash: "h" },
+    ],
+    [
+      "a forward whose call has no tool name",
+      {
+        outcome: "forward",
+        line: new Uint8Array([123, 125]),
+        ruleId: "r",
+        policyHash: "h",
+        call: { tool: 7 },
+      },
     ],
   ])("EN-20 denies when the enforcer returns %s", async (_, verdict) => {
     const s = setup({ enforce: (() => verdict) as unknown as ProxyOptions["enforce"] });
@@ -2240,6 +2278,7 @@ rules:
             output,
             maxMessageBytes: 1024,
             enforce: forwardEverything,
+            audit: unaudited,
             filterToolsList,
           } as unknown as ProxyOptions),
       ).toThrow(new TypeError("filterToolsList must be a function"));
@@ -2589,6 +2628,7 @@ rules:
       output,
       maxMessageBytes: 1024,
       enforce: forwardEverything,
+      audit: unaudited,
       filterToolsList: filterFor(),
     });
     const upstream = new FakeUpstream();

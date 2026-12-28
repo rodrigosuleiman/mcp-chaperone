@@ -80,8 +80,17 @@ export interface Probe {
   readonly refusals: readonly { readonly reason: unknown; readonly code: unknown }[];
   /** The messages the gateway dropped: where they came from and why. */
   readonly drops: readonly { readonly from: unknown; readonly reason: unknown }[];
-  /** Every line of the gateway's stderr. */
+  /**
+   * Every line of the gateway's stderr except the audit events: its log, and
+   * what the upstream wrote to its own stderr.
+   */
   readonly stderr: readonly string[];
+  /**
+   * The audit events the gateway wrote to stderr, which is where the trail
+   * goes without a database. They are a record of the calls, so they name
+   * the tool and the client and hold the arguments, redacted.
+   */
+  readonly auditEvents: readonly Record<string, unknown>[];
   /** The gateway's exit code once its input was closed. */
   readonly exitCode: number;
 }
@@ -161,7 +170,11 @@ export async function probe(options: ProbeOptions): Promise<Probe> {
         from: record["from"],
         reason: record["reason"],
       })),
-      stderr: gateway.stderrLines(),
+      stderr: gateway.stderrLines().filter((entry) => auditEventOf(entry) === undefined),
+      auditEvents: gateway
+        .stderrLines()
+        .map(auditEventOf)
+        .filter((event) => event !== undefined),
       exitCode,
     };
   } finally {
@@ -191,7 +204,22 @@ export function errorCode(output: OutputLine | undefined): number | undefined {
   return typeof code === "number" ? code : undefined;
 }
 
-/** Whether any line the client or the gateway's stderr received contains `text`. */
+/**
+ * The audit event a line of the gateway's stderr carries, or `undefined`
+ * when the line is anything else. Only a record the gateway itself wrote as
+ * an audit event counts: text inside a string of some other line does not.
+ */
+export function auditEventOf(entry: string): Record<string, unknown> | undefined {
+  const record = asRecord(parse(entry));
+  return record?.["component"] === "audit" && record["msg"] === "audit event"
+    ? asRecord(record["event"])
+    : undefined;
+}
+
+/**
+ * Whether any line the client received, or any line of the gateway's stderr
+ * that is not an audit event, contains `text`.
+ */
 export function echoed(result: Probe, text: string): boolean {
   return (
     result.answers.some((output) => output.head.includes(text)) ||

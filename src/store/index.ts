@@ -3,7 +3,7 @@ import { createPostgresStore } from "./postgres.js";
 import type { Store } from "./types.js";
 
 export { ESCAPED_MARKER } from "./escape.js";
-export { auditEventHash } from "./event.js";
+export { auditEventColumns, auditEventHash } from "./event.js";
 export { createMemoryStore, DEFAULT_MEMORY_AUDIT_EVENTS, MAX_APPROVERS } from "./memory.js";
 export type { MemoryStoreOptions } from "./memory.js";
 export { bundledMigrations, latestSchemaVersion, loadMigrations } from "./migrations.js";

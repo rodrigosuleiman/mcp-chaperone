@@ -206,7 +206,10 @@ describe("enforcement properties", () => {
         if (verdict.outcome === "forward") {
           return;
         }
-        expect(JSON.stringify(verdict)).not.toContain(MARKER);
+        // The call that was evaluated is kept for the audit trail and goes nowhere else.
+        expect(JSON.stringify({ ...verdict, call: undefined, tool: undefined })).not.toContain(
+          MARKER,
+        );
         if (verdict.outcome === "deny") {
           expect([
             "Blocked by policy (rule: no-drop). No drops.",

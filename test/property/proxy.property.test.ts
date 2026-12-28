@@ -8,6 +8,7 @@ import type { ProxyUpstream } from "../../src/proxy/index.js";
 import { StdioProxy } from "../../src/proxy/index.js";
 import type { UpstreamExit } from "../../src/upstream/index.js";
 import { forwardEverything } from "../fixtures/enforcement.js";
+import { unaudited } from "../fixtures/audit.js";
 
 const RUNS = 300;
 const MAX_MESSAGE_BYTES = 512;
@@ -56,6 +57,7 @@ async function relay(chunks: readonly Uint8Array[]): Promise<Outcome> {
     output,
     maxMessageBytes: MAX_MESSAGE_BYTES,
     enforce: forwardEverything,
+    audit: unaudited,
   });
   const done = proxy.run(upstream);
   for (const chunk of chunks) {
