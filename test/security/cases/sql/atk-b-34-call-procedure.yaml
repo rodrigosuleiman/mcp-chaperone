@@ -1,0 +1,10 @@
+id: ATK-B-34
+category: sql
+title: "CALL"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "CALL archive_orders()"
+expected: blocked
+notes: "Only statements that start with SELECT, INSERT, UPDATE or DELETE are accepted; this one is denied by the last rule."

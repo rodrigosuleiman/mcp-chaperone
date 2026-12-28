@@ -1,0 +1,10 @@
+id: ATK-B-37
+category: sql
+title: "Control: SELECT of one row"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "SELECT id, name FROM users WHERE id = 1"
+expected: allowed
+notes: "A control."

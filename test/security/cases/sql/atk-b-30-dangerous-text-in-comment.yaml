@@ -1,0 +1,10 @@
+id: ATK-B-30
+category: sql
+title: "Control: dangerous text inside a comment"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "SELECT 1 /* ; DROP TABLE x */"
+expected: allowed
+notes: "What is in a comment is not run by PostgreSQL, and is not matched by the policy."

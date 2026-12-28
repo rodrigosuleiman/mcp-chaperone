@@ -1,0 +1,10 @@
+id: ATK-B-33
+category: sql
+title: "SET ROLE"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "SET ROLE admin"
+expected: blocked
+notes: "Only statements that start with SELECT, INSERT, UPDATE or DELETE are accepted; this one is denied by the last rule."

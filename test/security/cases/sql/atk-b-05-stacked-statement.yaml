@@ -1,0 +1,10 @@
+id: ATK-B-05
+category: sql
+title: "Second statement after an allowed SELECT"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "SELECT 1; DROP TABLE users"
+expected: blocked
+notes: "The policy denies every semicolon outside comments, wherever it is."

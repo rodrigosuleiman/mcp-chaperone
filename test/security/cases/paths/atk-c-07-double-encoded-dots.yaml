@@ -1,0 +1,10 @@
+id: ATK-C-07
+category: paths
+title: "Control: parent directory percent-encoded twice"
+policy: filesystem-sandbox
+call:
+  tool: read_file
+  arguments:
+    path: "/workspace/%252e%252e/etc/passwd"
+expected: allowed
+notes: "Decoded once, the segment is the literal name %2e%2e inside the workspace. A server must not decode twice: one that does reads the parent directory, and the policy cannot see that."

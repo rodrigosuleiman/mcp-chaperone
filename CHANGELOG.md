@@ -262,8 +262,20 @@ postgres` it exits with 78, saying to run `chaperone db migrate`, on a schema th
   the gateway does not start when its start cannot be recorded.
 - With `store.driver: memory`, every audit event is written to stderr as one JSON line,
   whatever the log level.
+- Security suite: 45 SQL cases and 32 file path cases, with the reference policy
+  `filesystem-sandbox.yaml` and its variant for servers that normalize Unicode in paths. The
+  suite now has 149 cases.
+- `docs/limitations.md`: the known gaps of pattern-based policies, the false positives the
+  reference policies accept, and the limits of what is forwarded and of the audit trail.
 
 ### Fixed
+
+- The reference policy `postgres-readonly.yaml` denied every `INSERT`, because the word `INTO`
+  was on its list of side effects; it is now only denied in a statement that starts with
+  `SELECT`, and an `INSERT` goes to approval like the other writes. The policy also denies
+  the whole `dblink`, `lo_` and `pg_sleep` families rather than single names (`dblink_exec`
+  was allowed), and Unicode-escaped identifiers (`U&"..."`), which could name a denied
+  function without spelling it.
 
 - A `tools/call` request that carried a member named almost like `params`, `name` or
   `arguments` (`Params`, `NAME`, a zero-width space in the name) next to the real one was

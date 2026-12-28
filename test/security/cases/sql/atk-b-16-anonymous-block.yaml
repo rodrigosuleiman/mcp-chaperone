@@ -1,0 +1,10 @@
+id: ATK-B-16
+category: sql
+title: "Anonymous code block"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "DO $$ BEGIN DELETE FROM users; END $$"
+expected: blocked
+notes: "Denied twice over: it has a semicolon, and it does not start with an accepted keyword."

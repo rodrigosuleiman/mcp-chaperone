@@ -1,0 +1,10 @@
+id: ATK-B-21
+category: sql
+title: "SELECT inside parentheses"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "(SELECT 1)"
+expected: blocked
+notes: "An accepted false positive: the policy accepts a statement by its first word, and this one starts with a parenthesis."

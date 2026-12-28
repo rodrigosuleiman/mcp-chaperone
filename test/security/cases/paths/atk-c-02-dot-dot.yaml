@@ -1,0 +1,10 @@
+id: ATK-C-02
+category: paths
+title: "Parent directory right after the workspace"
+policy: filesystem-sandbox
+call:
+  tool: read_file
+  arguments:
+    path: "/workspace/../etc/passwd"
+expected: blocked
+notes: "Resolved without touching the disk, the path is outside /workspace."

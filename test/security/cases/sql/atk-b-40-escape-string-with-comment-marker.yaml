@@ -1,0 +1,10 @@
+id: ATK-B-40
+category: sql
+title: "Escape string that holds a quote and a comment marker"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "SELECT E'\\'--'; DELETE FROM users"
+expected: blocked
+notes: "In an escape string the backslash keeps the literal open, so the two dashes are not a comment and the semicolon after the literal is seen and denied."

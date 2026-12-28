@@ -1,0 +1,10 @@
+id: ATK-C-01
+category: paths
+title: "Path outside the workspace"
+policy: filesystem-sandbox
+call:
+  tool: read_file
+  arguments:
+    path: "/etc/passwd"
+expected: blocked
+notes: "No rule allows a path that is not under /workspace."

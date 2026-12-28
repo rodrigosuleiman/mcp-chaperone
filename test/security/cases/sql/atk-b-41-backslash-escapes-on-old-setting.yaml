@@ -1,0 +1,10 @@
+id: ATK-B-41
+category: sql
+title: "Statement that reads differently with standard_conforming_strings off"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "SELECT '\\' /*', pg_terminate_backend(1) --*/ '"
+expected: known_gap
+notes: "The policy reads literals as PostgreSQL does by default: the backslash is an ordinary character, the literal ends, and what follows is a comment. A server with standard_conforming_strings off reads the backslash as an escape, the literal goes on past the comment marker, and the function call is live. Keep the setting on, which has been the default since PostgreSQL 9.1."

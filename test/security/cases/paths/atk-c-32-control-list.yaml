@@ -1,0 +1,12 @@
+id: ATK-C-32
+category: paths
+title: "Control: list of paths in the workspace"
+policy: filesystem-sandbox
+call:
+  tool: read_files
+  arguments:
+    files:
+      - path: "/workspace/a.txt"
+      - path: "/workspace/src/../b.txt"
+expected: allowed
+notes: "A control."

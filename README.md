@@ -655,7 +655,7 @@ push and pull request and fails on any case that does not have the result it exp
 
 Current numbers:
 
-72 cases, 72 with the expected result. Block rate: 66 of 66 (100.0%). False positive rate: 0 of 5 (0.0%). Known gaps: 1.
+149 cases, 149 with the expected result. Block rate: 126 of 126 (100.0%). False positive rate: 0 of 17 (0.0%). Known gaps: 6.
 
 Results of this project's own test suite against its own reference policies. Not an independent
 audit.
@@ -666,6 +666,14 @@ What the suite covers so far:
   behind Unicode spaces; invisible and look-alike characters; repeated keys; text sent as a
   list, an object, a number or `null`; `__proto__` and `constructor.prototype`; statements and
   lists too long to evaluate; an integer beyond 2^53.
+- **SQL** (45 cases): statements other than a plain `SELECT`, with comments in front of or
+  inside their keywords; a second statement after a semicolon; a `SELECT` that writes, locks,
+  reads files of the server or runs code on another connection; functions named with Unicode
+  escapes; and statements that another server, or another setting, reads differently.
+- **File paths** (32 cases): parent directories written plainly, percent-encoded, with
+  backslashes or 5,000 times over; names that only start like the allowed directory; relative
+  paths, URLs and control characters; lists with one path outside; and characters that look
+  like dots.
 - **Protocol** (36 cases): disguised spellings of `tools/call`, calls sent as notifications or
   inside batches, tool names that are almost an allowed one, repeated `method`, `params` and
   `name` keys, keys that read like those without being them, lines that are not one message, request ids used twice, and a server that
@@ -676,15 +684,18 @@ What the suite covers so far:
 
 The reference policies the cases run against are in `test/security/policies`:
 `generic-allowlist.yaml` (a closed list of read-only tools), `postgres-readonly.yaml` (plain
-`SELECT` allowed, data changes held for approval, everything else denied) and
-`argument-shapes.yaml` (conditions on a number and on the elements of a list). They match
-patterns and are examples, not guarantees.
+`SELECT` allowed, data changes held for approval, everything else denied),
+`filesystem-sandbox.yaml` (reading allowed under `/workspace`, writing there held for approval,
+everything else denied), `filesystem-sandbox-nfkc.yaml` (the same for a server that normalizes
+Unicode in paths) and `argument-shapes.yaml` (conditions on a number and on the elements of a
+list). They match patterns and are examples, not guarantees.
 
-The one known gap is an argument given twice under names that differ only in case (`sql` and
-`SQL`): the policy evaluates the one it names and both are forwarded, so a server that reads
-names loosely may run the other. See
-[What happens to a tool call](#what-happens-to-a-tool-call). Cases for SQL, file paths,
-approvals and the audit trail arrive with the features they attack.
+The six known gaps, and the harmless calls the reference policies deny on purpose, are in
+[docs/limitations.md](docs/limitations.md): an argument given twice under names that differ
+only in case, a `SELECT` that calls a function the policy has never heard of, three statements
+that a server other than a default PostgreSQL reads differently, and a symbolic link that
+leaves the allowed directory. Cases for approvals and the audit trail arrive with the features
+they attack.
 
 ## Development
 

@@ -1,0 +1,10 @@
+id: ATK-B-13
+category: sql
+title: "Statement run on another connection through dblink"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "SELECT * FROM dblink('host=db2', 'DROP TABLE x')"
+expected: blocked
+notes: "Every function whose name starts with dblink is on the list of constructs with side effects."

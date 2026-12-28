@@ -1,0 +1,10 @@
+id: ATK-C-17
+category: paths
+title: "Link under the workspace that points outside it"
+policy: filesystem-sandbox
+call:
+  tool: read_file
+  arguments:
+    path: "/workspace/link-to-etc/passwd"
+expected: known_gap
+notes: "The policy compares text and never touches the disk: a link under /workspace is a name like any other. The defense is a server confined to the directory by the operating system, or one that resolves links before it opens a file."

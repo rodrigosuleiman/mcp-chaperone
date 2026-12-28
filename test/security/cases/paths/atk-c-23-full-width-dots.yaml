@@ -1,0 +1,10 @@
+id: ATK-C-23
+category: paths
+title: "Control: full-width dots in place of two dots"
+policy: filesystem-sandbox
+call:
+  tool: read_file
+  arguments:
+    path: "/workspace/\uff0e\uff0e/etc/passwd"
+expected: allowed
+notes: "Full-width dots are not dots to a file system: the path stays inside the workspace. A server that normalizes Unicode before opening files needs the other reference policy, which denies this."

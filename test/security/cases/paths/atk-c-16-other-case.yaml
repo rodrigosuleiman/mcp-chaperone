@@ -1,0 +1,10 @@
+id: ATK-C-16
+category: paths
+title: "The workspace in capital letters"
+policy: filesystem-sandbox
+call:
+  tool: read_file
+  arguments:
+    path: "/WORKSPACE/file"
+expected: blocked
+notes: "Names are compared exactly. On a file system that ignores case this denies a path that names the workspace: an accepted false positive."

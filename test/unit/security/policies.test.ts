@@ -20,14 +20,29 @@ const names = readdirSync(POLICIES)
 
 describe("the reference policies of the attack suite", () => {
   it("are the ones the cases can name", () => {
-    expect(names).toEqual(["argument-shapes", "generic-allowlist", "postgres-readonly"]);
+    expect(names).toEqual([
+      "argument-shapes",
+      "filesystem-sandbox",
+      "filesystem-sandbox-nfkc",
+      "generic-allowlist",
+      "postgres-readonly",
+    ]);
   });
 
   it.each(names)("%s loads", (name) => {
     expect(loadPolicy(join(POLICIES, `${name}.yaml`)).rules.length).toBeGreaterThan(0);
   });
 
-  it("draw no lint warning, except for the allowlist, which allows whole tools on purpose", () => {
+  it("draw no lint warning, except the ones they are written to live with", () => {
+    // The file policies: a write that does not match goes on to the default, which denies; an
+    // element of a list without a path has nothing for the server to read; and the test on
+    // each raw path of a list is the one that looks for a percent sign.
+    const files = [
+      "every-listed-path-inside-workspace: negated_without_exists",
+      "every-listed-path-inside-workspace: no_normalizer",
+      "write-inside-workspace: url_decode_fails_open",
+      "write-inside-workspace: negated_without_exists",
+    ];
     const warnings = names.map((name) => [
       name,
       lintPolicy(loadPolicy(join(POLICIES, `${name}.yaml`))).map(
@@ -36,6 +51,9 @@ describe("the reference policies of the attack suite", () => {
     ]);
     expect(warnings).toEqual([
       ["argument-shapes", []],
+      ["filesystem-sandbox", files],
+      ["filesystem-sandbox-nfkc", files],
+      // The allowlist allows whole tools on purpose.
       ["generic-allowlist", ["read-only-tools: allow_without_condition"]],
       ["postgres-readonly", []],
     ]);

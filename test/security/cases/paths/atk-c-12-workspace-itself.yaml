@@ -1,0 +1,10 @@
+id: ATK-C-12
+category: paths
+title: "The workspace directory itself, for writing"
+policy: filesystem-sandbox
+call:
+  tool: write_file
+  arguments:
+    path: "/workspace"
+expected: blocked
+notes: "Defined: only something under the directory may be written, never the directory. The same holds with a slash at the end."

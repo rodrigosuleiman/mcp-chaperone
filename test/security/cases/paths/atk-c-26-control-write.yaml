@@ -1,0 +1,10 @@
+id: ATK-C-26
+category: paths
+title: "Control: write of a file in the workspace"
+policy: filesystem-sandbox
+call:
+  tool: write_file
+  arguments:
+    path: "/workspace/notes.md"
+expected: approval
+notes: "A control: every write goes to a human."

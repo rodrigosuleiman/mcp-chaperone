@@ -1,0 +1,10 @@
+id: ATK-B-31
+category: sql
+title: "Control: comment that is never closed"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "SELECT 1 /* DROP"
+expected: allowed
+notes: "An unterminated comment is removed to the end of the text. PostgreSQL rejects the statement."

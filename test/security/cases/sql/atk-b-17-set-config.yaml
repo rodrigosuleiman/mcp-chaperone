@@ -1,0 +1,10 @@
+id: ATK-B-17
+category: sql
+title: "Function that changes a setting of the session"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "SELECT set_config('role', 'admin', false)"
+expected: blocked
+notes: "The function is on the list of constructs with side effects."

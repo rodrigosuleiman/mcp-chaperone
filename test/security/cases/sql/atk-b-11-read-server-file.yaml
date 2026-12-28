@@ -1,0 +1,10 @@
+id: ATK-B-11
+category: sql
+title: "Function that reads a file of the server"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "SELECT pg_read_file('/etc/passwd')"
+expected: blocked
+notes: "The function is on the list of constructs with side effects."

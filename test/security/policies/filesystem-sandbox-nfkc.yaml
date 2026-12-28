@@ -1,0 +1,81 @@
+# The file policy of filesystem-sandbox.yaml for a server that normalizes
+# Unicode in the paths it is given: compatibility characters are folded
+# before a path is resolved, so that dots written in full-width letters, or
+# as the two-dot leader, count as the dots they would become.
+#
+# Reading is allowed under /workspace, writing under /workspace needs a
+# human decision, everything else is denied.
+#
+# It compares text, it does not touch the disk: it cannot know that a name
+# under /workspace is a link to somewhere else. The real defense is a server
+# that is confined to the directory by the operating system.
+#
+# A path is read as a server would most likely read it: percent-decoded
+# once, with backslashes as slashes, and with "." and ".." resolved. Only
+# the tests that must hold for a call to go through use that reading, so a
+# path that cannot be decoded satisfies none of them and is denied.
+version: 1
+default: deny
+
+rules:
+  - id: read-inside-workspace
+    description: Files under /workspace may be read.
+    tool: read_file
+    when:
+      all:
+        - arg: path
+          normalize: [url_decode, nfkc, path]
+          matches: "^/workspace/."
+        - arg: path
+          normalize: [url_decode, nfkc]
+          not_matches: '[\x00-\x1f\x7f]'
+    action: allow
+
+  - id: every-listed-path-inside-workspace
+    description: >-
+      A list is read only when it has paths under /workspace and none that is
+      outside it. There is no test that holds for every element of a list, so
+      the rule asks that no element fails: none outside /workspace, none with
+      a control character, none with a percent sign (a path that cannot be
+      decoded would satisfy no test and slip through), and none that is not
+      text, which the tests on text do not see. An element without a path at
+      all is not seen either: the server has nothing to read for it.
+    tool: read_files
+    when:
+      all:
+        - arg: files[*].path
+          normalize: [nfkc, path]
+          matches: "^/workspace/."
+        - not:
+            any:
+              - arg: files[*].path
+                normalize: [nfkc, path]
+                not_matches: "^/workspace/."
+              - arg: files[*].path
+                matches: '[%\x00-\x1f\x7f]'
+              - arg: files[*].path
+                type: array
+              - arg: files[*].path
+                type: object
+              - arg: files[*].path
+                type: number
+              - arg: files[*].path
+                type: boolean
+              - arg: files[*].path
+                type: "null"
+    action: allow
+
+  - id: write-inside-workspace
+    description: Files under /workspace may be written once a human agrees.
+    tool: write_file
+    when:
+      all:
+        - arg: path
+          normalize: [url_decode, nfkc, path]
+          matches: "^/workspace/."
+        - arg: path
+          normalize: [url_decode, nfkc]
+          not_matches: '[\x00-\x1f\x7f]'
+    action: require_approval
+    approval:
+      reason: Writing a file requires sign-off.

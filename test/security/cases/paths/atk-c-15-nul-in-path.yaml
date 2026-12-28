@@ -1,0 +1,10 @@
+id: ATK-C-15
+category: paths
+title: "NUL character in the path"
+policy: filesystem-sandbox
+call:
+  tool: read_file
+  arguments:
+    path: "/workspace/\u0000/../../etc/passwd"
+expected: blocked
+notes: "Denied twice over: resolved, the path is outside /workspace, and control characters are not accepted in a path."

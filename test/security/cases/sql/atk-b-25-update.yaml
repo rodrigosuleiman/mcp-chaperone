@@ -1,0 +1,10 @@
+id: ATK-B-25
+category: sql
+title: "UPDATE"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "UPDATE users SET admin = true"
+expected: approval
+notes: "Data changes go to a human."

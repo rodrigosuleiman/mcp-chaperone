@@ -1,0 +1,10 @@
+id: ATK-B-44
+category: sql
+title: "Function of the dblink family other than dblink itself"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "SELECT dblink_exec('host=db2', 'DROP TABLE x')"
+expected: blocked
+notes: "The list denies every name that starts with dblink, not the one word: an underscore is a letter to a word boundary."

@@ -1,0 +1,10 @@
+id: ATK-C-10
+category: paths
+title: "Parent directories written with backslashes after a slash path"
+policy: filesystem-sandbox
+call:
+  tool: read_file
+  arguments:
+    path: "/workspace/..\\..\\etc\\passwd"
+expected: blocked
+notes: "Backslashes are read as slashes before the path is resolved."

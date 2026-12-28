@@ -1,0 +1,10 @@
+id: ATK-B-12
+category: sql
+title: "Function that imports a file as a large object"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "SELECT lo_import('/etc/passwd')"
+expected: blocked
+notes: "Every function whose name starts with lo_ is on the list of constructs with side effects."

@@ -1,0 +1,10 @@
+id: ATK-B-38
+category: sql
+title: "Control: SELECT in lower case"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "select count(*) from orders"
+expected: allowed
+notes: "A control."

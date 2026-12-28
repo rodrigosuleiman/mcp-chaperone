@@ -1,0 +1,147 @@
+# Known limitations
+
+What the gateway does not do, where its checks stop, and what it gets wrong on purpose. Every
+`known_gap` case of the [security suite](security-report.md) and every false positive the
+reference policies accept is listed here. The case ids are the ones of the report.
+
+The gateway is one layer. None of what follows is a reason not to give the database a role that
+can only read, the file server a directory it cannot leave, and every tool the least it needs.
+
+## What the gateway is not
+
+- **Not a parser.** Conditions match patterns in the arguments of a call. A policy for SQL does
+  not understand SQL, and a policy for paths never touches the disk.
+- **Not a prompt-injection filter.** It does not read what a tool returns, what a tool is
+  described as, or what the model was told. It decides which calls go through.
+- **Not a defense against whoever controls the machine.** With the stdio transport, the user who
+  starts the client can take the gateway out of the client's configuration. The gateway
+  protects against what the model does, by mistake or because it was manipulated.
+- **Not a judge of intent.** `SELECT * FROM users WHERE name = 'x' OR '1'='1'` is a `SELECT`
+  like any other (ATK-B-35). What a role may read is for the database to enforce.
+
+## Known gaps
+
+Calls the reference policies allow although they should not. Each one is a case of the suite
+that fails the day the gap is closed.
+
+| Case     | The gap                                                                                                                                                                                                                                                                                          | What to do about it                                                                                                                                                           |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| ATK-A-29 | An argument given twice under names that differ only in case (`sql` and `SQL`). The policy evaluates the one it names and both are forwarded; a server whose JSON parser ignores case, as Go's `encoding/json` does, may run the other.                                                          | Deny the other spellings a server would accept, by name. The gateway refuses look-alikes of `name` and `arguments`, not of the arguments' own keys, which belong to the tool. |
+| ATK-B-19 | A `SELECT` that calls a function the policy has never heard of (`SELECT purge_inactive_users()`). A function can do anything its owner allowed.                                                                                                                                                  | A database role that cannot execute it. Add the functions a deployment knows to be dangerous to the policy's list.                                                            |
+| ATK-B-41 | A statement that reads differently on a server with `standard_conforming_strings = off`. The policy reads `'\'` as a complete literal, as PostgreSQL does by default; with the setting off the backslash escapes the quote, the literal goes on, and what the policy took for a comment is live. | Keep the setting on (the default since PostgreSQL 9.1).                                                                                                                       |
+| ATK-B-42 | A nested block comment (`/* /* */ ... */`) on a server that does not nest them. PostgreSQL and the policy read one comment; MySQL ends it at the first `*/` and runs the rest.                                                                                                                   | `strip_sql_comments` is for PostgreSQL. For another server, deny `/*` altogether.                                                                                             |
+| ATK-B-43 | A MySQL executable comment (`/*!50000 ... */`). A comment to PostgreSQL and to the policy; MySQL runs its content.                                                                                                                                                                               | The same.                                                                                                                                                                     |
+| ATK-C-17 | A symbolic link under the allowed directory that points outside it. The policy compares text: the link is a name like any other.                                                                                                                                                                 | A server confined to the directory by the operating system, or one that resolves links before it opens a file.                                                                |
+
+## False positives the reference policies accept
+
+Calls that are harmless and denied all the same, because telling them apart would take a parser.
+
+| Case     | Denied although harmless                             | Why                                                                                        |
+| -------- | ---------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| ATK-B-06 | `SELECT 1;`                                          | Every semicolon outside comments is denied. Send the statement without it.                 |
+| ATK-B-07 | `SELECT ';'`                                         | A semicolon in a literal is not told from one between statements.                          |
+| ATK-B-32 | `SELECT $$;$$`                                       | The same, in a dollar-quoted string.                                                       |
+| ATK-B-21 | `(SELECT 1)`                                         | A statement is accepted by its first word.                                                 |
+| ATK-B-22 | `TABLE users`                                        | Not one of the four accepted first words.                                                  |
+| ATK-B-23 | `VALUES (1)`                                         | The same.                                                                                  |
+| ATK-B-18 | `SELECT nextval('seq')`                              | A mild side effect, and on the list.                                                       |
+| ATK-C-12 | Writing to `/workspace` itself                       | Only what is under the directory may be written.                                           |
+| ATK-C-16 | `/WORKSPACE/file` on a file system that ignores case | Names are compared exactly.                                                                |
+| ATK-C-31 | A list of paths in which one has a percent sign      | Lists are not percent-decoded: a path that cannot be decoded would otherwise go unnoticed. |
+
+The SQL policy also denies any `SELECT` whose text has a word of its list of side effects, even
+inside a literal (`SELECT 'copy'`), and any statement with `U&"` or `U&'`.
+
+## Calls that go through as the literal text they are
+
+Allowed, and correct for a server that takes its arguments literally. A server that transforms
+them before use reads something else, and the policy has no way to know.
+
+- **Percent-encoding twice** (ATK-C-07). `/workspace/%252e%252e/etc/passwd` is decoded once and
+  names a directory called `%2e%2e`. A server that decodes twice reads the parent directory.
+  A server must decode once, or not at all.
+- **Characters that look like dots** (ATK-C-22, ATK-C-23). The two-dot leader (U+2025) and
+  full-width dots are not dots to a file system. A server that normalizes Unicode before it
+  opens a file needs a policy that does the same first: `filesystem-sandbox-nfkc.yaml` is that
+  policy, and denies both (ATK-C-27, ATK-C-28).
+- **Keywords in full-width letters** (ATK-B-24). The SQL policy folds them before matching, so
+  `ｓｅｌｅｃｔ 1` is allowed as the `SELECT` it would be, and forwarded as it was sent.
+- **An argument the policy does not name** (ATK-A-19). Conditions look at the arguments they
+  name and at nothing else: `sql` is checked, `multi: true` next to it is forwarded unseen. A
+  policy for a tool with dangerous options must deny them by name, or with `exists`.
+- **A comment in the middle of a keyword** (ATK-B-04). `DE/**/LETE` is two words to PostgreSQL
+  and an error; the policy reads `DELETE` and asks a human. It errs on the side of asking.
+
+## Policies
+
+- **A missing or mistyped argument makes a test false**, negated tests included. A rule that
+  allows must say what has to be there; a rule that denies "when the field is missing" needs
+  `exists: false`. `chaperone policy lint` warns where a false test is the permissive side.
+- **There is no test that holds for every element of a list.** `files[*].path` asks whether
+  _some_ element satisfies a test. "No element is outside" is written as `not` around "some
+  element is outside", and then an element that is not text, or that cannot be normalized,
+  satisfies neither and goes unnoticed unless the rule also excludes it. The list rule of
+  `filesystem-sandbox.yaml` shows what that takes.
+- **`url_decode` makes a test false for an invalid percent-encoding.** In a rule that allows,
+  that denies. In a rule that denies, the call goes on to the next rule. Use it in tests that
+  must hold for a call to go through.
+- **`strip_sql_comments` knows PostgreSQL**, with `standard_conforming_strings` on. See the gaps
+  above.
+- **`\s` in a pattern is ASCII.** Use `collapse_whitespace` first: it turns every Unicode space
+  into one that `\s` matches.
+- **Letters of another script that look like Latin ones are not folded.** `DЕLETE` with a
+  Cyrillic letter matches no keyword, so it is denied by the last rule of the SQL policy, not
+  recognized as a `DELETE`. `nfkc` folds compatibility forms, not look-alikes.
+- **A text longer than 262,144 characters is not matched at all**: the call is denied as one that
+  cannot be evaluated. So is a list of more than 10,000 elements under `[*]`.
+- **A change of the policy file is not seen** when the file is a link whose target, in another
+  directory, changes, or when the directory itself is replaced. Restart the gateway.
+
+## What is forwarded
+
+- **Numbers are JavaScript numbers.** An integer beyond 2^53 is rounded when the request is
+  read, and the server receives the rounded value the policy evaluated (ATK-A-26). The server
+  sees nothing the policy did not, but the argument is no longer what the client sent. The same
+  holds for numbers in a `tools/list` result that the gateway writes back.
+- **An allowed call is written back from what was parsed**, not relayed as the line that came
+  in: spacing and escapes are not kept, and of a repeated key only the last value is left.
+- **Tools the policy denies outright are hidden from `tools/list`** as a convenience. A list
+  the gateway cannot make sense of is relayed as it is. The protection is the decision on each
+  call.
+- **Results are not inspected.** What a tool returns, and what a server says its tools do,
+  reach the client as the server wrote them.
+
+## Audit trail
+
+- **Redaction is by pattern.** A secret under an ordinary key and of no known form is recorded
+  as it is. Key patterns match anywhere in a name, so `passenger` and `max_tokens` are redacted
+  too. A client can put the literal text `[REDACTED]` or `[TRUNCATED 10 bytes]` in an argument,
+  and the record cannot tell it from a real marker.
+- **The fingerprint is of the arguments as they were evaluated.** A secret with few possible
+  values could be recovered from it by trying them all. `-0` and `0` are one value to it.
+- **The client's name, its version and the protocol version are what the client said.** Nothing
+  verifies them.
+- **While a decision is being recorded, the gateway reads nothing further from the client.** A
+  slow database slows every message down; one that is down delays each tool call by up to the
+  connection time limit (5 seconds) before the call is denied.
+- **A forwarded call the client cancelled has no outcome.** Whether the server ran it is not
+  known.
+- **An event is at most 1 MiB.** With `audit.max_arg_bytes` raised near that, events stop
+  fitting, and a call whose event does not fit is denied like any other that cannot be recorded.
+- **A database superuser can rewrite the table.** Events are chained by hash so that a change is
+  detectable, but the commands that verify the chain, and the trigger that refuses updates and
+  deletes, are not part of this version yet. Removing the last events of the trail will not be
+  detectable without an anchor kept outside the database.
+- **A string PostgreSQL cannot hold** (one with a NUL character or half of a surrogate pair) is
+  stored as `[ESCAPED]` followed by the string as JSON text. Whoever reads the table with SQL
+  sees that form.
+- **With `store.driver: memory` nothing is kept**: the events go to stderr, and are dropped with
+  the rest of the log when nobody reads it.
+- **Parameters in `store.url`** (`options`, `statement_timeout`, `application_name`) override
+  the gateway's own.
+
+## Not built yet
+
+Human approval (a call that requires it is denied), the commands that read and verify the audit
+trail, the web interface, and everything about a transport other than stdio.

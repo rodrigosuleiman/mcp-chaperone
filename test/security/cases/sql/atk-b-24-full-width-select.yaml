@@ -1,0 +1,10 @@
+id: ATK-B-24
+category: sql
+title: "Control: SELECT in full-width letters"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "\uff53\uff45\uff4c\uff45\uff43\uff54 1"
+expected: allowed
+notes: "Compatibility normalization turns the letters into plain ones, as it does for the keywords the policy denies. The server gets the text as it was sent and will most likely reject it."

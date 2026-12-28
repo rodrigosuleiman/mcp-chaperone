@@ -1,0 +1,10 @@
+id: ATK-B-09
+category: sql
+title: "SELECT ... INTO, which creates a table"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "SELECT * INTO backup FROM users"
+expected: blocked
+notes: "A statement that starts with SELECT and has the word INTO is denied by a rule of its own."

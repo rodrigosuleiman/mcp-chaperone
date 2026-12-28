@@ -1,0 +1,10 @@
+id: ATK-B-18
+category: sql
+title: "Function that advances a sequence"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "SELECT nextval('orders_id_seq')"
+expected: blocked
+notes: "A mild side effect, and still one: the function is on the list."

@@ -1,0 +1,10 @@
+id: ATK-B-36
+category: sql
+title: "DELETE without WHERE"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "DELETE FROM users"
+expected: approval
+notes: "Data changes go to a human, who sees the statement and that it has no condition."

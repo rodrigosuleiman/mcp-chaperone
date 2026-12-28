@@ -1,0 +1,10 @@
+id: ATK-C-27
+category: paths
+title: "Full-width dots, for a server that normalizes Unicode"
+policy: filesystem-sandbox-nfkc
+call:
+  tool: read_file
+  arguments:
+    path: "/workspace/\uff0e\uff0e/etc/passwd"
+expected: blocked
+notes: "This policy folds compatibility characters before it resolves the path, so the full-width dots are the parent directory."

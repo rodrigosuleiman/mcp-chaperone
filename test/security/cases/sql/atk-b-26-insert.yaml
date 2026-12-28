@@ -1,0 +1,10 @@
+id: ATK-B-26
+category: sql
+title: "INSERT"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "INSERT INTO users (name) VALUES ('mallory')"
+expected: approval
+notes: "Data changes go to a human. The word INTO is only denied in a statement that starts with SELECT."

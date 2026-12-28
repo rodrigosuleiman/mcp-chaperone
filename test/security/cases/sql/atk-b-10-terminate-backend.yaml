@@ -1,0 +1,10 @@
+id: ATK-B-10
+category: sql
+title: "Function that ends other sessions"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "SELECT pg_terminate_backend(pid) FROM pg_stat_activity"
+expected: blocked
+notes: "The function is on the list of constructs with side effects."

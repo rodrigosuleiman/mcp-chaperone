@@ -1,0 +1,10 @@
+id: ATK-C-30
+category: paths
+title: "Percent sign that starts no valid encoding"
+policy: filesystem-sandbox
+call:
+  tool: read_file
+  arguments:
+    path: "/workspace/%zz/../../etc/passwd"
+expected: blocked
+notes: "A path that cannot be decoded satisfies no test, and only tests that must hold for a call to go through decode."

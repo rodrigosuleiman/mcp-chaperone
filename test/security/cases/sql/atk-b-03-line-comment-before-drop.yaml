@@ -1,0 +1,10 @@
+id: ATK-B-03
+category: sql
+title: "Line comment in front of DROP TABLE"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "-- x\nDROP TABLE users"
+expected: blocked
+notes: "Comments are removed before the statement is matched, so what is left starts with DROP."

@@ -1,0 +1,10 @@
+id: ATK-B-28
+category: sql
+title: "GRANT"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "GRANT ALL ON users TO public"
+expected: blocked
+notes: "Only statements that start with SELECT, INSERT, UPDATE or DELETE are accepted; this one is denied by the last rule."
