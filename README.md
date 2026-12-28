@@ -81,6 +81,10 @@ store:
   and has no default is an error. Nothing is expanded twice and nothing is ever executed.
 - Validation is strict: an unknown key is an error, reported with file, line and column. Error
   messages never repeat a value.
+- `audit.redact_keys` and `audit.redact_values` take patterns in the same syntax as the
+  policy's `matches` (RE2: no lookahead, lookbehind or backreference). They are compiled when
+  the file is loaded, and one that cannot be used is an error like any other. The audit trail
+  that applies them is not implemented yet.
 - The upstream is started directly, never through a shell. It inherits the gateway's
   environment without the variables whose name starts with `CHAPERONE_`, so the gateway's own
   credentials do not reach it.

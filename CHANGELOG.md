@@ -206,6 +206,23 @@ test:security` runs them against the compiled gateway and writes `docs/security-
   code units is refused. Unlike the RFC, a string with an unpaired surrogate is accepted and
   written with a `\udxxx` escape, so that everything a JSON parser produces has a canonical
   form.
+- Redaction of tool-call arguments, for what will be recorded and shown (`src/redaction`).
+  Under a key whose name matches a key pattern, at any depth, the whole value becomes
+  `"[REDACTED]"`; the built-in patterns cover passwords, secrets, tokens, API keys,
+  authorization headers, cookies, credentials, private keys and session ids, are searched for
+  anywhere in the name without regard to case (so `db_password` and `max_tokens` both match),
+  and see through full-width letters and invisible characters. Inside every other string,
+  JSON Web Tokens, `Bearer` tokens, AWS access key ids, PEM private keys (header to footer)
+  and the password of a URL become `[REDACTED]`. When the result takes more than
+  `audit.max_arg_bytes` as JSON text, its longest strings become `"[TRUNCATED n bytes]"` until
+  it fits, and when that is not enough only `{"_truncated": true}` is kept. Nesting deeper
+  than 128 levels is cut. Redaction never changes what it is given, never throws, and always
+  gives JSON within the limit. Nothing in the gateway uses it yet.
+- `audit.redact_keys` and `audit.redact_values` are compiled when the configuration is loaded,
+  for the same linear-time engine as policy patterns: a pattern that is not valid, uses
+  lookaround or a backreference, is too complex, is longer than 1,000 characters or matches
+  the empty text is a configuration error with its file, line and column, and so are a list of
+  more than 100 patterns and an `audit.max_arg_bytes` below 19.
 
 ### Fixed
 

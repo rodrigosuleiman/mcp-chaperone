@@ -3,6 +3,9 @@ import { dirname, resolve } from "node:path";
 
 import type { z } from "zod";
 
+import { createRedactor } from "../redaction/index.js";
+import type { RedactorProblem } from "../redaction/index.js";
+
 import { ConfigError } from "./errors.js";
 import type { ConfigIssue } from "./errors.js";
 import { interpolate } from "./interpolate.js";
@@ -308,6 +311,21 @@ export function describeIssues(
   return result;
 }
 
+const REDACTION_KEYS = {
+  maxArgBytes: "max_arg_bytes",
+  redactKeys: "redact_keys",
+  redactValues: "redact_values",
+} as const;
+
+/** The key of the file a problem with the redaction options is about. */
+function redactionPath(problem: RedactorProblem): PropertyKey[] {
+  const path: PropertyKey[] = ["audit", REDACTION_KEYS[problem.option]];
+  if (problem.index !== undefined) {
+    path.push(problem.index);
+  }
+  return path;
+}
+
 function toConfig(
   file: string,
   parsed: ConfigFile,
@@ -396,6 +414,22 @@ export function loadConfig(options: LoadConfigOptions): GatewayConfig {
   const result = configFileSchema.safeParse(data);
   if (!result.success) {
     throw new ConfigError(file, describeIssues(result.error.issues, data, document));
+  }
+
+  // The patterns are compiled here so that one that cannot be used is
+  // reported with its place in the file, before anything is started.
+  const redaction = createRedactor({
+    maxArgBytes: result.data.audit.max_arg_bytes,
+    redactKeys: result.data.audit.redact_keys,
+    redactValues: result.data.audit.redact_values,
+  });
+  if (!redaction.ok) {
+    throw new ConfigError(
+      file,
+      redaction.problems.map((problem) =>
+        issueAt(document, redactionPath(problem), problem.message),
+      ),
+    );
   }
 
   const override = options.upstreamCommand;

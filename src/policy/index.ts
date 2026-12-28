@@ -36,8 +36,8 @@ export {
 export type { Normalization } from "./normalizers.js";
 export { MAX_PATH_SEGMENTS, MAX_WILDCARD_ELEMENTS, parsePath, resolvePath } from "./path.js";
 export type { ParsedPath, Resolution, Segment } from "./path.js";
-export { compilePattern, MAX_PATTERN_PROGRAM_SIZE } from "./regex.js";
-export type { CompiledPattern, PatternCompilation } from "./regex.js";
+export { compilePattern, compileRegex, MAX_PATTERN_PROGRAM_SIZE } from "./regex.js";
+export type { CompiledPattern, PatternCompilation, RegexCompilation } from "./regex.js";
 export { createPolicyHolder, MAX_PROBLEM_LENGTH, MAX_REPORTED_PROBLEMS } from "./reload.js";
 export type { PolicyHolder, PolicyReload } from "./reload.js";
 export { isStaticallyDenied } from "./static.js";

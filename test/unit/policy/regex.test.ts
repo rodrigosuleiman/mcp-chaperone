@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConfigError } from "../../../src/config/index.js";
 import {
   compilePattern,
+  compileRegex,
   MAX_PATTERN_LENGTH,
   MAX_PATTERN_PROGRAM_SIZE,
   MAX_TESTED_STRING_LENGTH,
@@ -584,5 +585,25 @@ describe("compilePattern", () => {
       ok: false,
       message: "is not a valid regular expression: invalid escape sequence",
     });
+  });
+});
+
+describe("regex: the engine's own object", () => {
+  it("is what compilePattern matches with, and says where a match is", () => {
+    const compiled = compileRegex("b+", "i");
+    expect(compiled.ok).toBe(true);
+    if (compiled.ok) {
+      const matcher = compiled.regex.matcher("aBb");
+      expect(matcher.find()).toBe(true);
+      expect([matcher.start(), matcher.end()]).toEqual([1, 3]);
+    }
+  });
+
+  it("refuses what compilePattern refuses, with the same words", () => {
+    for (const source of ["(", "a(?=b)", "(a)\\1", "[a-z]{1000}[0-9]{1000}"]) {
+      const compiled = compileRegex(source, "");
+      expect(compiled.ok).toBe(false);
+      expect(compiled).toEqual(compilePattern(source, ""));
+    }
   });
 });

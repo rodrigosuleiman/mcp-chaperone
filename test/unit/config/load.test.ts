@@ -704,6 +704,83 @@ store:
     ]);
   });
 
+  it("rejects a redaction pattern that cannot be used, with its place in the list", () => {
+    const text = minimalWith(
+      {},
+      [
+        "audit:",
+        "  redact_keys:",
+        "    - ssn",
+        '    - "hunter2("',
+        "  redact_values:",
+        '    - "hunter2(?=x)"',
+        '    - "\\\\d{16}"',
+        '    - "x*"',
+        "",
+      ].join("\n"),
+    );
+    const error = failure(() => load(text));
+    expect(error.issues).toEqual([
+      {
+        message: "is not a valid regular expression: missing closing )",
+        path: "audit.redact_keys[1]",
+        line: 14,
+        column: 7,
+      },
+      {
+        message: "lookahead is not supported",
+        path: "audit.redact_values[0]",
+        line: 16,
+        column: 7,
+      },
+      {
+        message: "matches the empty text",
+        path: "audit.redact_values[2]",
+        line: 18,
+        column: 7,
+      },
+    ]);
+    expect(error.message).not.toContain("hunter2");
+  });
+
+  it("rejects a redaction pattern that comes from the environment, without repeating it", () => {
+    const error = failure(() =>
+      load(minimalWith({}, "audit:\n  redact_keys: ['${PATTERN}']\n"), {
+        env: { PATTERN: "hunter2(" },
+      }),
+    );
+    expect(error.lines()).toEqual([
+      expect.stringMatching(
+        /chaperone\.config\.yaml:12:17: audit\.redact_keys\[0\]: is not a valid regular expression: missing closing \)$/,
+      ) as string,
+    ]);
+    expect(error.message).not.toContain("hunter2");
+  });
+
+  it("rejects a list of more than 100 redaction patterns", () => {
+    const list = Array.from({ length: 101 }, (_, index) => `p${String(index)}`).join(", ");
+    expect(issuesOf(minimalWith({}, `audit:\n  redact_values: [${list}]\n`))).toEqual([
+      {
+        message: "has more than 100 patterns",
+        path: "audit.redact_values",
+        line: 12,
+        column: 3,
+      },
+    ]);
+  });
+
+  it("rejects audit.max_arg_bytes too small to record that the arguments were left out", () => {
+    expect(issuesOf(minimalWith({}, "audit:\n  max_arg_bytes: 18\n"))).toEqual([
+      {
+        message: "must be an integer of at least 19",
+        path: "audit.max_arg_bytes",
+        line: 12,
+        column: 3,
+      },
+    ]);
+    expect(load(minimalWith({}, "audit:\n  max_arg_bytes: 19\n")).audit.maxArgBytes).toBe(19);
+  });
+
   it("CF-23 rejects a recursive alias", () => {
     expect(issuesOf(minimalWith({}, "audit:\n  redact_keys: &keys [a, *keys]\n"))).toEqual([
       { message: "alias refers to a collection that contains it", line: 12, column: 26 },
