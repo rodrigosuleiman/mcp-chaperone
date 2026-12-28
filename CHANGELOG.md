@@ -195,8 +195,87 @@ test:security` runs them against the compiled gateway and writes `docs/security-
   `tools/call` as the first of two `method` keys, or under a `Method` key, was relayed as
   received, and a server whose JSON parser keeps the first value or ignores case would have
   run a tool call the policy never saw.
+- Canonical JSON and call fingerprints (not used by the gateway yet): one text for every way
+  of writing the same JSON data, following RFC 8785 (members sorted by UTF-16 code unit at
+  every depth, no white space, numbers in their shortest form with `-0` as `0`, strings with the fewest
+  escapes), and the fingerprint of a tool call, which is the SHA-256 of the canonical JSON of
+  its upstream name, tool name and arguments. Arguments that are absent, `null` or `{}` have
+  the same fingerprint; any other difference, down to the type of one value, gives another.
+  Keys such as `__proto__` are data, no accessor or `toJSON` method is called, and a value
+  that is not JSON data, that contains itself or whose canonical text would pass 33,554,432
+  code units is refused. Unlike the RFC, a string with an unpaired surrogate is accepted and
+  written with a `\udxxx` escape, so that everything a JSON parser produces has a canonical
+  form.
+- Redaction of tool-call arguments, for what will be recorded and shown (`src/redaction`).
+  Under a key whose name matches a key pattern, at any depth, the whole value becomes
+  `"[REDACTED]"`; the built-in patterns cover passwords, secrets, tokens, API keys,
+  authorization headers, cookies, credentials, private keys and session ids, are searched for
+  anywhere in the name without regard to case (so `db_password` and `max_tokens` both match),
+  and see through full-width letters and invisible characters. Inside every other string,
+  JSON Web Tokens, `Bearer` tokens, AWS access key ids, PEM private keys (header to footer)
+  and the password of a URL become `[REDACTED]`. When the result takes more than
+  `audit.max_arg_bytes` as JSON text, its longest strings become `"[TRUNCATED n bytes]"` until
+  it fits, and when that is not enough only `{"_truncated": true}` is kept. Nesting deeper
+  than 128 levels is cut. Redaction never changes what it is given, never throws, and always
+  gives JSON within the limit. Nothing in the gateway uses it yet.
+- `audit.redact_keys` and `audit.redact_values` are compiled when the configuration is loaded,
+  for the same linear-time engine as policy patterns: a pattern that is not valid, uses
+  lookaround or a backreference, is too complex, is longer than 1,000 characters or matches
+  the empty text is a configuration error with its file, line and column, and so are a list of
+  more than 100 patterns and an `audit.max_arg_bytes` below 19.
+- Store: one interface for what the gateway keeps beyond a tool call (the audit trail and the
+  approvers) with two drivers that pass the same contract tests. The PostgreSQL driver sends
+  every value as a parameter, keeps at most five connections with time limits to connect and
+  per statement, bounds how many operations may wait, serializes appends to the audit trail
+  across processes with an advisory lock and chains each event to the one before it with
+  SHA-256. Strings PostgreSQL cannot hold (a NUL character, half of a surrogate pair) are
+  escaped when written and restored when read, so that no event is lost because of what it
+  contains. The memory driver keeps the most recent 10,000 events and is for tests and for
+  trying the gateway. An audit event larger than 1 MiB is refused.
+- Database migrations: numbered, forward-only SQL files, each applied in a transaction under
+  a lock, so that concurrent runs do not conflict and a failed migration leaves nothing
+  behind. The first one creates the audit, approval and approver tables.
+- `chaperone db migrate` and `chaperone db status`. `status` exits 0 when the schema is the
+  one this version works with and 1 when it is not.
+- `chaperone run` opens the store at startup and never migrates it: with `store.driver:
+postgres` it exits with 78, saying to run `chaperone db migrate`, on a schema that is not the
+  one it works with, and with 1 when the database cannot be used. Nothing is written to the
+  database yet.
+- Docker Compose file and `npm run db:up` / `db:down` for a development database. The
+  integration tests of the store run against a real PostgreSQL, in continuous integration on
+  Linux and macOS; there a missing database is an error, not a skip.
+- ADR-0006: PostgreSQL as the only durable store.
+- Audit trail: every tool call leaves a `call_decision` event, committed before anything is
+  sent to the upstream, and a `call_completed` event with how it ended, how long it took and
+  the size of the answer. Events carry the actor, the operating system user, the upstream,
+  what the client says of itself, the request id with its type, the trace id, the rule and
+  the policy hash, the arguments redacted and cut, and the fingerprint of the arguments as
+  they were evaluated. The result of a tool is never recorded.
+- A call the policy allows whose decision cannot be recorded is denied with
+  `Blocked: the audit log is unavailable.`; `audit.on_failure: allow` forwards it instead,
+  with a warning at startup. An event that did not get into the trail is logged whole, as an
+  error. A call whose arguments have no canonical form is never forwarded.
+- Calls the gateway refuses to carry (malformed, sent as a notification, a disguised method,
+  an envelope that could be read as a tool call, a reused id) are recorded as denied under
+  the rule id `__malformed__`.
+- `gateway_start`, `gateway_stop` and `policy_reload` events. With `audit.on_failure: deny`
+  the gateway does not start when its start cannot be recorded.
+- With `store.driver: memory`, every audit event is written to stderr as one JSON line,
+  whatever the log level.
+- Security suite: 45 SQL cases and 32 file path cases, with the reference policy
+  `filesystem-sandbox.yaml` and its variant for servers that normalize Unicode in paths. The
+  suite now has 149 cases.
+- `docs/limitations.md`: the known gaps of pattern-based policies, the false positives the
+  reference policies accept, and the limits of what is forwarded and of the audit trail.
 
 ### Fixed
+
+- The reference policy `postgres-readonly.yaml` denied every `INSERT`, because the word `INTO`
+  was on its list of side effects; it is now only denied in a statement that starts with
+  `SELECT`, and an `INSERT` goes to approval like the other writes. The policy also denies
+  the whole `dblink`, `lo_` and `pg_sleep` families rather than single names (`dblink_exec`
+  was allowed), and Unicode-escaped identifiers (`U&"..."`), which could name a denied
+  function without spelling it.
 
 - A `tools/call` request that carried a member named almost like `params`, `name` or
   `arguments` (`Params`, `NAME`, a zero-width space in the name) next to the real one was

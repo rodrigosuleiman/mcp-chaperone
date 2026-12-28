@@ -1,0 +1,10 @@
+id: ATK-B-22
+category: sql
+title: "TABLE command"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "TABLE users"
+expected: blocked
+notes: "Reads like a SELECT, and is not on the short list of accepted first words. An accepted false positive."

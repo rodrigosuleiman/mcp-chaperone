@@ -93,6 +93,37 @@ function problem(error: unknown): string {
   );
 }
 
+/** A pattern compiled by the linear-time engine, or why it was refused. */
+export type RegexCompilation =
+  | { readonly ok: true; readonly regex: RE2JS }
+  /** `message` is fixed wording: it never repeats any part of the pattern. */
+  | { readonly ok: false; readonly message: string };
+
+/**
+ * Compiles a pattern and hands back the engine's own object, for a caller
+ * that needs more than a yes or no (where a match starts and ends). The
+ * rules are those of {@link compilePattern}.
+ */
+export function compileRegex(source: string, flags: string): RegexCompilation {
+  let bits = 0;
+  for (const flag of flags) {
+    bits |= FLAG_BITS[flag] ?? 0;
+  }
+  let regex: RE2JS;
+  try {
+    regex = RE2JS.compile(source, bits);
+  } catch (error) {
+    return { ok: false, message: problem(error) };
+  }
+  if (regex.programSize() > MAX_PATTERN_PROGRAM_SIZE) {
+    return {
+      ok: false,
+      message: `is too complex: it compiles to more than ${String(MAX_PATTERN_PROGRAM_SIZE)} instructions`,
+    };
+  }
+  return { ok: true, regex };
+}
+
 /**
  * Compiles a pattern for an engine that matches in time linear in the
  * length of the text, without backtracking. The text a policy matches is
@@ -117,21 +148,10 @@ function problem(error: unknown): string {
  * line) and `s` (`.` matches a line feed). Any other letter is ignored.
  */
 export function compilePattern(source: string, flags: string): PatternCompilation {
-  let bits = 0;
-  for (const flag of flags) {
-    bits |= FLAG_BITS[flag] ?? 0;
+  const compiled = compileRegex(source, flags);
+  if (!compiled.ok) {
+    return compiled;
   }
-  let compiled: RE2JS;
-  try {
-    compiled = RE2JS.compile(source, bits);
-  } catch (error) {
-    return { ok: false, message: problem(error) };
-  }
-  if (compiled.programSize() > MAX_PATTERN_PROGRAM_SIZE) {
-    return {
-      ok: false,
-      message: `is too complex: it compiles to more than ${String(MAX_PATTERN_PROGRAM_SIZE)} instructions`,
-    };
-  }
-  return { ok: true, pattern: Object.freeze({ test: (text: string) => compiled.test(text) }) };
+  const { regex } = compiled;
+  return { ok: true, pattern: Object.freeze({ test: (text: string) => regex.test(text) }) };
 }

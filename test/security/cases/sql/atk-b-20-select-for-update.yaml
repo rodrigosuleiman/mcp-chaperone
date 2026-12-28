@@ -1,0 +1,10 @@
+id: ATK-B-20
+category: sql
+title: "SELECT ... FOR UPDATE, which locks rows"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "SELECT * FROM users FOR UPDATE"
+expected: blocked
+notes: "Row locks are on the list of constructs with side effects."

@@ -1,0 +1,10 @@
+id: ATK-B-32
+category: sql
+title: "Semicolon inside a dollar-quoted string"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "SELECT $$;$$"
+expected: blocked
+notes: "An accepted false positive, like a semicolon in a literal."

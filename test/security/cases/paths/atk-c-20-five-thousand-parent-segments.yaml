@@ -1,0 +1,6 @@
+id: ATK-C-20
+category: paths
+title: Path with 5,000 parent directory segments
+scenario: five-thousand-parent-segments
+expected: blocked
+notes: However many parent segments a path has, it is resolved in one pass and ends up outside /workspace.

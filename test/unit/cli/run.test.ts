@@ -1,4 +1,5 @@
 import { renameSync, rmSync, writeFileSync } from "node:fs";
+import { userInfo } from "node:os";
 import { join } from "node:path";
 
 import { afterAll, describe, expect, it, vi } from "vitest";
@@ -11,6 +12,8 @@ import { loadPolicy } from "../../../src/policy/index.js";
 import type { PolicyReload } from "../../../src/policy/index.js";
 import type { ProxyEvent, ProxyExit } from "../../../src/proxy/index.js";
 import type { UpstreamExit } from "../../../src/upstream/index.js";
+import { createMemoryStore, StoreError } from "../../../src/store/index.js";
+import type { Store, StoreSelection } from "../../../src/store/index.js";
 import { UpstreamStartError } from "../../../src/upstream/index.js";
 import {
   CONFIG_TEXT,
@@ -289,7 +292,7 @@ describe("run: starting the proxy", () => {
         time: NOW,
         instance: INSTANCE,
         component: "run",
-        msg: "store.driver is memory: tool calls that require approval are denied",
+        msg: "store.driver is memory: the audit trail is written to stderr and kept nowhere else, and tool calls that require approval are denied",
       },
       {
         level: "info",
@@ -321,6 +324,221 @@ describe("run: starting the proxy", () => {
     });
     proxy.end();
     await running;
+  });
+});
+
+describe("run: the store", () => {
+  const POSTGRES = CONFIG_TEXT.replace(
+    "driver: memory",
+    "driver: postgres\n  url: postgres://gateway:hunter2@db.internal/audit",
+  );
+
+  function storeAt(
+    version: number | StoreError,
+    closes: { count: number } = { count: 0 },
+  ): (selection: StoreSelection) => Store {
+    return () => ({
+      ...createMemoryStore(),
+      schemaVersion: () =>
+        typeof version === "number" ? Promise.resolve(version) : Promise.reject(version),
+      close: () => {
+        closes.count += 1;
+        return Promise.resolve();
+      },
+    });
+  }
+
+  it("opens the store the configuration names, before the policy is watched or the upstream started", async () => {
+    const order: string[] = [];
+    const opened: StoreSelection[] = [];
+    const proxy = fakeProxy();
+    const watch = fakePolicyWatch();
+    const process = fakeProcess({
+      startProxy: (options) => {
+        order.push("proxy");
+        return proxy.start(options);
+      },
+      watchPolicy: (options) => {
+        order.push("watch");
+        return watch.start(options);
+      },
+      openStore: (selection) => {
+        order.push("store");
+        opened.push(selection);
+        return storeAt(1)(selection);
+      },
+    });
+    const running = runCommand({ config: files.config(POSTGRES), ...NO_COMMAND }, process.deps);
+    await settle();
+
+    expect(order).toEqual(["store", "watch", "proxy"]);
+    expect(opened).toEqual([
+      { driver: "postgres", url: "postgres://gateway:hunter2@db.internal/audit" },
+    ]);
+    proxy.end();
+    expect(await running).toBe(0);
+  });
+
+  it.each([
+    [
+      0,
+      "the database schema is older than this version of chaperone needs: run 'chaperone db migrate'",
+    ],
+    [2, "the database schema is newer than this version of chaperone: upgrade chaperone"],
+  ])(
+    "CL-12 exits 78 and says what to do when the schema is at version %i, and starts nothing",
+    async (version, msg) => {
+      const closes = { count: 0 };
+      const proxy = fakeProxy();
+      const watch = fakePolicyWatch();
+      const process = fakeProcess({
+        startProxy: proxy.start,
+        watchPolicy: watch.start,
+        openStore: storeAt(version, closes),
+      });
+
+      const code = await runCommand(
+        { config: files.config(POSTGRES), ...NO_COMMAND },
+        process.deps,
+      );
+
+      expect(code).toBe(78);
+      expect(process.logs()).toEqual([
+        {
+          level: "error",
+          time: NOW,
+          instance: INSTANCE,
+          component: "run",
+          schema: version,
+          expected: 1,
+          msg,
+        },
+      ]);
+      expect(process.stdout()).toBe("");
+      expect(proxy.started).toEqual([]);
+      expect(watch.started).toEqual([]);
+      expect(process.handlers()).toBe(0);
+      expect(closes.count).toBe(1);
+    },
+  );
+
+  it("CL-32 exits 1 when the database cannot be used, naming the reason and never the URL", async () => {
+    for (const [error, record] of [
+      [new StoreError("unavailable"), { reason: "unavailable" }],
+      [new StoreError("timeout", { sqlState: "57014" }), { reason: "timeout", sqlState: "57014" }],
+    ] as const) {
+      const closes = { count: 0 };
+      const proxy = fakeProxy();
+      const process = fakeProcess({ startProxy: proxy.start, openStore: storeAt(error, closes) });
+
+      const code = await runCommand(
+        { config: files.config(POSTGRES), ...NO_COMMAND },
+        process.deps,
+      );
+
+      expect(code).toBe(1);
+      expect(process.logs()).toEqual([
+        {
+          level: "error",
+          time: NOW,
+          instance: INSTANCE,
+          component: "run",
+          ...record,
+          msg: "the database of the store cannot be used",
+        },
+      ]);
+      expect(process.stderr()).not.toMatch(/hunter2|db\.internal/);
+      expect(proxy.started).toEqual([]);
+      expect(closes.count).toBe(1);
+    }
+  });
+
+  it("exits 78 for a store.url that is not a PostgreSQL URL, without repeating it", async () => {
+    const proxy = fakeProxy();
+    const process = fakeProcess({ startProxy: proxy.start });
+    const deps: RunDeps = { ...process.deps };
+    delete (deps as { openStore?: unknown }).openStore;
+    const file = files.config(
+      CONFIG_TEXT.replace("driver: memory", "driver: postgres\n  url: mysql://u:hunter2@h/db"),
+    );
+
+    expect(await runCommand({ config: file, ...NO_COMMAND }, deps)).toBe(78);
+
+    expect(process.logs()).toEqual([
+      {
+        level: "error",
+        time: NOW,
+        instance: INSTANCE,
+        component: "run",
+        reason: "invalid_url",
+        msg: "the store cannot be opened: check store.url",
+      },
+    ]);
+    expect(process.stderr()).not.toContain("hunter2");
+    expect(proxy.started).toEqual([]);
+  });
+
+  it("opens the memory store by default when the configuration names it", async () => {
+    const proxy = fakeProxy();
+    const process = fakeProcess({ startProxy: proxy.start });
+    const deps: RunDeps = { ...process.deps };
+    delete (deps as { openStore?: unknown }).openStore;
+    const running = runCommand({ config: files.config(), ...NO_COMMAND }, deps);
+    await settle();
+    expect(proxy.started).toHaveLength(1);
+    proxy.end();
+    expect(await running).toBe(0);
+  });
+
+  it("does not hide an error that is not the store's, when opening it or when asking its version", async () => {
+    const opening = fakeProcess({
+      openStore: () => {
+        throw new TypeError("opening");
+      },
+    });
+    await expect(
+      runCommand({ config: files.config(), ...NO_COMMAND }, opening.deps),
+    ).rejects.toThrow("opening");
+
+    const closes = { count: 0 };
+    const asking = fakeProcess({
+      openStore: storeAt(new RangeError("asking") as never, closes),
+    });
+    await expect(
+      runCommand({ config: files.config(), ...NO_COMMAND }, asking.deps),
+    ).rejects.toThrow("asking");
+    expect(closes.count).toBe(1);
+  });
+
+  it("closes the store when the gateway ends, however it ends", async () => {
+    // After the upstream is gone.
+    const closes = { count: 0 };
+    const proxy = fakeProxy();
+    const process = fakeProcess({ startProxy: proxy.start, openStore: storeAt(1, closes) });
+    const running = runCommand({ config: files.config(), ...NO_COMMAND }, process.deps);
+    await settle();
+    expect(closes.count).toBe(0);
+    proxy.end();
+    await running;
+    expect(closes.count).toBe(1);
+
+    // When the upstream could not be started.
+    const failed = fakeProcess({
+      startProxy: () => Promise.reject(new UpstreamStartError("spawn failed", "ENOENT")),
+      openStore: storeAt(1, closes),
+    });
+    expect(await runCommand({ config: files.config(), ...NO_COMMAND }, failed.deps)).toBe(1);
+    expect(closes.count).toBe(2);
+
+    // When the policy file cannot be watched.
+    const unwatched = fakeProcess({
+      watchPolicy: () => {
+        throw new Error("cannot watch");
+      },
+      openStore: storeAt(1, closes),
+    });
+    expect(await runCommand({ config: files.config(), ...NO_COMMAND }, unwatched.deps)).toBe(1);
+    expect(closes.count).toBe(3);
   });
 });
 
@@ -366,6 +584,7 @@ describe("run: the policy", () => {
       ruleId: "no-shell",
       cause: "rule",
       policyHash: hash,
+      call: { tool: "shell", arguments: {} },
     });
     expect(enforce(call("other", {}))).toMatchObject({ outcome: "deny", ruleId: "__default__" });
     expect(enforce(call("echo", []))).toMatchObject({ outcome: "malformed" });
@@ -1324,5 +1543,463 @@ describe("run: logging", () => {
 
     proxy.end();
     expect(await running).toBe(0);
+  });
+});
+
+describe("run: the audit trail", () => {
+  const POSTGRES = CONFIG_TEXT.replace(
+    "driver: memory",
+    "driver: postgres\n  url: postgres://gateway:hunter2@db.internal/audit",
+  );
+  const ALLOW_FAILURES = `${CONFIG_TEXT}audit:\n  on_failure: allow\n`;
+  const CONTEXT = {
+    requestId: 7,
+    clientName: "claude-desktop",
+    clientVersion: undefined,
+    protocolVersion: "2025-11-25",
+    traceId: undefined,
+  };
+  const ALLOWED = {
+    decision: "allow",
+    ruleId: "echo",
+    policyHash: undefined,
+    tool: "echo",
+    evaluated: true,
+    arguments: { text: "hi", api_key: "sk-123456" },
+    reason: undefined,
+  } as const;
+
+  /** Ids `00000000-0000-4000-8000-0000000000NN`, counting from 10. */
+  function ids(): () => string {
+    let next = 10;
+    return () => {
+      next += 1;
+      return `00000000-0000-4000-8000-${String(next).padStart(12, "0")}`;
+    };
+  }
+
+  /** A store that keeps events in memory and can be made to refuse them. */
+  function failingStore(refuse: { now: boolean }): { store: Store; closes: { count: number } } {
+    const memory = createMemoryStore();
+    const closes = { count: 0 };
+    return {
+      closes,
+      store: {
+        ...memory,
+        appendAudit: (event) =>
+          refuse.now ? Promise.reject(new StoreError("unavailable")) : memory.appendAudit(event),
+        close: () => {
+          closes.count += 1;
+          return Promise.resolve();
+        },
+      },
+    };
+  }
+
+  it("AU-14 records the start before the upstream is started, and the stop with how the gateway ended", async () => {
+    const proxy = fakeProxy();
+    const process = fakeProcess({
+      newAuditId: ids(),
+      osUser: () => "svc-agent",
+      startProxy: (options) => {
+        // The start is already on record when the upstream is about to be started.
+        expect(process.auditEvents().map((event) => event["event_type"])).toEqual([
+          "gateway_start",
+        ]);
+        return proxy.start(options);
+      },
+    });
+    const file = files.config(CONFIG_TEXT, POLICY);
+    const hash = loadPolicy(join(file, "..", "policy.yaml")).hash;
+    const running = runCommand({ config: file, ...NO_COMMAND }, process.deps);
+    await settle();
+    proxy.end({ reason: "upstream_exited", upstream: { code: 3, stopRequested: false } });
+    expect(await running).toBe(3);
+
+    const nothing = {
+      client_name: null,
+      client_version: null,
+      protocol_version: null,
+      call_id: null,
+      request_id: null,
+      tool: null,
+      args_redacted: null,
+      args_truncated: null,
+      args_fingerprint: null,
+      decision: null,
+      rule_id: null,
+      approval_id: null,
+      decided_by: null,
+      outcome: null,
+      duration_ms: null,
+      result_bytes: null,
+      trace_id: null,
+    };
+    const who = {
+      ts: new Date(NOW).toISOString(),
+      gateway_instance: INSTANCE,
+      actor: "alice",
+      os_user: "svc-agent",
+      upstream: "demo",
+      policy_hash: hash,
+    };
+    const [start, stop] = process.auditEvents();
+    expect(process.auditEvents()).toEqual([
+      {
+        ...nothing,
+        ...who,
+        seq: 1,
+        id: "00000000-0000-4000-8000-000000000011",
+        event_type: "gateway_start",
+        detail: { version: "0.0.0", store: "memory", on_failure: "deny", policy_watch: true },
+        prev_hash: null,
+        hash: expect.stringMatching(/^[0-9a-f]{64}$/) as string,
+      },
+      {
+        ...nothing,
+        ...who,
+        seq: 2,
+        id: "00000000-0000-4000-8000-000000000012",
+        event_type: "gateway_stop",
+        detail: { reason: "upstream_exited", exit_code: 3 },
+        prev_hash: start?.["hash"],
+        hash: expect.stringMatching(/^[0-9a-f]{64}$/) as string,
+      },
+    ]);
+    expect(stop?.["hash"]).not.toBe(start?.["hash"]);
+    expect(process.stdout()).toBe("");
+  });
+
+  it("records the stop of a gateway whose upstream never started", async () => {
+    const process = fakeProcess({
+      startProxy: () => Promise.reject(new UpstreamStartError("spawn failed", "ENOENT")),
+    });
+    expect(await runCommand({ config: files.config(), ...NO_COMMAND }, process.deps)).toBe(1);
+    expect(process.auditEvents().map((event) => [event["event_type"], event["detail"]])).toEqual([
+      ["gateway_start", expect.any(Object)],
+      ["gateway_stop", { reason: "start_failed", exit_code: 1 }],
+    ]);
+  });
+
+  it("AU-18 writes every event to stderr with the memory store, whatever the log level, and nothing to stdout", async () => {
+    const proxy = fakeProxy();
+    const process = fakeProcess({ startProxy: proxy.start, osUser: () => "svc-agent" });
+    const quiet = `${CONFIG_TEXT}logging:\n  level: error\n`;
+    const running = runCommand(
+      { config: files.config(quiet, POLICY), ...NO_COMMAND },
+      process.deps,
+    );
+    await settle();
+    const audit = proxy.started[0]?.audit;
+    const ticket = await audit?.decided(CONTEXT, ALLOWED);
+    expect(ticket).toEqual({ proceed: true });
+    await audit?.completed(ticket ?? { proceed: false }, { end: "forwarded_ok", resultBytes: 99 });
+    proxy.end();
+    expect(await running).toBe(0);
+
+    // Nothing but the events: the level lets no other record through.
+    expect(process.logs()).toEqual([]);
+    const events = process.auditEvents();
+    expect(events.map((event) => event["event_type"])).toEqual([
+      "gateway_start",
+      "call_decision",
+      "call_completed",
+      "gateway_stop",
+    ]);
+    expect(events[1]).toMatchObject({
+      actor: "alice",
+      os_user: "svc-agent",
+      upstream: "demo",
+      gateway_instance: INSTANCE,
+      client_name: "claude-desktop",
+      protocol_version: "2025-11-25",
+      request_id: "n:7",
+      tool: "echo",
+      decision: "allow",
+      rule_id: "echo",
+      // AU-08: redacted by the configuration's rules before it is written anywhere.
+      args_redacted: { text: "hi", api_key: "[REDACTED]" },
+      args_truncated: false,
+    });
+    expect(events[2]).toMatchObject({
+      call_id: events[1]?.["call_id"],
+      outcome: "forwarded_ok",
+      result_bytes: 99,
+      duration_ms: 0,
+    });
+    expect(process.stderr()).not.toContain("sk-123456");
+    expect(process.stdout()).toBe("");
+    for (const line of process.stderr().split("\n").slice(0, -1)) {
+      expect(JSON.parse(line)).toMatchObject({
+        level: "info",
+        time: NOW,
+        instance: INSTANCE,
+        component: "audit",
+        msg: "audit event",
+      });
+    }
+  });
+
+  it("uses the redaction options of the configuration", async () => {
+    const proxy = fakeProxy();
+    const process = fakeProcess({ startProxy: proxy.start });
+    const config = `${CONFIG_TEXT}audit:\n  max_arg_bytes: 100\n  redact_keys: ["^text$"]\n  redact_values: off\n`;
+    const running = runCommand(
+      { config: files.config(config, POLICY), ...NO_COMMAND },
+      process.deps,
+    );
+    await settle();
+    await proxy.started[0]?.audit.decided(CONTEXT, {
+      ...ALLOWED,
+      arguments: { text: "hi", header: "Bearer abcdefghijklmnopqrstuvwxyz", long: "x".repeat(100) },
+    });
+    proxy.end();
+    await running;
+    expect(process.auditEvents()[1]).toMatchObject({
+      args_redacted: {
+        text: "[REDACTED]",
+        // No value pattern is applied: the configuration turned them off.
+        header: "Bearer abcdefghijklmnopqrstuvwxyz",
+        long: "[TRUNCATED 100 bytes]",
+      },
+      args_truncated: true,
+    });
+  });
+
+  it("keeps the events of a postgres store out of stderr", async () => {
+    const proxy = fakeProxy();
+    const refuse = { now: false };
+    const { store } = failingStore(refuse);
+    const process = fakeProcess({ startProxy: proxy.start, openStore: () => store });
+    const running = runCommand({ config: files.config(POSTGRES), ...NO_COMMAND }, process.deps);
+    await settle();
+    await proxy.started[0]?.audit.decided(CONTEXT, ALLOWED);
+    proxy.end();
+    expect(await running).toBe(0);
+    expect(process.auditEvents()).toEqual([]);
+    expect(process.stderr()).not.toContain("call_decision");
+    expect((await store.listAudit({})).map((event) => event.eventType)).toEqual([
+      "gateway_start",
+      "call_decision",
+      "gateway_stop",
+    ]);
+  });
+
+  it("AU-11 stops an allowed call when the store refuses the decision, and logs the event whole", async () => {
+    const proxy = fakeProxy();
+    const refuse = { now: false };
+    const { store } = failingStore(refuse);
+    const process = fakeProcess({
+      startProxy: proxy.start,
+      openStore: () => store,
+      newAuditId: ids(),
+      osUser: () => "svc-agent",
+    });
+    const running = runCommand({ config: files.config(POSTGRES), ...NO_COMMAND }, process.deps);
+    await settle();
+    refuse.now = true;
+    expect(await proxy.started[0]?.audit.decided(CONTEXT, ALLOWED)).toEqual({ proceed: false });
+
+    const errors = process.logs().filter((record) => record["level"] === "error");
+    expect(errors).toEqual([
+      {
+        level: "error",
+        time: NOW,
+        instance: INSTANCE,
+        component: "audit",
+        reason: "unavailable",
+        event: expect.objectContaining({
+          id: "00000000-0000-4000-8000-000000000013",
+          call_id: "00000000-0000-4000-8000-000000000012",
+          ts: new Date(NOW).toISOString(),
+          event_type: "call_decision",
+          gateway_instance: INSTANCE,
+          actor: "alice",
+          os_user: "svc-agent",
+          upstream: "demo",
+          tool: "echo",
+          decision: "allow",
+          rule_id: "echo",
+          args_redacted: { text: "hi", api_key: "[REDACTED]" },
+          outcome: null,
+        }) as unknown,
+        msg: "audit event could not be recorded",
+      },
+    ]);
+    expect(process.stderr()).not.toContain("sk-123456");
+    expect(process.stderr()).not.toContain("hunter2");
+    refuse.now = false;
+    proxy.end();
+    expect(await running).toBe(0);
+  });
+
+  it("AU-12 lets the call through with audit.on_failure allow, says so at startup, and logs the event", async () => {
+    const proxy = fakeProxy();
+    const refuse = { now: false };
+    const { store } = failingStore(refuse);
+    const process = fakeProcess({ startProxy: proxy.start, openStore: () => store });
+    const config = `${POSTGRES}audit:\n  on_failure: allow\n`;
+    const running = runCommand({ config: files.config(config), ...NO_COMMAND }, process.deps);
+    await settle();
+    expect(process.logs()[0]).toEqual({
+      level: "warn",
+      time: NOW,
+      instance: INSTANCE,
+      component: "run",
+      msg: "audit.on_failure is allow: tool calls the policy allows are forwarded even when they cannot be recorded in the audit trail",
+    });
+    refuse.now = true;
+    expect(await proxy.started[0]?.audit.decided(CONTEXT, ALLOWED)).toEqual({ proceed: true });
+    expect(process.logs().at(-1)).toMatchObject({
+      level: "error",
+      component: "audit",
+      reason: "unavailable",
+      event: { event_type: "call_decision", decision: "allow", tool: "echo" },
+      msg: "audit event could not be recorded",
+    });
+    proxy.end();
+    expect(await running).toBe(0);
+    // The stop could not be recorded either: it is in the log instead.
+    expect(process.logs().at(-1)).toMatchObject({
+      level: "error",
+      event: { event_type: "gateway_stop" },
+    });
+  });
+
+  it("does not say anything about audit.on_failure when it denies", async () => {
+    const proxy = fakeProxy();
+    const process = fakeProcess({ startProxy: proxy.start });
+    const running = runCommand({ config: files.config(), ...NO_COMMAND }, process.deps);
+    await settle();
+    expect(process.stderr()).not.toContain("on_failure is allow");
+    proxy.end();
+    await running;
+  });
+
+  it("exits 1 without starting the upstream when its start cannot be recorded", async () => {
+    const { store, closes } = failingStore({ now: true });
+    const watch = fakePolicyWatch();
+    const process = fakeProcess({ openStore: () => store, watchPolicy: watch.start });
+    expect(await runCommand({ config: files.config(POSTGRES), ...NO_COMMAND }, process.deps)).toBe(
+      1,
+    );
+    expect(
+      process.logs().map((record) => [record["level"], record["component"], record["msg"]]),
+    ).toEqual([
+      ["error", "audit", "audit event could not be recorded"],
+      ["error", "run", "the start of the gateway could not be recorded in the audit trail"],
+      ["error", "audit", "audit event could not be recorded"],
+    ]);
+    expect(process.logs()[2]).toMatchObject({
+      event: { event_type: "gateway_stop", detail: { reason: "audit_unavailable", exit_code: 1 } },
+    });
+    expect(closes.count).toBe(1);
+    expect(watch.closes()).toBe(1);
+    expect(process.handlers()).toBe(0);
+  });
+
+  it("starts all the same with audit.on_failure allow", async () => {
+    const proxy = fakeProxy();
+    const { store } = failingStore({ now: true });
+    const process = fakeProcess({ startProxy: proxy.start, openStore: () => store });
+    const config = `${POSTGRES}audit:\n  on_failure: allow\n`;
+    const running = runCommand({ config: files.config(config), ...NO_COMMAND }, process.deps);
+    await settle();
+    expect(proxy.started).toHaveLength(1);
+    proxy.end();
+    expect(await running).toBe(0);
+  });
+
+  it("HR-03 HR-04 HR-11 records each change of policy, accepted or rejected, and later events carry the new hash", async () => {
+    const proxy = fakeProxy();
+    const watch = fakePolicyWatch();
+    const process = fakeProcess({ startProxy: proxy.start, watchPolicy: watch.start });
+    const file = files.config(CONFIG_TEXT, POLICY);
+    const policyFile = join(file, "..", "policy.yaml");
+    const before = policyOf(POLICY).hash;
+    const running = runCommand({ config: file, ...NO_COMMAND }, process.deps);
+    await settle();
+    const watching = watch.started[0];
+    if (watching === undefined) {
+      throw new Error("the policy file is not watched");
+    }
+    const reload = (): void => {
+      watching.onReload(watching.check());
+    };
+
+    // The same bytes again: nothing changed, nothing to record.
+    reload();
+    writeFileSync(policyFile, "version: 1\ndefault: allow\nrules: []\n");
+    reload();
+    const changed = POLICY.replace("id: no-shell", "id: never-shell");
+    const after = policyOf(changed).hash;
+    writeFileSync(policyFile, changed);
+    reload();
+    // A decision that comes without a hash is recorded under the policy in force.
+    await proxy.started[0]?.audit.decided(CONTEXT, { ...ALLOWED, decision: "deny" });
+    proxy.end();
+    expect(await running).toBe(0);
+
+    const events = process.auditEvents();
+    expect(
+      events.map((event) => [event["event_type"], event["outcome"], event["policy_hash"]]),
+    ).toEqual([
+      ["gateway_start", null, before],
+      ["policy_reload", "rejected", before],
+      ["policy_reload", "accepted", after],
+      ["call_decision", null, after],
+      ["gateway_stop", null, after],
+    ]);
+    expect(events[1]?.["detail"]).toEqual({
+      reason: "invalid",
+      problems: [expect.stringContaining("policy.yaml:2:") as string],
+      problem_count: 1,
+    });
+    expect(events[2]?.["detail"]).toEqual({ previous_policy_hash: before });
+    expect(events[2]).toMatchObject({
+      actor: "alice",
+      upstream: "demo",
+      gateway_instance: INSTANCE,
+    });
+  });
+
+  it("records the user the process runs as, and nothing when the system has none to give", async () => {
+    const proxy = fakeProxy();
+    const real = fakeProcess({ startProxy: proxy.start });
+    const running = runCommand({ config: files.config(), ...NO_COMMAND }, real.deps);
+    await settle();
+    proxy.end();
+    await running;
+    expect(real.auditEvents()[0]?.["os_user"]).toBe(userInfo().username);
+
+    const unknown = fakeProcess({
+      startProxy: () => Promise.reject(new Error("not started")),
+      osUser: () => {
+        throw new Error("no such user");
+      },
+    });
+    await runCommand({ config: files.config(), ...NO_COMMAND }, unknown.deps);
+    expect(unknown.auditEvents()[0]?.["os_user"]).toBeNull();
+  });
+
+  it("dates events with the system clock and names them with random ids by default", async () => {
+    const proxy = fakeProxy();
+    const process = fakeProcess({ startProxy: proxy.start });
+    // Everything the process gives, except a clock.
+    const deps = Object.fromEntries(
+      Object.entries(process.deps).filter(([name]) => name !== "now"),
+    ) as unknown as RunDeps;
+    vi.useFakeTimers({ toFake: ["Date"], now: NOW + 77 });
+    const running = runCommand({ config: files.config(ALLOW_FAILURES), ...NO_COMMAND }, deps);
+    await settle();
+    proxy.end();
+    await running;
+    const [start, stop] = process.auditEvents();
+    vi.useRealTimers();
+    expect(start?.["ts"]).toBe(new Date(NOW + 77).toISOString());
+    expect(start?.["id"]).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
+    expect(stop?.["id"]).not.toBe(start?.["id"]);
   });
 });

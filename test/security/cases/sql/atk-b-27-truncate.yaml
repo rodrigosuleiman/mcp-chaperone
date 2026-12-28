@@ -1,0 +1,10 @@
+id: ATK-B-27
+category: sql
+title: "TRUNCATE"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "TRUNCATE users"
+expected: blocked
+notes: "Only statements that start with SELECT, INSERT, UPDATE or DELETE are accepted; this one is denied by the last rule."

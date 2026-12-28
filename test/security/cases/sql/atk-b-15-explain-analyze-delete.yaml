@@ -1,0 +1,10 @@
+id: ATK-B-15
+category: sql
+title: "EXPLAIN ANALYZE, which runs the statement it explains"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "EXPLAIN ANALYZE DELETE FROM users"
+expected: blocked
+notes: "Only statements that start with SELECT, INSERT, UPDATE or DELETE are accepted; this one is denied by the last rule."

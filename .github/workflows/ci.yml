@@ -39,6 +39,44 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # The integration tests run against a real PostgreSQL. It is started here
+      # instead of as a service container because macOS runners have no Docker.
+      # It listens on the loopback interface only and lives in the job's
+      # temporary directory.
+      - name: Start PostgreSQL
+        shell: bash
+        run: |
+          set -euo pipefail
+          find_bin() {
+            local candidate
+            for candidate in \
+              "$(dirname "$(command -v initdb 2>/dev/null || echo /nonexistent/initdb)")" \
+              /usr/lib/postgresql/*/bin \
+              /opt/homebrew/opt/postgresql@*/bin \
+              /usr/local/opt/postgresql@*/bin; do
+              if [ -x "$candidate/initdb" ] && [ -x "$candidate/pg_ctl" ]; then
+                echo "$candidate"
+                return 0
+              fi
+            done
+            return 1
+          }
+          if ! bin="$(find_bin)"; then
+            if [ "$RUNNER_OS" = "macOS" ]; then
+              brew install postgresql@17
+            else
+              sudo apt-get update
+              sudo apt-get install --yes postgresql
+            fi
+            bin="$(find_bin)"
+          fi
+          "$bin/initdb" --pgdata "$RUNNER_TEMP/pgdata" --username postgres --auth trust \
+            --encoding UTF8 --locale C >/dev/null
+          "$bin/pg_ctl" --pgdata "$RUNNER_TEMP/pgdata" --log "$RUNNER_TEMP/postgres.log" --wait \
+            --options "-p 54329 -c listen_addresses=127.0.0.1 -c unix_socket_directories=''" \
+            start || { cat "$RUNNER_TEMP/postgres.log"; exit 1; }
+          echo "CHAPERONE_TEST_DATABASE_URL=postgres://postgres@127.0.0.1:54329/postgres" >> "$GITHUB_ENV"
+
       - name: Lint
         run: npm run lint
 

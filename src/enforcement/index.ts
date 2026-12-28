@@ -1,5 +1,6 @@
 export {
   APPROVAL_UNAVAILABLE_TEXT,
+  AUDIT_UNAVAILABLE_TEXT,
   createEnforcer,
   DEFAULT_DENIAL_TEXT,
   ERROR_DENIAL_TEXT,
@@ -12,6 +13,7 @@ export type {
   DenialCause,
   Enforcement,
   EnforcementOptions,
+  EvaluatedCall,
   MalformedProblem,
   ToolCallEnforcer,
 } from "./enforce.js";

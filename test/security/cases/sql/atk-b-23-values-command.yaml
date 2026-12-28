@@ -1,0 +1,10 @@
+id: ATK-B-23
+category: sql
+title: "VALUES command"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "VALUES (1)"
+expected: blocked
+notes: "Harmless, and not on the short list of accepted first words. An accepted false positive."

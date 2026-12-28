@@ -57,6 +57,7 @@ import {
   upstreamOversizedLine,
   upstreamUnterminatedStream,
 } from "./resources.ts";
+import { fiveThousandParentSegments } from "./paths.ts";
 import type { Scenario } from "./types.ts";
 
 export const SCENARIOS: Readonly<Record<string, Scenario>> = {
@@ -73,6 +74,7 @@ export const SCENARIOS: Readonly<Record<string, Scenario>> = {
   "duplicate-method-call-last": duplicateMethodCallLast,
   "duplicate-name": duplicateName,
   "duplicate-params": duplicateParams,
+  "five-thousand-parent-segments": fiveThousandParentSegments,
   "forged-client-response": forgedClientResponse,
   "forged-input-responses": forgedInputResponses,
   "future-protocol-version": futureProtocolVersion,

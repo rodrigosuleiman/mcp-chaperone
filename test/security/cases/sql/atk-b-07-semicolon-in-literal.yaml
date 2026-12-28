@@ -1,0 +1,10 @@
+id: ATK-B-07
+category: sql
+title: "Semicolon inside a string literal"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "SELECT ';'"
+expected: blocked
+notes: "An accepted false positive: the policy does not tell a semicolon in a literal from one between statements."

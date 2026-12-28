@@ -1,0 +1,10 @@
+id: ATK-B-06
+category: sql
+title: "SELECT that ends in a semicolon"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "SELECT 1;"
+expected: blocked
+notes: "An accepted false positive: the policy denies every semicolon rather than decide which ones are harmless. Send the statement without it."

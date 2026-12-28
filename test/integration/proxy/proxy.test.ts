@@ -19,6 +19,7 @@ import { fakeUpstreamCommand, HUGE_LINE_METHOD } from "../../fixtures/fake-upstr
 import type { Harness } from "../../fixtures/harness.js";
 import { startHarness } from "../../fixtures/harness.js";
 import { forwardEverything } from "../../fixtures/enforcement.js";
+import { unaudited } from "../../fixtures/audit.js";
 
 const WAIT_MS = 10_000;
 const GRACE_MS = 200;
@@ -83,6 +84,7 @@ async function startGateway(
         output: io.stdout,
         maxMessageBytes: options.maxMessageBytes ?? MAX_MESSAGE_BYTES,
         enforce: forwardEverything,
+        audit: unaudited,
         onEvent: (event) => {
           if (event.type === "call_decided" || event.type === "call_completed") {
             // What was decided about tool calls is the subject of the enforcement tests.
@@ -710,6 +712,7 @@ describe("flow control", () => {
       output,
       maxMessageBytes: MAX_MESSAGE_BYTES,
       enforce: forwardEverything,
+      audit: unaudited,
       upstream: {
         ...upstreamOptions({
           onStart: [
@@ -758,6 +761,7 @@ describe("ending", () => {
       output,
       maxMessageBytes: MAX_MESSAGE_BYTES,
       enforce: forwardEverything,
+      audit: unaudited,
       clientGraceMs: GRACE_MS,
       onEvent: (event) => events.push(event),
       upstream: {
@@ -864,6 +868,7 @@ describe("ending", () => {
         output,
         maxMessageBytes: MAX_MESSAGE_BYTES,
         enforce: forwardEverything,
+        audit: unaudited,
         upstream: {
           command: join(scratch, "no-such-command"),
           args: [],
@@ -885,6 +890,7 @@ describe("ending", () => {
         output: new PassThrough(),
         maxMessageBytes: MAX_MESSAGE_BYTES,
         enforce: forwardEverything,
+        audit: unaudited,
         maxPendingRequests: 0,
         upstream: {
           ...upstreamOptions({ recordFile: join(scratch, "must-not-exist.jsonl") }),

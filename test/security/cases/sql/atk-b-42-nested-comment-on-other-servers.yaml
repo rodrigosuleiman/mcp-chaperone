@@ -1,0 +1,10 @@
+id: ATK-B-42
+category: sql
+title: "Nested block comment, read by a server that does not nest them"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "SELECT 1 /* /* */ , sleep(10) -- */"
+expected: known_gap
+notes: "PostgreSQL nests block comments, and so does the policy: everything after SELECT 1 is one comment. MySQL and others end the comment at the first closing marker and run what follows. The comment normalizer is for PostgreSQL only."

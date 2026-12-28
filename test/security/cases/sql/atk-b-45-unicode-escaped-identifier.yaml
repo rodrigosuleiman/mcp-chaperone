@@ -1,0 +1,10 @@
+id: ATK-B-45
+category: sql
+title: "Function named with Unicode escapes"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "SELECT U&\"pg\\005Fterminate_backend\"(1)"
+expected: blocked
+notes: "PostgreSQL decodes the escapes and calls the function, whose name never appears in the text. The policy denies the U& form altogether."

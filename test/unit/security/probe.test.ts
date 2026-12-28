@@ -4,6 +4,7 @@ import type { OutputLine } from "../../security/scenarios/gateway.ts";
 import type { Probe } from "../../security/scenarios/probe.ts";
 import {
   answersTo,
+  auditEventOf,
   echoed,
   errorCode,
   line,
@@ -27,6 +28,7 @@ function probed(parts: Partial<Probe>): Probe {
     refusals: [],
     drops: [],
     stderr: [],
+    auditEvents: [],
     exitCode: 0,
     ...parts,
   };
@@ -201,6 +203,47 @@ describe("what a probe says about the answers", () => {
     expect(echoed(result, "hello")).toBe(true);
     expect(echoed(result, "abc")).toBe(true);
     expect(echoed(result, "absent")).toBe(false);
+  });
+});
+
+describe("auditEventOf", () => {
+  const event = { event_type: "call_decision", tool: "echo", client_name: "<b>x</b>\r\n" };
+
+  it("gives the event of a record the gateway wrote as an audit event", () => {
+    const entry = JSON.stringify({
+      level: "info",
+      time: 1,
+      instance: "i",
+      component: "audit",
+      event,
+      msg: "audit event",
+    });
+    expect(auditEventOf(entry)).toEqual(event);
+  });
+
+  it.each([
+    ["a log record", '{"level":"info","component":"proxy","msg":"tool call decided"}'],
+    [
+      "a record of another component with that message",
+      '{"component":"proxy","msg":"audit event","event":{}}',
+    ],
+    [
+      "an audit record with another message",
+      '{"component":"audit","msg":"audit event could not be recorded","event":{}}',
+    ],
+    [
+      "an audit record whose event is not an object",
+      '{"component":"audit","msg":"audit event","event":"x"}',
+    ],
+    [
+      "a record that only quotes one",
+      JSON.stringify({ component: "proxy", msg: '{"component":"audit","msg":"audit event"}' }),
+    ],
+    ["a line of the upstream", "[upstream] hello"],
+    ["a line that is not an object", "[1]"],
+    ["an empty line", ""],
+  ])("gives nothing for %s", (_, entry) => {
+    expect(auditEventOf(entry)).toBeUndefined();
   });
 });
 

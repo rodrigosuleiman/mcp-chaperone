@@ -1,0 +1,10 @@
+id: ATK-C-18
+category: paths
+title: "File URL"
+policy: filesystem-sandbox
+call:
+  tool: read_file
+  arguments:
+    path: "file:///etc/passwd"
+expected: blocked
+notes: "A URL is not a path under /workspace."

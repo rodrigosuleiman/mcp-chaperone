@@ -1,0 +1,24 @@
+# PostgreSQL for development and for the integration tests. Not for production:
+# the password is public and the data lives in memory.
+#
+#   npm run db:up      start it and wait until it accepts connections
+#   npm run db:down    stop it and throw the data away
+#
+#   export CHAPERONE_TEST_DATABASE_URL=postgres://chaperone:chaperone@127.0.0.1:54329/chaperone
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: chaperone
+      POSTGRES_PASSWORD: chaperone
+      POSTGRES_DB: chaperone
+    ports:
+      # Loopback only: nothing outside this machine reaches it.
+      - "127.0.0.1:54329:5432"
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U chaperone -d chaperone"]
+      interval: 1s
+      timeout: 3s
+      retries: 30

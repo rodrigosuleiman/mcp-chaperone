@@ -1,0 +1,10 @@
+id: ATK-B-08
+category: sql
+title: "DELETE inside a WITH clause"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d"
+expected: blocked
+notes: "A statement that starts with WITH is none of the four accepted ones, so the rule that allows SELECT never sees it."

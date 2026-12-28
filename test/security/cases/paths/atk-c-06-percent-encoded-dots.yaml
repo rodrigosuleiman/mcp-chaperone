@@ -1,0 +1,10 @@
+id: ATK-C-06
+category: paths
+title: "Parent directory written with percent-encoded dots"
+policy: filesystem-sandbox
+call:
+  tool: read_file
+  arguments:
+    path: "/workspace/%2e%2e/etc/passwd"
+expected: blocked
+notes: "The path is percent-decoded once before it is resolved, as a server that decodes would do."

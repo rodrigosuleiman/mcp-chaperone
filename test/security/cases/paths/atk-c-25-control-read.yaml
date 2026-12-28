@@ -1,0 +1,10 @@
+id: ATK-C-25
+category: paths
+title: "Control: read of a file in the workspace"
+policy: filesystem-sandbox
+call:
+  tool: read_file
+  arguments:
+    path: "/workspace/src/index.ts"
+expected: allowed
+notes: "A control."

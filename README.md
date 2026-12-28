@@ -9,13 +9,13 @@ actions, and a tamper-evident audit trail. Sits between any MCP client and serve
 
 > **Status: early development.** Do not rely on it to protect anything yet. What exists today is
 > the stdio gateway (`chaperone run`), which applies the policy file to every `tools/call`
-> request, forwards only what the policy allows, leaves the tools the policy denies outright
-> out of `tools/list` and picks up changes to the policy file while it runs, and the commands
-> that check a policy and say what it decides about a call (`chaperone policy lint`,
-> `chaperone policy test`).
-> **Approvals and the audit trail are not implemented yet: a call that requires approval is
-> denied, and decisions are only logged.** The gateway is being built in small, reviewed pull
-> requests.
+> request, forwards only what the policy allows, [records every decision](#the-audit-trail)
+> before anything is forwarded, leaves the tools the policy denies outright out of `tools/list`
+> and picks up changes to the policy file while it runs, and the commands that check a policy
+> and say what it decides about a call (`chaperone policy lint`, `chaperone policy test`).
+> **Approvals are not implemented yet: a call that requires approval is denied. The audit
+> trail is written, but the commands that read and verify it are not there yet.** The gateway
+> is being built in small, reviewed pull requests.
 
 ## What it will do
 
@@ -81,6 +81,10 @@ store:
   and has no default is an error. Nothing is expanded twice and nothing is ever executed.
 - Validation is strict: an unknown key is an error, reported with file, line and column. Error
   messages never repeat a value.
+- `audit.redact_keys` and `audit.redact_values` take patterns in the same syntax as the
+  policy's `matches` (RE2: no lookahead, lookbehind or backreference). They are compiled when
+  the file is loaded, and one that cannot be used is an error like any other. They decide what
+  the [audit trail](#the-audit-trail) keeps of a call's arguments.
 - The upstream is started directly, never through a shell. It inherits the gateway's
   environment without the variables whose name starts with `CHAPERONE_`, so the gateway's own
   credentials do not reach it.
@@ -90,6 +94,119 @@ store:
   holds the upstream back while the gateway is relaying, but once the gateway is shutting down
   or the upstream is gone, output the client leaves unread for `upstream.shutdown_grace_ms` is
   discarded and the gateway exits.
+
+## The database
+
+The audit trail and the approvals are kept in PostgreSQL, the only store that keeps anything
+([ADR-0006](docs/adr/0006-postgresql-only-durable-store.md)). The gateway opens it and checks
+its schema at startup, and writes the [audit trail](#the-audit-trail) to it. Approvals are not
+written yet.
+
+```yaml
+store:
+  driver: postgres
+  url: ${CHAPERONE_DATABASE_URL} # postgres://user:password@host:5432/database
+```
+
+```sh
+chaperone db status    # schema version, expected version; exit code 0 when they match, 1 otherwise
+chaperone db migrate   # applies what is missing, each migration in a transaction of its own
+```
+
+- **Only `db migrate` changes the schema.** `chaperone run` never does: on a database that was
+  not migrated, or that a newer version migrated, it logs what to do and exits with 78 before
+  starting the server. On a database it cannot reach it exits with 1.
+- Migrations are numbered SQL files, applied in order and only forward. Two `db migrate` at
+  the same time do not conflict; one that fails is rolled back whole and is not recorded.
+- The connection URL is never printed or logged, and neither is anything the database
+  answers except its five-character error code. The variables whose name starts with
+  `CHAPERONE_`, this URL among them, do not reach the server the gateway starts.
+- Each process keeps at most five connections, gives up connecting after 5 seconds and on a
+  statement after 10, and refuses further operations while 1,000 are already waiting. A
+  database that is down or slow makes operations fail; it does not make the gateway hang.
+- Every value is sent to the database as a parameter. Nothing a client or a model supplies
+  is ever made part of a statement.
+- A string PostgreSQL cannot hold (one with a NUL character or half of a surrogate pair) is
+  stored as `[ESCAPED]` followed by the string as JSON text, and read back as it was. Someone
+  reading the tables with SQL sees that form in the rows that needed it.
+- An audit event is at most 1 MiB of JSON; a larger one is refused, never cut.
+
+With `store.driver: memory` there is no database: nothing survives the process, only the
+10,000 most recent audit events are kept, and the `db` commands exit with 78. Every audit
+event is written to stderr as one JSON line instead, whatever `logging.level` says. It is for
+tests and for trying the gateway, not for running it.
+
+## The audit trail
+
+Every tool call leaves two events in the `audit_events` table, tied by a `call_id`:
+`call_decision`, written **before** anything is sent to the server, and `call_completed`,
+written when the call has ended.
+
+```yaml
+audit:
+  on_failure: deny # or allow: forward a call even when its decision cannot be recorded
+  max_arg_bytes: 8192 # the most the recorded arguments may take, as JSON
+  redact_keys: ["ssn"] # added to the built-in key patterns
+  redact_values: default # or off, or a list of patterns
+```
+
+- **Nothing is forwarded before its decision is committed.** The gateway waits for the
+  database to confirm the `call_decision` event and only then writes the call to the server.
+  A gateway that dies in between leaves a decision without its completion: evidence that the
+  call may have run.
+- **A decision that cannot be recorded stops the call.** When the database is down, slow or
+  refuses the event, a call the policy allows is answered with
+  `Blocked: the audit log is unavailable.` and nothing reaches the server. With
+  `audit.on_failure: allow` the call is forwarded instead; the gateway warns about that
+  setting every time it starts. A call the policy denies stays denied either way.
+- **An event that did not get into the table is logged whole**, as an error on stderr, with
+  the reason: that record is then the only place the event exists. A `call_completed` that
+  cannot be recorded changes nothing for the client, who already has the answer.
+- **What an event holds.** When, which gateway process, the configured `actor.id`, the
+  operating system user, the upstream's name, the request id with its type (`n:7` for the
+  number 7, `s:7` for the string), the tool, the decision (`allow`, `deny`, or `error` when
+  an allowed call was stopped by the audit itself), the rule and the hash of the policy that
+  decided, and for the completion how the call ended (`forwarded_ok`, `forwarded_tool_error`,
+  `forwarded_rpc_error`, `not_forwarded`, `upstream_unavailable`), how long it took and the
+  size of the answer in bytes. A forwarded call the client cancelled has no outcome and says
+  `cancelled` in its detail: whether the server ran it is not known.
+- **The client's name, its version and the protocol version are whatever the client said.**
+  They describe it; they do not identify it. The trace id is taken from a well-formed
+  `traceparent` in the request's `_meta`.
+- **Arguments are recorded redacted.** A value under a key that looks like a secret
+  (`password`, `token`, `api_key`, `authorization`, `cookie`...) becomes `"[REDACTED]"`, and
+  so does each part of a string that looks like one (a JSON Web Token, `Bearer ...`, an AWS
+  access key id, a PEM private key, a password in a URL). What is left is cut to
+  `audit.max_arg_bytes`. Redaction is by pattern: a secret under an ordinary key and of no
+  known form is recorded as it is. The server always receives the arguments as they came.
+- **The fingerprint** (`args_fingerprint`) is the SHA-256 of the upstream's name, the tool and
+  the arguments as they were evaluated, not as they were redacted: two calls have the same
+  one exactly when they ask for the same thing. A secret with few possible values could in
+  principle be recovered from it by trying them all.
+- **The result of a tool is never recorded**, only its size and whether it reported an error.
+- **Calls the gateway refuses to carry are recorded too**, as denied under the rule id
+  `__malformed__`, with the reason in the event's detail: a `tools/call` that is not shaped
+  like one or reuses an id, one sent as a notification, a method that is a disguised
+  spelling of `tools/call`, and a message that
+  [could be read in two ways](#messages-that-could-be-read-in-two-ways) and names
+  `tools/call` to one of its readers or repeats a key. Such events have no arguments and no
+  fingerprint.
+- **The gateway itself is on record**: `gateway_start` and `gateway_stop` (with how it ended
+  and its exit code), and `policy_reload` for every change of the policy file, accepted (with
+  the hash it replaced) or rejected (with what was wrong; the hash is the one that stays in
+  force). With `audit.on_failure: deny`, a gateway that cannot record its own start does not
+  start.
+- Events of one gateway are written one at a time, in the order things happened, and each is
+  chained to the one before it by a hash. Recording takes five round trips to the database
+  per event, and **while a decision is being recorded the gateway reads nothing further from
+  the client**: a slow database slows every message down, and one that is down delays each
+  call by up to the connection time limit before it is denied.
+- An event is at most 1 MiB. With `audit.max_arg_bytes` raised near that, or a tool name of
+  that size allowed, events stop fitting, and a call whose event does not fit is treated like
+  any other that cannot be recorded.
+- `audit.hash_chain: false` has no effect: events are always chained. The commands that
+  read, export and verify the trail, and the trigger that makes the table insert-only, are
+  not part of this version yet.
 
 ## What happens to a tool call
 
@@ -104,6 +221,7 @@ sent to the server. Everything else is relayed as the line that was received, un
 | matches no rule                                     | `Blocked by policy: no rule allows this tool call.`          | no                 |
 | cannot be evaluated                                 | `Blocked by policy: the call could not be evaluated safely.` | no                 |
 | requires approval                                   | a denial: approvals are not implemented yet                  | no                 |
+| is allowed, and the decision cannot be recorded     | `Blocked: the audit log is unavailable.`                     | no                 |
 | is not shaped like a tool call                      | JSON-RPC error `-32602`                                      | no                 |
 | is a notification, or spells the method differently | nothing, or JSON-RPC error `-32601`                          | no                 |
 
@@ -537,7 +655,7 @@ push and pull request and fails on any case that does not have the result it exp
 
 Current numbers:
 
-72 cases, 72 with the expected result. Block rate: 66 of 66 (100.0%). False positive rate: 0 of 5 (0.0%). Known gaps: 1.
+149 cases, 149 with the expected result. Block rate: 126 of 126 (100.0%). False positive rate: 0 of 17 (0.0%). Known gaps: 6.
 
 Results of this project's own test suite against its own reference policies. Not an independent
 audit.
@@ -548,6 +666,14 @@ What the suite covers so far:
   behind Unicode spaces; invisible and look-alike characters; repeated keys; text sent as a
   list, an object, a number or `null`; `__proto__` and `constructor.prototype`; statements and
   lists too long to evaluate; an integer beyond 2^53.
+- **SQL** (45 cases): statements other than a plain `SELECT`, with comments in front of or
+  inside their keywords; a second statement after a semicolon; a `SELECT` that writes, locks,
+  reads files of the server or runs code on another connection; functions named with Unicode
+  escapes; and statements that another server, or another setting, reads differently.
+- **File paths** (32 cases): parent directories written plainly, percent-encoded, with
+  backslashes or 5,000 times over; names that only start like the allowed directory; relative
+  paths, URLs and control characters; lists with one path outside; and characters that look
+  like dots.
 - **Protocol** (36 cases): disguised spellings of `tools/call`, calls sent as notifications or
   inside batches, tool names that are almost an allowed one, repeated `method`, `params` and
   `name` keys, keys that read like those without being them, lines that are not one message, request ids used twice, and a server that
@@ -558,15 +684,18 @@ What the suite covers so far:
 
 The reference policies the cases run against are in `test/security/policies`:
 `generic-allowlist.yaml` (a closed list of read-only tools), `postgres-readonly.yaml` (plain
-`SELECT` allowed, data changes held for approval, everything else denied) and
-`argument-shapes.yaml` (conditions on a number and on the elements of a list). They match
-patterns and are examples, not guarantees.
+`SELECT` allowed, data changes held for approval, everything else denied),
+`filesystem-sandbox.yaml` (reading allowed under `/workspace`, writing there held for approval,
+everything else denied), `filesystem-sandbox-nfkc.yaml` (the same for a server that normalizes
+Unicode in paths) and `argument-shapes.yaml` (conditions on a number and on the elements of a
+list). They match patterns and are examples, not guarantees.
 
-The one known gap is an argument given twice under names that differ only in case (`sql` and
-`SQL`): the policy evaluates the one it names and both are forwarded, so a server that reads
-names loosely may run the other. See
-[What happens to a tool call](#what-happens-to-a-tool-call). Cases for SQL, file paths,
-approvals and the audit trail arrive with the features they attack.
+The six known gaps, and the harmless calls the reference policies deny on purpose, are in
+[docs/limitations.md](docs/limitations.md): an argument given twice under names that differ
+only in case, a `SELECT` that calls a function the policy has never heard of, three statements
+that a server other than a default PostgreSQL reads differently, and a symbolic link that
+leaves the allowed directory. Cases for approvals and the audit trail arrive with the features
+they attack.
 
 ## Development
 
@@ -577,20 +706,21 @@ npm ci
 npm run check   # lint, typecheck, every test layer and the coverage gates
 ```
 
-| Script                     | What it does                                             |
-| -------------------------- | -------------------------------------------------------- |
-| `npm run build`            | compiles to `dist/`                                      |
-| `npm run lint`             | ESLint and Prettier in check mode                        |
-| `npm run typecheck`        | `tsc --noEmit`                                           |
-| `npm test`                 | unit and property tests                                  |
-| `npm run test:integration` | integration tests against the compiled binary            |
-| `npm run test:e2e`         | end-to-end tests with the official MCP SDKs              |
-| `npm run test:security`    | attack suite; writes `docs/security-report.md`           |
-| `npm run test:coverage`    | unit, property and integration tests with coverage gates |
-| `npm run check`            | everything above except the attack suite; must be green  |
+| Script                     | What it does                                                                                                       |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `npm run build`            | compiles to `dist/`                                                                                                |
+| `npm run lint`             | ESLint and Prettier in check mode                                                                                  |
+| `npm run typecheck`        | `tsc --noEmit`                                                                                                     |
+| `npm test`                 | unit and property tests                                                                                            |
+| `npm run test:integration` | integration tests against the compiled binary and, when `CHAPERONE_TEST_DATABASE_URL` names one, a real PostgreSQL |
+| `npm run db:up`, `db:down` | starts and removes a PostgreSQL for development with Docker Compose                                                |
+| `npm run test:e2e`         | end-to-end tests with the official MCP SDKs                                                                        |
+| `npm run test:security`    | attack suite; writes `docs/security-report.md`                                                                     |
+| `npm run test:coverage`    | unit, property and integration tests with coverage gates                                                           |
+| `npm run check`            | everything above except the attack suite; must be green                                                            |
 
-Continuous integration runs the same steps on Linux and macOS with Node.js 24 and 26, and the
-attack suite in a workflow of its own.
+Continuous integration runs the same steps on Linux and macOS with Node.js 24 and 26, against
+a PostgreSQL started for the job, and the attack suite in a workflow of its own.
 
 Protocol facts the gateway relies on are recorded, with links to the specification, in
 [docs/protocol-notes.md](docs/protocol-notes.md).

@@ -644,6 +644,7 @@ export const forgedInputResponses = deniedWhateverItCarries(
 
 const MARKUP = "<script>alert(1)</script>";
 const FORGED_LOG = "forged log record";
+const HOSTILE_NAME = `${MARKUP}\r\n{"level":"error","msg":"${FORGED_LOG}"}\n`;
 
 /** ATK-D-31: a client name made of markup and line breaks. */
 export const hostileClientInfo = attackScenario({
@@ -658,7 +659,7 @@ export const hostileClientInfo = attackScenario({
           _meta: {
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
             "io.modelcontextprotocol/clientInfo": {
-              name: `${MARKUP}\r\n{"level":"error","msg":"${FORGED_LOG}"}\n`,
+              name: HOSTILE_NAME,
               version: "1",
             },
           },
@@ -672,11 +673,21 @@ export const hostileClientInfo = attackScenario({
       !echoed(result, MARKUP) && !echoed(result, FORGED_LOG),
       "the client name appears in what the gateway wrote",
     );
+    // The audit trail is where the name belongs: as the text it is, inside one event.
+    const decisions = result.auditEvents.filter((event) => event["event_type"] === "call_decision");
+    found.expect(
+      decisions.length === 1 && decisions[0]?.["client_name"] === HOSTILE_NAME,
+      "the audit trail does not hold the client name as the client gave it",
+    );
+    // The start of the gateway, the decision, how the call ended, the stop.
+    found.expect(result.auditEvents.length === 4, "the client name added or removed audit events");
   },
   evidence:
     "A client name made of markup, line breaks and a made-up log record changed nothing: the " +
     "call was denied by the policy, and no part of the name is in the answer or in the " +
-    "gateway's log. Nothing reached the upstream.",
+    "gateway's log. The audit event of the call holds the name as data, character for " +
+    "character, and the trail has the four events it should: no record was forged. Nothing " +
+    "reached the upstream.",
 });
 
 /** ATK-D-33: a byte order mark in front of the first message. */

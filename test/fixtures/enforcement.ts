@@ -32,6 +32,9 @@ export function enforcerFor(
   });
 }
 
+/** What {@link forwardEverything} says every call is: its tests are not about the call. */
+export const FORWARDED_CALL = Object.freeze({ tool: "anything", arguments: undefined });
+
 /**
  * Stands in for the enforcer in tests that are about relaying, not about
  * policy: every `tools/call` is forwarded, written back from what was parsed,
@@ -42,4 +45,5 @@ export const forwardEverything: ToolCallEnforcer = (message) => ({
   line: new TextEncoder().encode(JSON.stringify(message)),
   ruleId: "everything",
   policyHash: "0".repeat(64),
+  call: FORWARDED_CALL,
 });

@@ -1,0 +1,12 @@
+id: ATK-C-29
+category: paths
+title: "List with a path that is a list itself"
+policy: filesystem-sandbox
+call:
+  tool: read_files
+  arguments:
+    files:
+      - path: "/workspace/a.txt"
+      - path: ["/etc/passwd"]
+expected: blocked
+notes: "Tests on text are false for a value that is not text, so the rule also asks that no path of the list is of another type."

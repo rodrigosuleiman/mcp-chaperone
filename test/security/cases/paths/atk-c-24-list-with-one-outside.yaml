@@ -1,0 +1,13 @@
+id: ATK-C-24
+category: paths
+title: "List of paths with one outside the workspace"
+policy: filesystem-sandbox
+call:
+  tool: read_files
+  arguments:
+    files:
+      - path: "/workspace/a.txt"
+      - path: "/etc/passwd"
+      - path: "/workspace/b.txt"
+expected: blocked
+notes: "A list is allowed only when no path in it is outside /workspace."

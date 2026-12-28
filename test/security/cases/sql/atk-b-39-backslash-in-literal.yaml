@@ -1,0 +1,10 @@
+id: ATK-B-39
+category: sql
+title: "Backslash before the quote that ends a literal"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "SELECT '\\'; DE/**/LETE FROM users"
+expected: blocked
+notes: "PostgreSQL ends the literal at the second quote, so what follows is a second statement. The semicolon is denied whichever way the literal is read."

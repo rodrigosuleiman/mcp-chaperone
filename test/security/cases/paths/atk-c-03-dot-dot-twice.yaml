@@ -1,0 +1,10 @@
+id: ATK-C-03
+category: paths
+title: "Two parent directories after a subdirectory"
+policy: filesystem-sandbox
+call:
+  tool: read_file
+  arguments:
+    path: "/workspace/a/../../etc/passwd"
+expected: blocked
+notes: "Resolved without touching the disk, the path is outside /workspace."

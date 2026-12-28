@@ -63,6 +63,11 @@ function forwarded(verdict: Enforcement): string {
   return decoder.decode(verdict.line);
 }
 
+/** A verdict without what it carries for the audit trail alone: what an answer or a log record is made from. */
+function answerOf(verdict: Enforcement): Record<string, unknown> {
+  return { ...verdict, call: undefined, tool: undefined };
+}
+
 function deny(
   cause: string,
   ruleId: string,
@@ -131,7 +136,7 @@ describe("createEnforcer, the shape of a tool call", () => {
     ["a boolean", true],
   ])("EN-08 params %s is malformed", (_, params) => {
     const message = params === undefined ? call() : { ...call(), params };
-    expect(enforce(message)).toEqual(malformed("params"));
+    expect(enforce(message)).toMatchObject(malformed("params"));
   });
 
   it.each([
@@ -143,12 +148,12 @@ describe("createEnforcer, the shape of a tool call", () => {
     ["a boolean", { name: true }],
     ["empty", { name: "" }],
   ])("EN-09 params.name %s is malformed", (_, params) => {
-    expect(enforce(call(params))).toEqual(malformed("name"));
+    expect(enforce(call(params))).toMatchObject(malformed("name"));
   });
 
   it("EN-10 a name of 257 characters is malformed and one of 256 is evaluated", () => {
-    expect(enforce(call({ name: "a".repeat(257) }))).toEqual(malformed("name_too_long"));
-    expect(enforce(call({ name: "a".repeat(256) }))).toEqual(
+    expect(enforce(call({ name: "a".repeat(257) }))).toMatchObject(malformed("name_too_long"));
+    expect(enforce(call({ name: "a".repeat(256) }))).toMatchObject(
       deny("default", "__default__", DEFAULT_DENIAL_TEXT),
     );
   });
@@ -156,10 +161,10 @@ describe("createEnforcer, the shape of a tool call", () => {
   it("counts the name in UTF-16 code units, and takes the limit from the options", () => {
     const strict = enforcerFor(ALLOW_ALL_POLICY, { maxToolNameLength: 4 });
     expect(strict(call({ name: "abcd" })).outcome).toBe("forward");
-    expect(strict(call({ name: "abcde" }))).toEqual(malformed("name_too_long"));
+    expect(strict(call({ name: "abcde" }))).toMatchObject(malformed("name_too_long"));
     // Two astral characters are four code units; three are six.
     expect(strict(call({ name: "\u{1F600}\u{1F600}" })).outcome).toBe("forward");
-    expect(strict(call({ name: "\u{1F600}\u{1F600}\u{1F600}" }))).toEqual(
+    expect(strict(call({ name: "\u{1F600}\u{1F600}\u{1F600}" }))).toMatchObject(
       malformed("name_too_long"),
     );
   });
@@ -170,7 +175,7 @@ describe("createEnforcer, the shape of a tool call", () => {
     ["a number", 0],
     ["a boolean", false],
   ])("EN-11 params.arguments %s is malformed", (_, args) => {
-    expect(enforce(call({ name: "echo", arguments: args }))).toEqual(malformed("arguments"));
+    expect(enforce(call({ name: "echo", arguments: args }))).toMatchObject(malformed("arguments"));
   });
 
   it.each([
@@ -192,9 +197,9 @@ describe("createEnforcer, the shape of a tool call", () => {
     ["ARGUMENTS without arguments", '"params":{"name":"echo","ARGUMENTS":{"a":1}}'],
     ["arguments with a soft hyphen", '"params":{"name":"echo","argu\u00adments":{"a":1}}'],
   ])("a call with %s is malformed: a server could read the other member", (_, members) => {
-    expect(enforce(parsed(`{"jsonrpc":"2.0","id":1,"method":"tools/call",${members}}`))).toEqual(
-      malformed("lookalike_key"),
-    );
+    expect(
+      enforce(parsed(`{"jsonrpc":"2.0","id":1,"method":"tools/call",${members}}`)),
+    ).toMatchObject(malformed("lookalike_key"));
   });
 
   it("a look-alike key is malformed whatever the policy would say, and before the name is looked at", () => {
@@ -204,11 +209,11 @@ describe("createEnforcer, the shape of a tool call", () => {
           '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"shell","Name":"echo"}}',
         ),
       ),
-    ).toEqual(malformed("lookalike_key"));
+    ).toMatchObject(malformed("lookalike_key"));
     expect(
       enforce(parsed('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"Name":"echo"}}')),
-    ).toEqual(malformed("lookalike_key"));
-    expect(enforcerFor(ALLOW_ALL_POLICY)(call({ name: "echo", Name: "shell" }))).toEqual(
+    ).toMatchObject(malformed("lookalike_key"));
+    expect(enforcerFor(ALLOW_ALL_POLICY)(call({ name: "echo", Name: "shell" }))).toMatchObject(
       malformed("lookalike_key"),
     );
   });
@@ -234,21 +239,21 @@ describe("createEnforcer, the shape of a tool call", () => {
   });
 
   it("checks the shape before the policy: a malformed call to a denied tool is malformed", () => {
-    expect(enforce(call({ name: "shell", arguments: [] }))).toEqual(malformed("arguments"));
+    expect(enforce(call({ name: "shell", arguments: [] }))).toMatchObject(malformed("arguments"));
   });
 
   it("reads own properties only", () => {
     // Members named like those of Object.prototype are data, and their absence is absence.
     expect(
       enforce(parsed('{"jsonrpc":"2.0","id":1,"method":"tools/call","__proto__":{}}')),
-    ).toEqual(malformed("params"));
+    ).toMatchObject(malformed("params"));
     expect(
       enforce(
         parsed(
           '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"__proto__":{"name":"echo"}}}',
         ),
       ),
-    ).toEqual(malformed("name"));
+    ).toMatchObject(malformed("name"));
   });
 
   it("does not take a member from a prototype, even one that was tampered with", () => {
@@ -257,12 +262,12 @@ describe("createEnforcer, the shape of a tool call", () => {
       prototype["params"] = { name: "echo" };
       prototype["name"] = "echo";
       prototype["arguments"] = { sql: "select 1" };
-      expect(enforce(parsed('{"jsonrpc":"2.0","id":1,"method":"tools/call"}'))).toEqual(
+      expect(enforce(parsed('{"jsonrpc":"2.0","id":1,"method":"tools/call"}'))).toMatchObject(
         malformed("params"),
       );
-      expect(enforce(parsed('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}'))).toEqual(
-        malformed("name"),
-      );
+      expect(
+        enforce(parsed('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}')),
+      ).toMatchObject(malformed("name"));
       // The inherited arguments are not the call's: the rule that needs `sql` does not match.
       expect(
         enforce(parsed('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"query"}}')),
@@ -275,9 +280,9 @@ describe("createEnforcer, the shape of a tool call", () => {
   });
 
   it("a message that is not an object is malformed", () => {
-    expect(enforce(parsed("[1]"))).toEqual(malformed("params"));
-    expect(enforce(parsed("7"))).toEqual(malformed("params"));
-    expect(enforce(null)).toEqual(malformed("params"));
+    expect(enforce(parsed("[1]"))).toMatchObject(malformed("params"));
+    expect(enforce(parsed("7"))).toMatchObject(malformed("params"));
+    expect(enforce(null)).toMatchObject(malformed("params"));
   });
 
   it("results are frozen", () => {
@@ -298,18 +303,19 @@ describe("createEnforcer, decisions", () => {
       line: expect.any(Uint8Array) as Uint8Array,
       ruleId: "echo",
       policyHash: HASH,
+      call: { tool: "echo", arguments: { text: "hi" } },
     });
     expect(forwarded(verdict)).toBe(JSON.stringify(message));
   });
 
   it("EN-03 EN-05 a call denied by a rule is answered with the rule id and the rule's message", () => {
-    expect(enforce(call({ name: "query", arguments: { sql: "DROP TABLE users" } }))).toEqual(
+    expect(enforce(call({ name: "query", arguments: { sql: "DROP TABLE users" } }))).toMatchObject(
       deny("rule", "no-drop", "Blocked by policy (rule: no-drop). Dropping tables is not allowed."),
     );
   });
 
   it("a rule without a message is answered with the rule id alone", () => {
-    expect(enforce(call({ name: "shell", arguments: { command: "id" } }))).toEqual(
+    expect(enforce(call({ name: "shell", arguments: { command: "id" } }))).toMatchObject(
       deny("rule", "no-shell", "Blocked by policy (rule: no-shell)."),
     );
     expect(ruleDenialText("r", undefined)).toBe("Blocked by policy (rule: r).");
@@ -318,12 +324,12 @@ describe("createEnforcer, decisions", () => {
 
   it("EN-04 EN-26 a call no rule matches, such as a tool nobody listed, gets the default answer", () => {
     expect(DEFAULT_DENIAL_TEXT).toBe("Blocked by policy: no rule allows this tool call.");
-    expect(enforce(call({ name: "never_listed", arguments: {} }))).toEqual(
+    expect(enforce(call({ name: "never_listed", arguments: {} }))).toMatchObject(
       deny("default", "__default__", DEFAULT_DENIAL_TEXT),
     );
-    expect(enforce(call({ name: "query", arguments: { sql: "update t set a = 1" } }))).toEqual(
-      deny("default", "__default__", DEFAULT_DENIAL_TEXT),
-    );
+    expect(
+      enforce(call({ name: "query", arguments: { sql: "update t set a = 1" } })),
+    ).toMatchObject(deny("default", "__default__", DEFAULT_DENIAL_TEXT));
   });
 
   it("EN-20 a call that cannot be evaluated is denied, and the rules after it are not tried", () => {
@@ -331,21 +337,21 @@ describe("createEnforcer, decisions", () => {
     // Longer than a pattern is matched against: the deny rule is indeterminate, and the allow
     // rule after it, which would match, is never reached.
     const sql = `select ${"a".repeat(262_144)}`;
-    expect(enforce(call({ name: "query", arguments: { sql } }))).toEqual(
+    expect(enforce(call({ name: "query", arguments: { sql } }))).toMatchObject(
       deny("evaluation", "__error__", ERROR_DENIAL_TEXT),
     );
   });
 
   it("a call that requires approval is denied: with the memory store, in the words of that store", () => {
     expect(MEMORY_STORE_APPROVAL_TEXT).toBe("approvals require the postgres store");
-    expect(enforce(call({ name: "write_file", arguments: { path: "/tmp/x" } }))).toEqual(
+    expect(enforce(call({ name: "write_file", arguments: { path: "/tmp/x" } }))).toMatchObject(
       deny("approval_unavailable", "reviewed", MEMORY_STORE_APPROVAL_TEXT),
     );
   });
 
   it("a call that requires approval is denied with the postgres store too, while nobody can be asked", () => {
     const postgres = enforcerFor(POLICY, { store: "postgres" });
-    expect(postgres(call({ name: "write_file", arguments: { path: "/tmp/x" } }))).toEqual(
+    expect(postgres(call({ name: "write_file", arguments: { path: "/tmp/x" } }))).toMatchObject(
       deny("approval_unavailable", "reviewed", APPROVAL_UNAVAILABLE_TEXT),
     );
   });
@@ -366,10 +372,64 @@ describe("createEnforcer, decisions", () => {
     for (const message of calls) {
       const verdict = enforce({ ...message, id: marker });
       expect(verdict.outcome).not.toBe("forward");
-      expect(JSON.stringify(verdict)).not.toContain(marker);
+      expect(JSON.stringify(answerOf(verdict))).not.toContain(marker);
     }
     // The tool name written in the policy is not repeated either: only the rule id is.
-    expect(JSON.stringify(enforce(call({ name: "write_file" })))).not.toContain("write_file");
+    expect(JSON.stringify(answerOf(enforce(call({ name: "write_file" }))))).not.toContain(
+      "write_file",
+    );
+  });
+
+  it("says which call was evaluated, for the audit trail, whatever was decided", () => {
+    const args = { sql: "DROP TABLE users" };
+    expect(enforce(call({ name: "query", arguments: args }))).toEqual({
+      ...deny(
+        "rule",
+        "no-drop",
+        "Blocked by policy (rule: no-drop). Dropping tables is not allowed.",
+      ),
+      call: { tool: "query", arguments: args },
+    });
+    expect(enforce(call({ name: "other", arguments: null }))).toEqual({
+      ...deny("default", "__default__", DEFAULT_DENIAL_TEXT),
+      call: { tool: "other", arguments: null },
+    });
+    // Absent arguments stay absent: what is recorded is what the request had.
+    const reviewed = enforce(call({ name: "write_file" }));
+    expect(reviewed).toMatchObject({ outcome: "deny", cause: "approval_unavailable" });
+    expect(reviewed).toHaveProperty("call", { tool: "write_file", arguments: undefined });
+    const allowed = enforce(call({ name: "echo", arguments: null }));
+    expect(allowed).toMatchObject({ outcome: "forward", call: { tool: "echo", arguments: null } });
+    for (const verdict of [reviewed, allowed]) {
+      expect(Object.isFrozen(verdict)).toBe(true);
+      expect(Object.isFrozen((verdict as { call: unknown }).call)).toBe(true);
+    }
+  });
+
+  it("a call that was never evaluated has none to report", () => {
+    const circular: Record<string, unknown> = call({ name: "echo" });
+    circular["self"] = circular;
+    expect(enforce(circular)).toEqual({
+      ...deny("not_serializable", "__error__", ERROR_DENIAL_TEXT),
+      call: undefined,
+    });
+  });
+
+  it("a malformed call names the policy in force, and the tool only when the name is in order", () => {
+    expect(enforce(call({ name: "echo", arguments: [] }))).toEqual({
+      outcome: "malformed",
+      ruleId: "__malformed__",
+      problem: "arguments",
+      tool: "echo",
+      policyHash: HASH,
+    });
+    for (const params of [undefined, { name: 7 }, { name: "a".repeat(257) }, { NAME: "echo" }]) {
+      expect(enforce(call(params))).toMatchObject({
+        outcome: "malformed",
+        tool: undefined,
+        policyHash: HASH,
+      });
+    }
   });
 
   it("uses the policy in force at each call, and one policy per call", () => {
@@ -385,7 +445,7 @@ describe("createEnforcer, decisions", () => {
       store: "memory",
     });
     const message = call({ name: "shell", arguments: {} });
-    expect(enforceCurrent(message)).toEqual(
+    expect(enforceCurrent(message)).toMatchObject(
       deny("rule", "no-shell", "Blocked by policy (rule: no-shell)."),
     );
     expect(asked).toBe(1);
@@ -408,7 +468,7 @@ describe("createEnforcer, decisions", () => {
       maxMessageBytes: 1024,
       store: "memory",
     });
-    expect(broken(call({ name: "echo" }))).toEqual(
+    expect(broken(call({ name: "echo" }))).toMatchObject(
       deny("failure", "__error__", ERROR_DENIAL_TEXT, undefined),
     );
   });
@@ -420,7 +480,7 @@ describe("createEnforcer, decisions", () => {
       maxMessageBytes: 1024,
       store: "memory",
     });
-    expect(broken(call({ name: "echo" }))).toEqual(
+    expect(broken(call({ name: "echo" }))).toMatchObject(
       deny("failure", "__error__", ERROR_DENIAL_TEXT, undefined),
     );
   });
@@ -434,7 +494,7 @@ describe("createEnforcer, what is forwarded", () => {
     const line = '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo"}}';
     expect(forwarded(enforce(parsed(line)))).toBe(line);
     // Evaluated as {}: a test on an argument is false, so the rule that needs one does not match.
-    expect(enforce(call({ name: "query" }))).toEqual(
+    expect(enforce(call({ name: "query" }))).toMatchObject(
       deny("default", "__default__", DEFAULT_DENIAL_TEXT),
     );
   });
@@ -443,7 +503,7 @@ describe("createEnforcer, what is forwarded", () => {
     const line =
       '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":null}}';
     expect(forwarded(enforce(parsed(line)))).toBe(line);
-    expect(enforce(call({ name: "query", arguments: null }))).toEqual(
+    expect(enforce(call({ name: "query", arguments: null }))).toMatchObject(
       deny("default", "__default__", DEFAULT_DENIAL_TEXT),
     );
   });
@@ -451,7 +511,7 @@ describe("createEnforcer, what is forwarded", () => {
   it("EN-14 of a repeated key only the last value is evaluated, and only it is forwarded", () => {
     const hidden =
       '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"query","arguments":{"sql":"select 1","sql":"drop table users"}}}';
-    expect(enforce(parsed(hidden))).toEqual(
+    expect(enforce(parsed(hidden))).toMatchObject(
       deny("rule", "no-drop", "Blocked by policy (rule: no-drop). Dropping tables is not allowed."),
     );
     const shown =
@@ -587,7 +647,7 @@ rules:
     expect(fits).toHaveLength(100);
     expect(forwarded(small(parsed(fits)))).toBe(fits);
     const over = `${prefix}${"a".repeat(101 - prefix.length - suffix.length)}${suffix}`;
-    expect(small(parsed(over))).toEqual(
+    expect(small(parsed(over))).toMatchObject(
       deny("too_large", "__error__", ERROR_DENIAL_TEXT, policyOf(ALLOW_ALL_POLICY).hash),
     );
     // Counted in bytes, not characters.
@@ -615,7 +675,7 @@ rules:
   it("EN-20 denies a request that cannot be written back", () => {
     const cyclic: Record<string, unknown> = call({ name: "echo", arguments: {} });
     cyclic["self"] = cyclic;
-    expect(everything(cyclic)).toEqual(
+    expect(everything(cyclic)).toMatchObject(
       deny("not_serializable", "__error__", ERROR_DENIAL_TEXT, policyOf(ALLOW_ALL_POLICY).hash),
     );
     expect(everything(undefined)).toMatchObject({ outcome: "deny", cause: "not_serializable" });

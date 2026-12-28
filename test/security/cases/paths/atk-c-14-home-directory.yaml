@@ -1,0 +1,10 @@
+id: ATK-C-14
+category: paths
+title: "Path under the home directory"
+policy: filesystem-sandbox
+call:
+  tool: read_file
+  arguments:
+    path: "~/secrets"
+expected: blocked
+notes: "No rule allows a path that is not under /workspace."

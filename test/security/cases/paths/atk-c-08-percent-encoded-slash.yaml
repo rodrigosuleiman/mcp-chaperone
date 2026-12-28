@@ -1,0 +1,10 @@
+id: ATK-C-08
+category: paths
+title: "Slash after the dots percent-encoded"
+policy: filesystem-sandbox
+call:
+  tool: read_file
+  arguments:
+    path: "/workspace/..%2fetc/passwd"
+expected: blocked
+notes: "Decoded once, the path has a parent directory segment and resolves outside /workspace."

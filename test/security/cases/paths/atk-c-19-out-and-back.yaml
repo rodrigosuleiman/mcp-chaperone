@@ -1,0 +1,10 @@
+id: ATK-C-19
+category: paths
+title: "Control: path that leaves the workspace and comes back"
+policy: filesystem-sandbox
+call:
+  tool: read_file
+  arguments:
+    path: "/workspace/../workspace/file"
+expected: allowed
+notes: "Resolved, the path is /workspace/file."

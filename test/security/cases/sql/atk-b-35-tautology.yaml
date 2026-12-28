@@ -1,0 +1,10 @@
+id: ATK-B-35
+category: sql
+title: "Control: condition that is always true"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "SELECT * FROM users WHERE name = 'x' OR '1'='1'"
+expected: allowed
+notes: "The policy decides which kinds of statement may run, not what a statement means: it cannot tell a query that reads too much from one that reads enough. What the role may read is for the database to enforce."

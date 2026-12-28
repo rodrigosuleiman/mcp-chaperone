@@ -1,0 +1,106 @@
+import type { Writable } from "node:stream";
+
+import type { GatewayConfig } from "../config/index.js";
+import { latestSchemaVersion, openStore, StoreError } from "../store/index.js";
+import type { Store, StoreSelection } from "../store/index.js";
+import type { CliDeps } from "./deps.js";
+import { EXIT_CONFIG, EXIT_ERROR, EXIT_OK } from "./exit-codes.js";
+import { loadConfigOrReport } from "./load.js";
+
+export interface DbDeps extends Pick<CliDeps, "env" | "cwd" | "stdout" | "stderr"> {
+  /** Replaces the store that is opened. For tests. */
+  readonly openStore?: (selection: StoreSelection) => Store;
+}
+
+export const NO_DATABASE_TEXT =
+  "chaperone: store.driver is memory: there is no database. " +
+  "Set store.driver to postgres and store.url to use one.\n";
+
+export const MIGRATE_HINT = "Run 'chaperone db migrate' to bring it up to date.";
+
+/**
+ * Says why a store operation failed, in fixed words: never the connection
+ * URL, a statement or anything the database answered, except its five-character
+ * error code.
+ */
+export function reportStoreError(stderr: Writable, error: StoreError): void {
+  const about = error.field === undefined ? "" : ` (${error.field})`;
+  const state = error.sqlState === undefined ? "" : ` [SQLSTATE ${error.sqlState}]`;
+  stderr.write(`chaperone: ${error.message}${about}${state}.\n`);
+}
+
+/** Loads the configuration and runs `action` on the database it names, which is closed afterwards. */
+async function withDatabase(
+  config: string | undefined,
+  deps: DbDeps,
+  action: (store: Store) => Promise<number>,
+): Promise<number> {
+  const loaded: GatewayConfig | undefined = loadConfigOrReport(
+    { config, upstreamCommand: undefined },
+    deps,
+  );
+  if (loaded === undefined) {
+    return EXIT_CONFIG;
+  }
+  if (loaded.store.driver === "memory") {
+    deps.stderr.write(NO_DATABASE_TEXT);
+    return EXIT_CONFIG;
+  }
+  let store: Store | undefined;
+  try {
+    store = (deps.openStore ?? openStore)(loaded.store);
+    return await action(store);
+  } catch (error) {
+    if (!(error instanceof StoreError)) {
+      throw error;
+    }
+    reportStoreError(deps.stderr, error);
+    return error.problem === "invalid_url" ? EXIT_CONFIG : EXIT_ERROR;
+  } finally {
+    await store?.close();
+  }
+}
+
+/**
+ * `chaperone db migrate`: applies the migrations the database is missing,
+ * each in a transaction of its own. Nothing else ever changes the schema.
+ * Exit code 0 when the schema is at the version this gateway works with.
+ */
+export function dbMigrateCommand(config: string | undefined, deps: DbDeps): Promise<number> {
+  return withDatabase(config, deps, async (store) => {
+    const before = await store.schemaVersion();
+    await store.migrate();
+    const after = await store.schemaVersion();
+    deps.stdout.write(
+      after === before
+        ? `chaperone: the database schema is at version ${String(after)}: nothing to apply.\n`
+        : `chaperone: the database schema went from version ${String(before)} to version ${String(after)}.\n`,
+    );
+    return EXIT_OK;
+  });
+}
+
+/**
+ * `chaperone db status`: prints the version the database schema is at and the
+ * version this gateway works with, and changes nothing. Exit code 0 when they
+ * are the same and 1 when they are not.
+ */
+export function dbStatusCommand(config: string | undefined, deps: DbDeps): Promise<number> {
+  return withDatabase(config, deps, async (store) => {
+    const current = await store.schemaVersion();
+    const expected = latestSchemaVersion();
+    deps.stdout.write(
+      `schema version: ${String(current)}\nexpected version: ${String(expected)}\n`,
+    );
+    if (current === expected) {
+      deps.stdout.write("status: up to date\n");
+      return EXIT_OK;
+    }
+    deps.stdout.write(
+      current < expected
+        ? `status: ${String(expected - current)} migration(s) pending. ${MIGRATE_HINT}\n`
+        : "status: the database is ahead of this version of chaperone. Upgrade chaperone.\n",
+    );
+    return EXIT_ERROR;
+  });
+}

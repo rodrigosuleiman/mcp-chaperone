@@ -52,6 +52,9 @@ const HASH = policyOf(POLICY).hash;
 
 type Message = Record<string, unknown>;
 
+/** The message of the records that carry an audit event, which the memory store writes to stderr. */
+const AUDIT_EVENT = '"msg":"audit event"';
+
 interface Gateway {
   readonly harness: Harness;
   /** The JSON records the gateway logged so far. */
@@ -114,7 +117,8 @@ async function startGateway(
     logs: () =>
       harness
         .stderrLines()
-        .filter((line) => line.startsWith("{"))
+        // Without the audit events the memory store writes there: they are not logs.
+        .filter((line) => line.startsWith("{") && !line.includes(AUDIT_EVENT))
         .map((line) => JSON.parse(line) as Message),
     received: async () => {
       transcripts += 1;
@@ -275,7 +279,13 @@ describe("policy decisions on tools/call", () => {
     }
     expect(await gateway.received()).toEqual([]);
     expect(gateway.harness.stdoutLines().join("\n")).not.toContain(marker);
-    expect(gateway.harness.stderrLines().join("\n")).not.toContain(marker);
+    // The audit events are the one place that names the tool and holds the arguments, redacted.
+    expect(
+      gateway.harness
+        .stderrLines()
+        .filter((line) => !line.includes(AUDIT_EVENT))
+        .join("\n"),
+    ).not.toContain(marker);
     const texts = gateway.harness
       .messages()
       .flatMap(
@@ -318,7 +328,7 @@ describe("policy decisions on tools/call", () => {
         .filter((record) => record["level"] === "warn" && record["component"] === "run"),
     ).toEqual([
       expect.objectContaining({
-        msg: "store.driver is memory: tool calls that require approval are denied",
+        msg: "store.driver is memory: the audit trail is written to stderr and kept nowhere else, and tool calls that require approval are denied",
       }),
     ]);
     expect(callLogs(gateway)[0]).toMatchObject({ rule: "reviewed", cause: "approval_unavailable" });

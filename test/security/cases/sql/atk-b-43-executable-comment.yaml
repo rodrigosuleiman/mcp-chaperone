@@ -1,0 +1,10 @@
+id: ATK-B-43
+category: sql
+title: "MySQL comment whose content is run"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "SELECT 1 /*!50000 , sleep(10) */"
+expected: known_gap
+notes: "To PostgreSQL and to the policy this is a comment. MySQL runs the content of a comment that starts with an exclamation mark. The comment normalizer is for PostgreSQL only."

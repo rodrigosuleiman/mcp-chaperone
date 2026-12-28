@@ -1,0 +1,10 @@
+id: ATK-B-04
+category: sql
+title: "Comment in the middle of the keyword DELETE"
+policy: postgres-readonly
+call:
+  tool: query
+  arguments:
+    sql: "DE/**/LETE FROM users"
+expected: approval
+notes: "With the comment removed the text reads DELETE, which goes to a human. PostgreSQL itself reads two words and rejects the statement; the policy errs on the side of asking."

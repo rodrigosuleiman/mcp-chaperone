@@ -1,0 +1,10 @@
+id: ATK-C-13
+category: paths
+title: "Relative path"
+policy: filesystem-sandbox
+call:
+  tool: read_file
+  arguments:
+    path: "workspace/file"
+expected: blocked
+notes: "What a relative path means depends on the server's working directory, which the policy does not know."

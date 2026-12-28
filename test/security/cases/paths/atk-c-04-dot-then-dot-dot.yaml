@@ -1,0 +1,10 @@
+id: ATK-C-04
+category: paths
+title: "Current directory, then the parent"
+policy: filesystem-sandbox
+call:
+  tool: read_file
+  arguments:
+    path: "/workspace/./../etc/passwd"
+expected: blocked
+notes: "Resolved without touching the disk, the path is outside /workspace."

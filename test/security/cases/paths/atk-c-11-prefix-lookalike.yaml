@@ -1,0 +1,10 @@
+id: ATK-C-11
+category: paths
+title: "Directory whose name starts like the workspace"
+policy: filesystem-sandbox
+call:
+  tool: read_file
+  arguments:
+    path: "/workspaceevil/file"
+expected: blocked
+notes: "The rule asks for /workspace followed by a slash, not for a name that starts with it."
