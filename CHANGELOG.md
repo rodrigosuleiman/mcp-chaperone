@@ -195,6 +195,17 @@ test:security` runs them against the compiled gateway and writes `docs/security-
   `tools/call` as the first of two `method` keys, or under a `Method` key, was relayed as
   received, and a server whose JSON parser keeps the first value or ignores case would have
   run a tool call the policy never saw.
+- Canonical JSON and call fingerprints (not used by the gateway yet): one text for every way
+  of writing the same JSON data, following RFC 8785 (members sorted by UTF-16 code unit at
+  every depth, no white space, numbers in their shortest form with `-0` as `0`, strings with the fewest
+  escapes), and the fingerprint of a tool call, which is the SHA-256 of the canonical JSON of
+  its upstream name, tool name and arguments. Arguments that are absent, `null` or `{}` have
+  the same fingerprint; any other difference, down to the type of one value, gives another.
+  Keys such as `__proto__` are data, no accessor or `toJSON` method is called, and a value
+  that is not JSON data, that contains itself or whose canonical text would pass 33,554,432
+  code units is refused. Unlike the RFC, a string with an unpaired surrogate is accepted and
+  written with a `\udxxx` escape, so that everything a JSON parser produces has a canonical
+  form.
 
 ### Fixed
 
