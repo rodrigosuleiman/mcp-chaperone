@@ -163,7 +163,8 @@ them before use reads something else, and the policy has no way to know.
 Human approval (a call that requires it is denied), the web interface, and everything about a
 transport other than stdio.
 
-The rules an approval will follow are in the code (`src/approval`) and nothing uses them yet.
+The rules an approval will follow (`src/approval`) and the store that keeps approvals are in
+the code, and the gateway uses neither yet.
 One of them is worth knowing in advance: **names are compared exactly.** An approver cannot
 approve a call made on behalf of an actor with the approver's own name, and only the approvers
 a rule lists may decide what that rule holds back. Both checks compare the names character for

@@ -295,6 +295,17 @@ postgres` it exits with 78, saying to run `chaperone db migrate`, on a schema th
   the actor cannot approve when self-approval is forbidden, and can still deny. Names are
   compared exactly. Expiry needs nobody to record it: past its time, a pending approval can no
   longer be decided and a grant can no longer be consumed, whatever status is stored.
+- Approval store, not used by the gateway yet: both store drivers create, find, list, decide,
+  cancel, consume and expire approvals. On PostgreSQL every step is one `UPDATE` that names the
+  status it starts from, so of the steps that race for an approval exactly one takes effect:
+  one consumer of a grant, one decision, either the approval or the cancellation. The
+  conditions are those of the state machine, and both drivers are tested against it step by
+  step. Every change is announced on the `chaperone_approvals` channel with the id of the
+  approval; `waitForChange` hears it on a single listening connection per process, opens that
+  connection again when it is lost, and reads the approvals it waits for every two seconds in
+  case an announcement was missed. At most 1,000 calls wait at once. No schema change.
+- A policy rule may list at most 1,000 `approval.approvers`; a longer list is refused when the
+  policy is loaded.
 
 ### Fixed
 

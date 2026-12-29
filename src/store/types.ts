@@ -1,3 +1,5 @@
+import type { ApprovalState, ApprovalStatus } from "../approval/index.js";
+
 /** What the audit trail records. */
 export const AUDIT_EVENT_TYPES = [
   "gateway_start",
@@ -153,6 +155,136 @@ export interface AuditFilter {
   readonly limit?: number;
 }
 
+/**
+ * The longest approval a store takes, measured as the canonical JSON text of
+ * everything it is created with, in UTF-16 code units.
+ */
+export const MAX_APPROVAL_LENGTH = 1_048_576;
+
+/** How many approvals `listApprovals` returns when the filter names no limit. */
+export const DEFAULT_APPROVAL_LIST_LIMIT = 100;
+/** The largest `limit` `listApprovals` takes. */
+export const MAX_APPROVAL_LIST_LIMIT = 1_000;
+
+/** How many calls of `waitForChange` one store lets wait at once, unless told otherwise. */
+export const DEFAULT_MAX_APPROVAL_WAITERS = 1_000;
+
+/**
+ * A tool call that waits for, or was settled by, a human decision.
+ *
+ * `status` is what is recorded. Expiry needs nobody to record it, so the
+ * status an approval has at a given time is `statusAt(approval, time)`: a
+ * pending approval is expired from `expiresAt` on and an approved one from
+ * `grantExpiresAt` on, whatever is recorded.
+ */
+export interface Approval extends ApprovalState {
+  readonly id: string;
+  readonly createdAt: Date;
+  /** The configured name of the upstream the call is for. */
+  readonly upstream: string;
+  readonly tool: string;
+  /** What identifies the call: upstream, tool and the arguments as they were evaluated. */
+  readonly fingerprint: string;
+  /** The arguments after redaction. The store keeps what it is given: nothing is redacted here. */
+  readonly argsRedacted: JsonValue;
+  /** Whether the redacted arguments were cut. */
+  readonly argsTruncated: boolean;
+  /** The rule that required the approval. */
+  readonly ruleId: string;
+  /** Hash of the policy the rule belongs to. */
+  readonly policyHash: string;
+  /** Why the rule asks for an approval, in the words of the policy. */
+  readonly reason: string | null;
+}
+
+/**
+ * An approval to create. It starts as `pending` and stops being decidable
+ * `ttlSeconds` after `createdAt`.
+ *
+ * - `id` is a UUID in the lower-case form with hyphens.
+ * - `createdAt` is a time in the years 1 to 9999, and so is the expiry.
+ * - `ttlSeconds` is a whole number of at least 1.
+ * - `argsRedacted` is JSON data and is not `null`.
+ * - `allowedApprovers`, when given, lists at most 1,000 names; `null` or
+ *   absent: any approver may decide. An empty list: nobody may.
+ */
+export interface NewApproval {
+  readonly id: string;
+  readonly createdAt: Date;
+  readonly ttlSeconds: number;
+  readonly actor: string;
+  readonly upstream: string;
+  readonly tool: string;
+  readonly fingerprint: string;
+  readonly argsRedacted: JsonValue;
+  readonly argsTruncated?: boolean | undefined;
+  readonly ruleId: string;
+  readonly policyHash: string;
+  readonly reason?: string | null | undefined;
+  readonly allowedApprovers?: readonly string[] | null | undefined;
+}
+
+/** Which approvals `listApprovals` returns. Every condition given must hold. */
+export interface ApprovalFilter {
+  /**
+   * Approvals with this status. With `at`, the status they have at that
+   * time; without it, the status that is recorded.
+   */
+  readonly status?: ApprovalStatus | undefined;
+  readonly actor?: string | undefined;
+  /** The time `status` is read at. */
+  readonly at?: Date | undefined;
+  /**
+   * At most this many approvals, the most recently created ones. From 1 to
+   * {@link MAX_APPROVAL_LIST_LIMIT}; default {@link DEFAULT_APPROVAL_LIST_LIMIT}.
+   */
+  readonly limit?: number | undefined;
+}
+
+/** What an approver decides about a pending approval. */
+export type ApprovalDecision =
+  | {
+      readonly action: "approve";
+      /** The registered name of the approver who decides. */
+      readonly approver: string;
+      /** At most 1,000 characters. */
+      readonly note?: string | null | undefined;
+      /** How long the call may be forwarded after this decision: a whole number of at least 1. */
+      readonly grantTtlSeconds: number;
+      /** Whether the approver named like the actor is refused. */
+      readonly forbidSelfApproval: boolean;
+    }
+  | {
+      readonly action: "deny";
+      readonly approver: string;
+      readonly note?: string | null | undefined;
+    };
+
+/**
+ * Why a decision was not recorded.
+ *
+ * - `not_found`: there is no approval with this id.
+ * - `approver_not_allowed`: the approval names who may decide, and this
+ *   approver is not among them.
+ * - `self_approval`: the approver has the actor's name and that is forbidden.
+ * - `conflict`: the approval is not pending at that time. It was decided,
+ *   cancelled or consumed already, or it expired.
+ */
+export type DecideRefusal = "not_found" | "approver_not_allowed" | "self_approval" | "conflict";
+
+export type DecideResult =
+  | {
+      readonly ok: true;
+      /** The approval as it is recorded after the decision. */
+      readonly approval: Approval;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: DecideRefusal;
+      /** The status the approval has at the time of the decision; `null` when there is none. */
+      readonly status: ApprovalStatus | null;
+    };
+
 /** Someone who may decide approvals. The token itself is never stored. */
 export interface Approver {
   readonly id: string;
@@ -166,11 +298,11 @@ export interface Approver {
 
 /** Why a store operation failed. */
 export type StoreProblem =
-  /** The event, the filter or the approver handed to the store is not usable. */
+  /** The event, the filter, the approval, the decision or the approver handed to the store is not usable. */
   | "invalid_input"
-  /** The event is longer than {@link MAX_AUDIT_EVENT_LENGTH}. */
+  /** The event is longer than {@link MAX_AUDIT_EVENT_LENGTH}, or the approval than {@link MAX_APPROVAL_LENGTH}. */
   | "too_large"
-  /** Something that must be unique already exists: an event id, an approver name or token. */
+  /** Something that must be unique already exists: an event id, an approval id, an approver name or token. */
   | "duplicate"
   /** The store holds as many of these as it takes. */
   | "full"
@@ -188,7 +320,7 @@ export type StoreProblem =
   | "migration_failed"
   /** The database holds something this store did not write. */
   | "corrupt"
-  /** More operations are waiting for the database than the store lets wait. */
+  /** More operations are waiting for the database, or for an approval to change, than the store lets wait. */
   | "busy"
   /** The store was closed. */
   | "closed"
@@ -197,7 +329,7 @@ export type StoreProblem =
 
 const MESSAGES: Readonly<Record<StoreProblem, string>> = {
   invalid_input: "the store was given a value it cannot record",
-  too_large: "the audit event is larger than the store takes",
+  too_large: "the record is larger than the store takes",
   duplicate: "the store already holds a record with this identity",
   full: "the store holds as many records of this kind as it takes",
   invalid_url: "store.url is not a PostgreSQL connection URL",
@@ -207,7 +339,7 @@ const MESSAGES: Readonly<Record<StoreProblem, string>> = {
   invalid_migrations: "the migration files cannot be used",
   migration_failed: "a migration failed and was rolled back",
   corrupt: "the database holds a record that cannot be read",
-  busy: "too many operations are waiting for the database",
+  busy: "too many operations are waiting for the store",
   closed: "the store is closed",
   failed: "the database refused the operation",
 };
@@ -236,8 +368,8 @@ export class StoreError extends Error {
 }
 
 /**
- * Where the gateway keeps what has to outlive a tool call: the audit trail
- * and the approvers. Two drivers implement it, one in memory and one on
+ * Where the gateway keeps what has to outlive a tool call: the audit trail,
+ * the approvals and the approvers. Two drivers implement it, one in memory and one on
  * PostgreSQL, and both pass the same contract tests.
  *
  * Every method rejects with a {@link StoreError} and nothing else.
@@ -262,6 +394,57 @@ export interface Store {
   iterateAudit(fromSeq?: number): AsyncIterable<AuditEventRecord>;
   /** Position and hash of the last event; `null` while there is none. */
   auditHead(): Promise<{ seq: number; hash: string } | null>;
+
+  /**
+   * The approval that lets this call through: approved, for the same
+   * fingerprint and actor, with a grant that has not run out at `now`. When
+   * there are several, the one whose grant runs out first.
+   */
+  findGrant(fingerprint: string, actor: string, now: Date): Promise<Approval | null>;
+  /**
+   * Uses a grant: `approved` becomes `consumed`, once. Resolves with whether
+   * this call was the one that used it. `false` for every other caller, for
+   * a grant that ran out, and for an approval that is not approved or does
+   * not exist; nothing changes then.
+   */
+  consumeGrant(id: string, instance: string, now: Date): Promise<boolean>;
+  /**
+   * The pending approval for the same fingerprint and actor that has not
+   * expired at `now`. When there are several, the oldest.
+   */
+  findPending(fingerprint: string, actor: string, now: Date): Promise<Approval | null>;
+  /** How many approvals of this actor are pending and have not expired at `now`. */
+  countPending(actor: string, now: Date): Promise<number>;
+  /** Records a pending approval. Rejects with `duplicate` when the id is taken. */
+  createApproval(input: NewApproval): Promise<Approval>;
+  /** The approval as it is recorded; `null` when there is none with this id. */
+  getApproval(id: string): Promise<Approval | null>;
+  /** The most recently created approvals that match the filter, newest first. */
+  listApprovals(filter: ApprovalFilter): Promise<Approval[]>;
+  /**
+   * Records a decision on a pending approval that has not expired at `now`.
+   * One decision wins: every other one, and every decision that is not
+   * allowed, resolves with the reason and changes nothing.
+   */
+  decideApproval(id: string, decision: ApprovalDecision, now: Date): Promise<DecideResult>;
+  /**
+   * Cancels a pending approval that has not expired at `now`. Resolves with
+   * whether it was cancelled; nothing else can be.
+   */
+  cancelApproval(id: string, now: Date): Promise<boolean>;
+  /**
+   * Records as `expired` every pending approval that expired by `now` and
+   * every approved one whose grant ran out by `now`. Resolves with how many.
+   */
+  expireDue(now: Date): Promise<number>;
+  /**
+   * Waits until the approval is recorded with a status other than `pending`
+   * and resolves with it; at once when it already is. Resolves with `null`
+   * when `timeoutMs` pass first, when `signal` aborts, and when there is no
+   * approval with this id. An approval that expires is only seen once
+   * something records it (`expireDue`): whoever waits bounds the wait.
+   */
+  waitForChange(id: string, timeoutMs: number, signal: AbortSignal): Promise<Approval | null>;
 
   /** Registers an approver. Rejects with `duplicate` when the name or the token hash is taken. */
   addApprover(name: string, tokenHash: string): Promise<Approver>;

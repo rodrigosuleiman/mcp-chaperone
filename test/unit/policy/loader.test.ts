@@ -495,6 +495,15 @@ rules:
       `${FILE}:7:16: rules[0].approval.wait_seconds: must be an integer (rule r)`,
       `${FILE}:7:54: rules[0].approval.approvers[1]: must not be empty (rule r)`,
     ]);
+    // A rule lists as many approvers as an approval takes, and no more.
+    const names = (count: number): string =>
+      Array.from({ length: count }, (_, n) => `a${String(n)}`).join(", ");
+    expect(
+      onlyRule(parse(approval(`{approvers: [${names(1000)}]}`))).approval?.approvers,
+    ).toHaveLength(1000);
+    expect(rejected(approval(`{approvers: [${names(1001)}]}`))).toEqual([
+      `${FILE}:7:16: rules[0].approval.approvers: must list at most 1000 approvers (rule r)`,
+    ]);
     // The wait becomes a timer: a day is the most it may be, far below what a timer takes.
     expect(MAX_APPROVAL_WAIT_SECONDS).toBe(86_400);
     expect(MAX_APPROVAL_WAIT_SECONDS * 1000).toBeLessThan(2 ** 31 - 1);
