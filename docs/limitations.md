@@ -129,10 +129,17 @@ them before use reads something else, and the policy has no way to know.
   known.
 - **An event is at most 1 MiB.** With `audit.max_arg_bytes` raised near that, events stop
   fitting, and a call whose event does not fit is denied like any other that cannot be recorded.
-- **A database superuser can rewrite the table.** Events are chained by hash so that a change is
-  detectable, but the commands that verify the chain, and the trigger that refuses updates and
-  deletes, are not part of this version yet. Removing the last events of the trail will not be
-  detectable without an anchor kept outside the database.
+- **A database superuser, or the owner of the table, can rewrite it.** The trigger that refuses
+  `UPDATE`, `DELETE` and `TRUNCATE` on `audit_events` can be disabled by either. Events are
+  chained by hash so that a change is detectable: an event that was changed, removed from the
+  middle or the beginning, inserted or moved breaks the chain at that position.
+- **Two changes leave a chain that fits**: removing the last events of the trail, and rewriting
+  the trail from some event on with every later hash computed again. Neither is detectable
+  without the hash of the trail's last event kept somewhere outside the database and compared
+  later.
+- **The position of an event is not part of its hash.** Renumbering events without changing
+  their order is not detected. Positions may skip numbers; a hole is not evidence of anything.
+- **The commands that verify the chain are not part of this version yet.**
 - **A string PostgreSQL cannot hold** (one with a NUL character or half of a surrogate pair) is
   stored as `[ESCAPED]` followed by the string as JSON text. Whoever reads the table with SQL
   sees that form.

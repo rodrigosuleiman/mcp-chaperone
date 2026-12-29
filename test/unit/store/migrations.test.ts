@@ -118,13 +118,18 @@ describe("the migrations that ship with the gateway", () => {
     );
     expect(migrations[0]?.name).toBe("initial_schema");
     expect(latestSchemaVersion()).toBe(migrations.length);
-    expect(latestSchemaVersion()).toBe(1);
+    expect(migrations[1]?.name).toBe("audit_events_insert_only");
+    expect(latestSchemaVersion()).toBe(2);
   });
 
   it("create the three tables, and never drop, update or delete anything", () => {
-    const sql = bundledMigrations()
+    // The one place those words may appear: the trigger that refuses them.
+    const trigger = "BEFORE UPDATE OR DELETE OR TRUNCATE ON audit_events";
+    const all = bundledMigrations()
       .map((migration) => migration.sql)
       .join("\n");
+    expect(all.split(trigger)).toHaveLength(2);
+    const sql = all.replace(trigger, "").replace(/^--.*$/gm, "");
     for (const table of ["audit_events", "approvals", "approvers"]) {
       expect(sql).toContain(`CREATE TABLE ${table} (`);
     }

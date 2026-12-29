@@ -4,6 +4,7 @@ import type { AddressInfo, Server, Socket } from "node:net";
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { verifyChain } from "../../../src/audit/index.js";
 import { createRedactor } from "../../../src/redaction/index.js";
 import {
   bundledMigrations,
@@ -106,7 +107,14 @@ describe.skipIf(DATABASE === undefined)("postgres store", () => {
         "audit_events",
         "schema_migrations",
       ]);
-      expect(await applied()).toEqual([{ version: 1, name: "initial_schema", applied_at: NOW }]);
+      expect(await applied()).toEqual([
+        { version: 1, name: "initial_schema", applied_at: NOW },
+        { version: 2, name: "audit_events_insert_only", applied_at: NOW },
+      ]);
+      const triggers = await schema.admin.query<{ tgname: string }>(
+        "SELECT tgname FROM pg_trigger WHERE tgrelid = 'audit_events'::regclass AND NOT tgisinternal",
+      );
+      expect(triggers.rows).toEqual([{ tgname: "audit_events_insert_only" }]);
       const indexes = await schema.admin.query<{ indexname: string }>(
         "SELECT indexname FROM pg_indexes WHERE schemaname = $1 ORDER BY indexname",
         [schema.name],
@@ -142,6 +150,11 @@ describe.skipIf(DATABASE === undefined)("postgres store", () => {
 
         expect(await applied()).toEqual([
           { version: 1, name: "initial_schema", applied_at: new Date("2031-05-06T07:08:09.123Z") },
+          {
+            version: 2,
+            name: "audit_events_insert_only",
+            applied_at: new Date("2031-05-06T07:08:09.123Z"),
+          },
         ]);
         expect(await store.listApprovers()).toEqual([
           {
@@ -163,6 +176,7 @@ describe.skipIf(DATABASE === undefined)("postgres store", () => {
     it("ships its migrations numbered from 1, without gaps", () => {
       expect(bundledMigrations().map((migration) => [migration.version, migration.name])).toEqual([
         [1, "initial_schema"],
+        [2, "audit_events_insert_only"],
       ]);
     });
 
@@ -177,7 +191,7 @@ describe.skipIf(DATABASE === undefined)("postgres store", () => {
       await open().migrate();
 
       expect(await applied()).toEqual(first);
-      expect(await store.schemaVersion()).toBe(1);
+      expect(await store.schemaVersion()).toBe(2);
       expect(await store.listAudit({})).toHaveLength(1);
     });
 
@@ -185,9 +199,9 @@ describe.skipIf(DATABASE === undefined)("postgres store", () => {
       const several = Array.from({ length: 6 }, () => open());
       await Promise.all(several.map((store) => store.migrate()));
 
-      expect(await applied()).toHaveLength(1);
+      expect(await applied()).toHaveLength(2);
       expect(await Promise.all(several.map((store) => store.schemaVersion()))).toEqual([
-        1, 1, 1, 1, 1, 1,
+        2, 2, 2, 2, 2, 2,
       ]);
     });
 
@@ -429,6 +443,8 @@ describe.skipIf(DATABASE === undefined)("postgres store", () => {
       expect(await failure(store.listAudit({ limit: 1 }))).toBe("corrupt");
       await schema.admin.query("ALTER TABLE audit_events ALTER COLUMN hash DROP NOT NULL");
       await insert(42, { prev_hash: "p" });
+      // Only the owner of the table can do this: the trigger refuses the update below otherwise.
+      await schema.admin.query("ALTER TABLE audit_events DISABLE TRIGGER audit_events_insert_only");
       await schema.admin.query("UPDATE audit_events SET hash = NULL WHERE seq = 42");
       expect(await failure(store.listAudit({ limit: 1 }))).toBe("corrupt");
       expect(await failure(store.auditHead())).toBe("corrupt");
@@ -490,6 +506,203 @@ describe.skipIf(DATABASE === undefined)("postgres store", () => {
       );
       expect(await schema.connections()).toBe(before);
       expect(await store.listAudit({})).toHaveLength(1);
+    });
+  });
+
+  describe("the audit trail in the database", () => {
+    let store: Store;
+
+    beforeEach(async () => {
+      store = open();
+      await store.migrate();
+      for (let n = 1; n <= 5; n += 1) {
+        await store.appendAudit(event(n, { actor: "alice", tool: "query" }));
+      }
+    });
+
+    /** SQLSTATE and message of what the database answered, or "accepted". */
+    async function refusal(sql: string): Promise<string> {
+      try {
+        await schema.admin.query(sql);
+        return "accepted";
+      } catch (error) {
+        const { code, message } = error as { code?: string; message: string };
+        return `${String(code)} ${message}`;
+      }
+    }
+
+    async function rowsAsText(): Promise<string> {
+      const result = await schema.admin.query(
+        "SELECT seq, id, actor, tool, prev_hash, hash FROM audit_events ORDER BY seq",
+      );
+      return JSON.stringify(result.rows);
+    }
+
+    const allowChanges = (): Promise<unknown> =>
+      schema.admin.query("ALTER TABLE audit_events DISABLE TRIGGER audit_events_insert_only");
+
+    it("PG-06 an UPDATE of audit_events is refused by the trigger, whether or not it matches a row", async () => {
+      const before = await rowsAsText();
+      for (const sql of [
+        "UPDATE audit_events SET actor = 'mallory' WHERE seq = 3",
+        "UPDATE audit_events SET actor = 'mallory'",
+        "UPDATE audit_events SET hash = hash WHERE false",
+        "INSERT INTO audit_events (seq, id, ts, event_type, hash) VALUES (3, gen_random_uuid(), now(), 'x', 'h') ON CONFLICT (seq) DO UPDATE SET actor = 'mallory'",
+      ]) {
+        expect(await refusal(sql)).toBe("23001 audit_events is insert-only: UPDATE is refused");
+      }
+      expect(await rowsAsText()).toBe(before);
+    });
+
+    it("PG-07 a DELETE from audit_events is refused", async () => {
+      const before = await rowsAsText();
+      for (const sql of [
+        "DELETE FROM audit_events WHERE seq = 5",
+        "DELETE FROM audit_events",
+        "DELETE FROM audit_events WHERE false",
+      ]) {
+        expect(await refusal(sql)).toBe("23001 audit_events is insert-only: DELETE is refused");
+      }
+      expect(await rowsAsText()).toBe(before);
+    });
+
+    it("PG-08 a TRUNCATE of audit_events is refused, alone or with other tables", async () => {
+      const before = await rowsAsText();
+      for (const sql of [
+        "TRUNCATE audit_events",
+        "TRUNCATE TABLE audit_events RESTART IDENTITY CASCADE",
+        "TRUNCATE approvers, audit_events",
+      ]) {
+        expect(await refusal(sql)).toBe("23001 audit_events is insert-only: TRUNCATE is refused");
+      }
+      expect(await rowsAsText()).toBe(before);
+    });
+
+    it("keeps taking events after a refused change, and the trail stays intact", async () => {
+      expect(await refusal("DELETE FROM audit_events")).toMatch(/^23001 /);
+      const next = await store.appendAudit(event(6));
+      expect(next.seq).toBe(6);
+      expect(await verifyChain(store.iterateAudit())).toEqual({
+        ok: true,
+        events: 6,
+        head: { seq: 6, hash: next.hash },
+      });
+      expect(await store.auditHead()).toEqual({ seq: 6, hash: next.hash });
+    });
+
+    it("PG-09 200 appends at once over 4 connections leave one intact chain", async () => {
+      const busy = open({ maxConnections: 4 });
+      const appended = await Promise.all(
+        Array.from({ length: 200 }, (_, n) => busy.appendAudit(event(100 + n, { tool: "echo" }))),
+      );
+
+      const records = await collect(store.iterateAudit());
+      expect(records).toHaveLength(205);
+      const verdict = await verifyChain(records);
+      expect(verdict).toEqual({
+        ok: true,
+        events: 205,
+        head: await store.auditHead(),
+      });
+      // Every event is chained to the one recorded just before it: no event shares a predecessor.
+      expect(new Set(records.map((record) => record.prevHash)).size).toBe(205);
+      expect(new Set(records.map((record) => record.seq)).size).toBe(205);
+      // What each append resolved with is what the trail holds.
+      const bySeq = new Map(records.map((record) => [record.seq, record]));
+      for (const record of appended) {
+        expect(bySeq.get(record.seq)).toEqual(record);
+      }
+    }, 60_000);
+
+    it("verifies what was read back, whatever the events hold and whatever time zone the reader is in", async () => {
+      const awkward = await store.appendAudit(
+        event(50, {
+          actor: "[ESCAPED]not escaped",
+          tool: "nul\0 and a lone surrogate \ud800",
+          clientName: "'; DROP TABLE audit_events; --",
+          argsRedacted: {
+            "key\0": "\udc00",
+            "[ESCAPED]": ["[ESCAPED]", 1e21, 1.5, -0, 0.1, 9007199254740991, true, null],
+            nested: { b: 2, a: { z: "é🙂", y: "" } },
+          },
+          argsTruncated: true,
+          durationMs: 2_147_483_647,
+          resultBytes: 0,
+          detail: "a string, not an object",
+          ts: new Date("2026-12-27T23:59:59.999Z"),
+        }),
+      );
+      await store.appendAudit(event(51));
+
+      const url = new URL(schema.url);
+      url.searchParams.set(
+        "options",
+        `${String(url.searchParams.get("options"))} -c TimeZone=Pacific/Kiritimati`,
+      );
+      const elsewhere = open({ url: url.toString() });
+      const records = await collect(elsewhere.iterateAudit());
+      expect(records[5]).toEqual(awkward);
+      expect(await verifyChain(records)).toMatchObject({ ok: true, events: 7 });
+    });
+
+    it("finds what the owner of the table changed behind the trigger, and where", async () => {
+      const head = await store.auditHead();
+      expect(await verifyChain(store.iterateAudit())).toMatchObject({ ok: true, events: 5 });
+      await allowChanges();
+
+      // An event changed in place.
+      await schema.admin.query("UPDATE audit_events SET actor = 'mallory' WHERE seq = 2");
+      expect(await verifyChain(store.iterateAudit())).toEqual({
+        ok: false,
+        events: 1,
+        seq: 2,
+        problem: "hash_mismatch",
+      });
+      await schema.admin.query("UPDATE audit_events SET actor = 'alice' WHERE seq = 2");
+      expect((await verifyChain(store.iterateAudit())).ok).toBe(true);
+
+      // A JSON column changed where there was none.
+      await schema.admin.query("UPDATE audit_events SET detail = '{}' WHERE seq = 4");
+      expect(await verifyChain(store.iterateAudit())).toMatchObject({
+        seq: 4,
+        problem: "hash_mismatch",
+      });
+      await schema.admin.query("UPDATE audit_events SET detail = NULL WHERE seq = 4");
+
+      // An event removed from the middle.
+      await schema.admin.query("DELETE FROM audit_events WHERE seq = 3");
+      expect(await verifyChain(store.iterateAudit())).toEqual({
+        ok: false,
+        events: 2,
+        seq: 4,
+        problem: "broken_link",
+      });
+
+      // Events removed from the end: only the head noted beforehand tells.
+      await schema.admin.query("DELETE FROM audit_events WHERE seq >= 3");
+      expect(await verifyChain(store.iterateAudit())).toMatchObject({ ok: true, events: 2 });
+      expect(await verifyChain(store.iterateAudit(), { expectHead: head?.hash ?? "" })).toEqual({
+        ok: false,
+        events: 2,
+        seq: 2,
+        problem: "head_mismatch",
+      });
+
+      // The whole trail removed.
+      await schema.admin.query("TRUNCATE audit_events");
+      expect(await verifyChain(store.iterateAudit())).toEqual({ ok: true, events: 0, head: null });
+      expect(await verifyChain(store.iterateAudit(), { expectHead: head?.hash ?? "" })).toEqual({
+        ok: false,
+        events: 0,
+        seq: null,
+        problem: "head_mismatch",
+      });
+    });
+
+    it("does not call a trail verified when a row cannot be read", async () => {
+      await allowChanges();
+      await schema.admin.query("UPDATE audit_events SET tool = '[ESCAPED]not json' WHERE seq = 4");
+      expect(await failure(verifyChain(store.iterateAudit()))).toBe("corrupt");
     });
   });
 
@@ -575,6 +788,7 @@ describe.skipIf(DATABASE === undefined)("postgres store", () => {
         await schema.admin.query(
           "DROP TABLE audit_events, approvals, approvers, schema_migrations",
         );
+        await schema.admin.query("DROP FUNCTION audit_events_refuse_change()");
       }
     }, 60_000);
 
@@ -759,7 +973,7 @@ describe.skipIf(DATABASE === undefined)("postgres store", () => {
       const slow = open({
         migrations: [
           ...bundledMigrations(),
-          { version: 2, name: "slow", sql: "SELECT pg_sleep(60)" },
+          { version: bundledMigrations().length + 1, name: "slow", sql: "SELECT pg_sleep(60)" },
         ],
       });
       const migrating = failure(slow.migrate());

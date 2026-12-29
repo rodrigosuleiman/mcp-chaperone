@@ -267,6 +267,13 @@ postgres` it exits with 78, saying to run `chaperone db migrate`, on a schema th
   suite now has 149 cases.
 - `docs/limitations.md`: the known gaps of pattern-based policies, the false positives the
   reference policies accept, and the limits of what is forwarded and of the audit trail.
+- The `audit_events` table is insert-only: a trigger refuses every `UPDATE`, `DELETE` and
+  `TRUNCATE` on it. This is schema version 2: run `chaperone db migrate` once before starting
+  the gateway on an existing database, or `chaperone run` exits with 78.
+- Verification of the audit trail's hash chain: reading the trail in order finds the first
+  event that was changed, removed, inserted or moved, and, given the hash the trail ended at,
+  events removed from its end. The command that runs it comes later.
+- ADR-0004: write-ahead audit with a hash chain.
 
 ### Fixed
 

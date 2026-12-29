@@ -703,7 +703,7 @@ describe.each([memoryDriver(), postgresDriver()])("store contract: $name", (driv
   describe("the schema and closing", () => {
     it("is at the version this gateway works with once migrated, and migrating again changes nothing", async () => {
       const before = await store.schemaVersion();
-      expect(before).toBe(1);
+      expect(before).toBe(2);
       const recorded = await store.appendAudit(event(1));
       await store.migrate();
       await store.migrate();

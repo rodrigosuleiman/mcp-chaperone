@@ -365,7 +365,7 @@ describe("run: the store", () => {
       openStore: (selection) => {
         order.push("store");
         opened.push(selection);
-        return storeAt(1)(selection);
+        return storeAt(2)(selection);
       },
     });
     const running = runCommand({ config: files.config(POSTGRES), ...NO_COMMAND }, process.deps);
@@ -384,7 +384,7 @@ describe("run: the store", () => {
       0,
       "the database schema is older than this version of chaperone needs: run 'chaperone db migrate'",
     ],
-    [2, "the database schema is newer than this version of chaperone: upgrade chaperone"],
+    [3, "the database schema is newer than this version of chaperone: upgrade chaperone"],
   ])(
     "CL-12 exits 78 and says what to do when the schema is at version %i, and starts nothing",
     async (version, msg) => {
@@ -410,7 +410,7 @@ describe("run: the store", () => {
           instance: INSTANCE,
           component: "run",
           schema: version,
-          expected: 1,
+          expected: 2,
           msg,
         },
       ]);
@@ -514,7 +514,7 @@ describe("run: the store", () => {
     // After the upstream is gone.
     const closes = { count: 0 };
     const proxy = fakeProxy();
-    const process = fakeProcess({ startProxy: proxy.start, openStore: storeAt(1, closes) });
+    const process = fakeProcess({ startProxy: proxy.start, openStore: storeAt(2, closes) });
     const running = runCommand({ config: files.config(), ...NO_COMMAND }, process.deps);
     await settle();
     expect(closes.count).toBe(0);
@@ -525,7 +525,7 @@ describe("run: the store", () => {
     // When the upstream could not be started.
     const failed = fakeProcess({
       startProxy: () => Promise.reject(new UpstreamStartError("spawn failed", "ENOENT")),
-      openStore: storeAt(1, closes),
+      openStore: storeAt(2, closes),
     });
     expect(await runCommand({ config: files.config(), ...NO_COMMAND }, failed.deps)).toBe(1);
     expect(closes.count).toBe(2);
@@ -535,7 +535,7 @@ describe("run: the store", () => {
       watchPolicy: () => {
         throw new Error("cannot watch");
       },
-      openStore: storeAt(1, closes),
+      openStore: storeAt(2, closes),
     });
     expect(await runCommand({ config: files.config(), ...NO_COMMAND }, unwatched.deps)).toBe(1);
     expect(closes.count).toBe(3);

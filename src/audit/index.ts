@@ -15,3 +15,5 @@ export type {
   PolicyChange,
   UnrecordedProblem,
 } from "./auditor.js";
+export { verifyChain } from "./chain.js";
+export type { ChainHead, ChainProblem, ChainVerification, VerifyChainOptions } from "./chain.js";

@@ -91,7 +91,7 @@ describe("db migrate", () => {
 
     expect(await run(["db", "migrate", "--config", file], database)).toEqual({
       code: 0,
-      stdout: "chaperone: the database schema went from version 0 to version 1.\n",
+      stdout: "chaperone: the database schema went from version 0 to version 2.\n",
       stderr: "",
     });
     expect(database.opened).toEqual([{ driver: "postgres", url: SECRET_URL }]);
@@ -100,11 +100,11 @@ describe("db migrate", () => {
   });
 
   it("CL-11 says there is nothing to apply when the schema is up to date, and exits 0", async () => {
-    const database = fakeDatabase(1);
+    const database = fakeDatabase(2);
     const file = files.config(POSTGRES_CONFIG);
     expect(await run(["db", "migrate"], database, { CHAPERONE_CONFIG: file })).toEqual({
       code: 0,
-      stdout: "chaperone: the database schema is at version 1: nothing to apply.\n",
+      stdout: "chaperone: the database schema is at version 2: nothing to apply.\n",
       stderr: "",
     });
     expect(database.closes).toBe(1);
@@ -147,11 +147,11 @@ describe("db migrate", () => {
 
 describe("db status", () => {
   it("CL-11 prints both versions and exits 0 when the schema is the one this gateway needs", async () => {
-    const database = fakeDatabase(1);
+    const database = fakeDatabase(2);
     const file = files.config(POSTGRES_CONFIG);
     expect(await run(["db", "status", "--config", file], database)).toEqual({
       code: 0,
-      stdout: "schema version: 1\nexpected version: 1\nstatus: up to date\n",
+      stdout: "schema version: 2\nexpected version: 2\nstatus: up to date\n",
       stderr: "",
     });
     expect(database.migrations).toBe(0);
@@ -163,7 +163,7 @@ describe("db status", () => {
     const file = files.config(POSTGRES_CONFIG);
     expect(await run(["db", "status", "--config", file], database)).toEqual({
       code: 1,
-      stdout: `schema version: 0\nexpected version: 1\nstatus: 1 migration(s) pending. ${MIGRATE_HINT}\n`,
+      stdout: `schema version: 0\nexpected version: 2\nstatus: 2 migration(s) pending. ${MIGRATE_HINT}\n`,
       stderr: "",
     });
     expect(MIGRATE_HINT).toBe("Run 'chaperone db migrate' to bring it up to date.");
@@ -177,7 +177,7 @@ describe("db status", () => {
     expect(await run(["db", "status", "--config", file], database)).toEqual({
       code: 1,
       stdout:
-        "schema version: 7\nexpected version: 1\n" +
+        "schema version: 7\nexpected version: 2\n" +
         "status: the database is ahead of this version of chaperone. Upgrade chaperone.\n",
       stderr: "",
     });

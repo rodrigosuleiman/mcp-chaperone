@@ -14,8 +14,8 @@ actions, and a tamper-evident audit trail. Sits between any MCP client and serve
 > and picks up changes to the policy file while it runs, and the commands that check a policy
 > and say what it decides about a call (`chaperone policy lint`, `chaperone policy test`).
 > **Approvals are not implemented yet: a call that requires approval is denied. The audit
-> trail is written, but the commands that read and verify it are not there yet.** The gateway
-> is being built in small, reviewed pull requests.
+> trail is written, chained and insert-only, but the commands that read and verify it are not
+> there yet.** The gateway is being built in small, reviewed pull requests.
 
 ## What it will do
 
@@ -204,9 +204,22 @@ audit:
 - An event is at most 1 MiB. With `audit.max_arg_bytes` raised near that, or a tool name of
   that size allowed, events stop fitting, and a call whose event does not fit is treated like
   any other that cannot be recorded.
+- **The table is insert-only.** A trigger refuses every `UPDATE`, `DELETE` and `TRUNCATE` on
+  `audit_events`, whether or not the statement matches a row. It stops mistakes and anything
+  done through an ordinary role. It does not stop the owner of the table or a database
+  superuser, who can disable it.
+- **The chain is what makes a change visible**
+  ([ADR-0004](docs/adr/0004-write-ahead-audit-with-hash-chain.md)). Each event's `hash` is
+  the SHA-256 of the previous event's hash and of the event itself, and appends from every
+  gateway process are serialized, so the trail is one chain. Reading it in order finds the
+  first event that was changed, removed from the middle or the beginning, inserted or moved.
+  It does **not** find events removed from the end, or a trail rewritten from some event on
+  with every later hash computed again: both leave a chain that fits, and only a hash of the
+  trail's last event noted outside the database gives them away. An event's position (`seq`)
+  is not part of its hash, and positions may skip numbers.
 - `audit.hash_chain: false` has no effect: events are always chained. The commands that
-  read, export and verify the trail, and the trigger that makes the table insert-only, are
-  not part of this version yet.
+  read, export and verify the trail are not part of this version yet; the verification
+  itself is, and the tests run it against the database.
 
 ## What happens to a tool call
 
