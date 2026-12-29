@@ -162,3 +162,12 @@ them before use reads something else, and the policy has no way to know.
 
 Human approval (a call that requires it is denied), the web interface, and everything about a
 transport other than stdio.
+
+The rules an approval will follow are in the code (`src/approval`) and nothing uses them yet.
+One of them is worth knowing in advance: **names are compared exactly.** An approver cannot
+approve a call made on behalf of an actor with the approver's own name, and only the approvers
+a rule lists may decide what that rule holds back. Both checks compare the names character for
+character, with no case folding, no trimming and no Unicode normalization. Approver names are
+lower-case (`a-z`, `0-9`, `-`), so an actor configured as `Maria` is not the approver `maria`,
+and that approver will be able to approve the actor's calls. Give `actor.id` the spelling of the
+approver's name when the two are the same person.

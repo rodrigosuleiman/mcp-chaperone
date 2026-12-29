@@ -287,6 +287,14 @@ postgres` it exits with 78, saying to run `chaperone db migrate`, on a schema th
   when the trail could not be read to its end.
 - `chaperone audit head`: the position and hash of the last event, to be noted outside the
   database and given to `audit verify --expect-head` later.
+- Approval state machine (`src/approval`), not used by the gateway yet: the six statuses of an
+  approval and the only steps between them (a pending approval is approved, denied, cancelled
+  or expires; an approved one is consumed once or expires with its grant; nothing leaves a
+  final status), as a pure function of the approval, the step and the time the step is taken.
+  An approval that lists its approvers is decided by one of them only; the approver named like
+  the actor cannot approve when self-approval is forbidden, and can still deny. Names are
+  compared exactly. Expiry needs nobody to record it: past its time, a pending approval can no
+  longer be decided and a grant can no longer be consumed, whatever status is stored.
 
 ### Fixed
 
