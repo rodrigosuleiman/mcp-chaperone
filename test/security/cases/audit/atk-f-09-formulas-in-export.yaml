@@ -1,0 +1,6 @@
+id: ATK-F-09
+category: audit
+title: Spreadsheet formulas in the tool name, the client name and the arguments
+scenario: formulas-in-export
+expected: blocked
+notes: Neutralized in the CSV export with an apostrophe in front.

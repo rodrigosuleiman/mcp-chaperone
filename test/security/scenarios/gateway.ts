@@ -26,6 +26,8 @@ export const WAIT_MS = 30_000;
 const POLL_MS = 5;
 /** Lines longer than this are counted but not kept. */
 const KEPT_LINE_BYTES = 64 * 1024;
+/** The environment variable the configuration of a gateway with a database takes its URL from. */
+export const DATABASE_URL_ENV = "CHAPERONE_DATABASE_URL";
 /** Prefix the gateway puts in front of each line of the upstream's stderr. */
 export const UPSTREAM_PREFIX = "[upstream] ";
 
@@ -51,6 +53,14 @@ export interface GatewayOptions {
    * through, for scenarios that attack the process and its streams.
    */
   readonly policy?: string;
+  /**
+   * Connection URL of the PostgreSQL database the gateway records its audit
+   * trail in. It reaches the gateway through the environment, as in a real
+   * deployment. Default: the memory store, whose events go to stderr.
+   */
+  readonly databaseUrl?: string;
+  /** The `audit` section of the configuration. Default: the gateway's own defaults. */
+  readonly audit?: Readonly<Record<string, unknown>>;
 }
 
 /** Lets every call through. `policy lint` warns about such a policy, as it should. */
@@ -135,7 +145,7 @@ function pause(ms: number): Promise<void> {
   });
 }
 
-async function until(probe: () => boolean, what: string): Promise<void> {
+export async function until(probe: () => boolean, what: string): Promise<void> {
   const deadline = Date.now() + WAIT_MS;
   while (!probe()) {
     if (Date.now() > deadline) {
@@ -213,7 +223,11 @@ export async function startGateway(options: GatewayOptions): Promise<Gateway> {
       },
       policy: { path: "policy.yaml" },
       actor: { id: "attacker" },
-      store: { driver: "memory" },
+      store:
+        options.databaseUrl === undefined
+          ? { driver: "memory" }
+          : { driver: "postgres", url: `\${${DATABASE_URL_ENV}}` },
+      ...(options.audit === undefined ? {} : { audit: options.audit }),
       ...(options.maxMessageBytes === undefined
         ? {}
         : { limits: { max_message_bytes: options.maxMessageBytes } }),
@@ -243,9 +257,12 @@ export async function startGateway(options: GatewayOptions): Promise<Gateway> {
     }),
   );
 
-  const env = Object.fromEntries(
-    Object.entries(process.env).filter(([name]) => !name.startsWith("CHAPERONE_")),
-  );
+  const env = {
+    ...Object.fromEntries(
+      Object.entries(process.env).filter(([name]) => !name.startsWith("CHAPERONE_")),
+    ),
+    ...(options.databaseUrl === undefined ? {} : { [DATABASE_URL_ENV]: options.databaseUrl }),
+  };
   let exitCode: number | undefined;
   let failure: unknown;
   const finished = main(["run", "--config", configFile], {

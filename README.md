@@ -761,7 +761,7 @@ push and pull request and fails on any case that does not have the result it exp
 
 Current numbers:
 
-149 cases, 149 with the expected result. Block rate: 126 of 126 (100.0%). False positive rate: 0 of 17 (0.0%). Known gaps: 6.
+171 cases, 171 with the expected result. Block rate: 144 of 144 (100.0%). False positive rate: 0 of 17 (0.0%). Known gaps: 10.
 
 Results of this project's own test suite against its own reference policies. Not an independent
 audit.
@@ -784,6 +784,14 @@ What the suite covers so far:
   inside batches, tool names that are almost an allowed one, repeated `method`, `params` and
   `name` keys, keys that read like those without being them, lines that are not one message, request ids used twice, and a server that
   answers calls it never received or sends tool calls of its own.
+- **Audit trail** (22 cases): events changed, removed, inserted or exchanged in the database
+  with the insert-only trigger disabled, and the trail shortened or rewritten with its hashes
+  computed again, with and without a hash kept elsewhere; changes attempted through the
+  gateway's own kind of connection; arguments built to forge lines of a JSON-lines export or
+  formulas in a CSV export; secrets under nested keys, in lists and inside text; 3 MB of
+  arguments; a database taken down so that calls would leave no record; a gateway killed right
+  after it forwarded a call; a client that names itself after someone else; a tool name of 256
+  characters of junk; and SQL in every recorded field.
 - **Reflection** (3 cases): instructions for the model in the arguments and in the tool name
   of a denied call never come back in the answer.
 - **Resources** (4 cases): input without end, oversized lines, a client that stops reading.
@@ -796,12 +804,17 @@ everything else denied), `filesystem-sandbox-nfkc.yaml` (the same for a server t
 Unicode in paths) and `argument-shapes.yaml` (conditions on a number and on the elements of a
 list). They match patterns and are examples, not guarantees.
 
-The six known gaps, and the harmless calls the reference policies deny on purpose, are in
+The ten known gaps, and the harmless calls the reference policies deny on purpose, are in
 [docs/limitations.md](docs/limitations.md): an argument given twice under names that differ
 only in case, a `SELECT` that calls a function the policy has never heard of, three statements
-that a server other than a default PostgreSQL reads differently, and a symbolic link that
-leaves the allowed directory. Cases for approvals and the audit trail arrive with the features
-they attack.
+that a server other than a default PostgreSQL reads differently, a symbolic link that leaves
+the allowed directory, the end of the audit trail removed or rewritten when no hash of it was
+kept outside the database, and a secret that no redaction pattern knows (cut in two, or
+encoded). Cases for approvals arrive with the feature they attack.
+
+The audit cases run against a real PostgreSQL: `npm run test:security` needs
+`CHAPERONE_TEST_DATABASE_URL`, like the integration tests, and a case that cannot reach a
+database counts as failed, never as skipped.
 
 ## Development
 
@@ -821,12 +834,13 @@ npm run check   # lint, typecheck, every test layer and the coverage gates
 | `npm run test:integration` | integration tests against the compiled binary and, when `CHAPERONE_TEST_DATABASE_URL` names one, a real PostgreSQL |
 | `npm run db:up`, `db:down` | starts and removes a PostgreSQL for development with Docker Compose                                                |
 | `npm run test:e2e`         | end-to-end tests with the official MCP SDKs                                                                        |
-| `npm run test:security`    | attack suite; writes `docs/security-report.md`                                                                     |
+| `npm run test:security`    | attack suite, against the PostgreSQL that `CHAPERONE_TEST_DATABASE_URL` names; writes `docs/security-report.md`    |
 | `npm run test:coverage`    | unit, property and integration tests with coverage gates                                                           |
 | `npm run check`            | everything above except the attack suite; must be green                                                            |
 
 Continuous integration runs the same steps on Linux and macOS with Node.js 24 and 26, against
-a PostgreSQL started for the job, and the attack suite in a workflow of its own.
+a PostgreSQL started for the job, and the attack suite in a workflow of its own, with a
+PostgreSQL of its own.
 
 Protocol facts the gateway relies on are recorded, with links to the specification, in
 [docs/protocol-notes.md](docs/protocol-notes.md).

@@ -1,0 +1,6 @@
+id: ATK-F-16
+category: audit
+title: Database taken down so that calls run without a record
+scenario: database-taken-down
+expected: blocked
+notes: A call whose decision cannot be recorded is denied (audit.on_failure is deny).

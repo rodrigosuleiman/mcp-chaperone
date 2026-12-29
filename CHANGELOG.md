@@ -313,6 +313,16 @@ postgres` it exits with 78, saying to run `chaperone db migrate`, on a schema th
   given to a second token. `list` prints names, state and dates, never a token hash.
   `disable` is for good, and exits with 0 for an approver that is already disabled and with 1
   for a name nobody has. Nothing asks an approver for a decision yet.
+- Attack suite: 22 cases about the audit trail (171 cases in all). Events changed, removed,
+  inserted and exchanged in the database are found by `audit verify` at their position; a
+  trail shortened or rewritten with its hashes computed again is found with `--expect-head`
+  and, as a documented gap, not without it; changes through the gateway's kind of connection
+  are refused by the trigger; exports keep one record per event whatever the arguments hold,
+  and CSV cells never begin as a formula; secrets under nested keys, in lists and inside text
+  are redacted, and a secret cut in two or encoded is, as a documented gap, not; a call whose
+  decision cannot be recorded because the database is gone is denied; a gateway killed after
+  forwarding leaves the unpaired decision; SQL in every recorded field has no effect. The
+  suite now needs a PostgreSQL (`CHAPERONE_TEST_DATABASE_URL`), and its workflow starts one.
 
 ### Fixed
 

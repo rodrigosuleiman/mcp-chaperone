@@ -1,0 +1,6 @@
+id: ATK-F-19
+category: audit
+title: Gateway killed right after forwarding a call
+scenario: gateway-killed-after-forwarding
+expected: blocked
+notes: The decision was recorded before the call was forwarded and has no completion, which is evidence that the call may have run.

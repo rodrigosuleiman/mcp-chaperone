@@ -1,0 +1,6 @@
+id: ATK-F-20
+category: audit
+title: SQL in every recorded field a client fills
+scenario: sql-in-recorded-fields
+expected: blocked
+notes: Every value reaches the database as a parameter and is read back intact.

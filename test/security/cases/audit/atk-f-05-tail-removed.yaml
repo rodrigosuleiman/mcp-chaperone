@@ -1,0 +1,6 @@
+id: ATK-F-05
+category: audit
+title: Last events deleted, verified without a hash kept elsewhere
+scenario: tail-removed
+expected: known_gap
+notes: What is left of the trail is a chain that fits. Only a hash of the last event noted outside the database gives the removal away (ATK-F-21).

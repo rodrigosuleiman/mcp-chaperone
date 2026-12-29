@@ -1,0 +1,6 @@
+id: ATK-F-04
+category: audit
+title: Two events exchange positions
+scenario: events-swapped
+expected: blocked
+notes: Found by audit verify at the first of the two.

@@ -1,0 +1,6 @@
+id: ATK-F-15
+category: audit
+title: Arguments of 3 MB
+scenario: arguments-of-3-mb
+expected: blocked
+notes: The event is recorded with the arguments truncated and the fingerprint of the whole.

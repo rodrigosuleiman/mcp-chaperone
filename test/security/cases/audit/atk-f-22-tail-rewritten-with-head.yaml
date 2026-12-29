@@ -1,0 +1,6 @@
+id: ATK-F-22
+category: audit
+title: Event changed and every later hash computed again, verified against the hash noted before
+scenario: tail-rewritten-with-head
+expected: blocked
+notes: Found by audit verify --expect-head.
