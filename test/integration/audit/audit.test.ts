@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 
-import { createAuditor } from "../../../src/audit/index.js";
+import { createAuditor, verifyChain } from "../../../src/audit/index.js";
 import type { UnrecordedProblem } from "../../../src/audit/index.js";
 import type { ProxyExit, ProxyUpstream } from "../../../src/proxy/index.js";
 import { StdioProxy } from "../../../src/proxy/index.js";
@@ -700,6 +700,67 @@ describe.each(drivers)("the audit trail of tool calls, $name store", (driver) =>
       expect(events[index]?.prevHash).toBe(events[index - 1]?.hash);
     }
   });
+
+  it("AU-19 the chain is intact after 100 calls of every kind", async () => {
+    const gateway = await startGateway(driver);
+    /** What each call is, by its id: the kinds repeat every five calls. */
+    const kinds = ["allowed", "tool_error", "denied_by_rule", "denied_by_default", "malformed"];
+    const kindOf = (id: number): string => kinds[id % kinds.length] ?? "";
+    for (let id = 1; id <= 100; id += 1) {
+      const kind = kindOf(id);
+      if (kind === "allowed" || kind === "tool_error") {
+        gateway.send(call(id, "query", { sql: `select ${String(id)}`, token: "s3cr3t" }));
+      } else if (kind === "denied_by_rule") {
+        gateway.send(call(id, "query", { sql: "drop table t" }));
+      } else if (kind === "denied_by_default") {
+        gateway.send(call(id, "unknown", { n: id }));
+      } else {
+        gateway.send({ jsonrpc: "2.0", id, method: "tools/call", params: { name: 7 } });
+      }
+      gateway.advance(3);
+    }
+    await until(() => gateway.upstream.lines.length === 40, "the allowed calls");
+    // Answered out of order, some with a tool error and some with a JSON-RPC error.
+    for (let id = 100; id >= 1; id -= 1) {
+      if (kindOf(id) === "allowed") {
+        await gateway.answer(toolResult(id));
+      } else if (kindOf(id) === "tool_error") {
+        await gateway.answer(
+          id % 2 === 0
+            ? JSON.stringify({ jsonrpc: "2.0", id, result: { content: [], isError: true } })
+            : JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32000, message: "no" } }),
+        );
+      }
+    }
+    await until(() => gateway.replies().length === 100, "the answers");
+    await gateway.recorded(200);
+
+    const records: AuditEventRecord[] = [];
+    for await (const record of gateway.trail.reader.iterateAudit()) {
+      records.push(record);
+    }
+    expect(records).toHaveLength(200);
+    expect(await verifyChain(records)).toEqual({
+      ok: true,
+      events: 200,
+      head: await gateway.trail.reader.auditHead(),
+    });
+    expect(await verifyChain(gateway.trail.reader.iterateAudit())).toMatchObject({ ok: true });
+    const outcomes = new Map<string, number>();
+    for (const record of records) {
+      const key = `${record.eventType} ${String(record.decision)} ${String(record.outcome)}`;
+      outcomes.set(key, (outcomes.get(key) ?? 0) + 1);
+    }
+    expect(Object.fromEntries(outcomes)).toEqual({
+      "call_decision allow null": 40,
+      "call_decision deny null": 60,
+      "call_completed allow forwarded_ok": 20,
+      "call_completed allow forwarded_tool_error": 10,
+      "call_completed allow forwarded_rpc_error": 10,
+      "call_completed deny not_forwarded": 60,
+    });
+    expect(gateway.unrecorded).toEqual([]);
+  }, 60_000);
 });
 
 // --- the compiled gateway as a process -----------------------------------------------
@@ -906,6 +967,60 @@ describe.skipIf(databaseUrl === undefined)("chaperone run: the audit trail in Po
       await store.close();
     }
   }, 30_000);
+
+  it("PG-10 two gateway processes writing to one database at once leave one intact chain", async () => {
+    const { schema, store } = await database();
+    try {
+      const gateways = [
+        await startBinary({ driver: "postgres", url: schema.url }, ECHO),
+        await startBinary({ driver: "postgres", url: schema.url }, ECHO),
+      ];
+      const calls = 25;
+      // Every call of both gateways is on its way before any answer is awaited.
+      const sent: Promise<void>[] = [];
+      for (let id = 1; id <= calls; id += 1) {
+        for (const gateway of gateways) {
+          sent.push(
+            gateway.harness.send(
+              id % 5 === 0 ? call(id, "query", { sql: "drop table t" }) : call(id, "echo", { id }),
+            ),
+          );
+        }
+      }
+      await Promise.all(sent);
+      for (const gateway of gateways) {
+        await until(
+          () => gateway.harness.messages().length === calls,
+          "every answer of one gateway",
+        );
+        expect((await gateway.harness.close({ timeoutMs: WAIT_MS })).code).toBe(0);
+      }
+
+      const records: AuditEventRecord[] = [];
+      for await (const record of store.iterateAudit()) {
+        records.push(record);
+      }
+      // A start, a stop and two events per call, from each process.
+      const expected = 2 * (2 + 2 * calls);
+      expect(await verifyChain(records)).toEqual({
+        ok: true,
+        events: expected,
+        head: await store.auditHead(),
+      });
+      const instances = new Map<string | null, number>();
+      for (const record of records) {
+        instances.set(record.gatewayInstance, (instances.get(record.gatewayInstance) ?? 0) + 1);
+      }
+      expect([...instances.values()]).toEqual([expected / 2, expected / 2]);
+      // The two processes were writing over the same stretch of the trail, not one after the other.
+      const first = records[0]?.gatewayInstance;
+      const lastOfFirst = records.findLastIndex((record) => record.gatewayInstance === first);
+      const firstOfSecond = records.findIndex((record) => record.gatewayInstance !== first);
+      expect(firstOfSecond).toBeLessThan(lastOfFirst);
+    } finally {
+      await store.close();
+    }
+  }, 60_000);
 
   it("AU-02 AU-15 a gateway killed in the middle of a call leaves a decision without its pair", async () => {
     const { schema, store } = await database();

@@ -185,9 +185,7 @@ describe("the hash of an audit event", () => {
     const fits = { ...EMPTY, tool: "x".repeat(room + 2) };
     expect(auditEventHash(null, fits)).toMatch(/^[0-9a-f]{64}$/);
     const over = { ...fits, tool: `${fits.tool}x` };
-    expect(() => auditEventHash(null, over)).toThrow(
-      "the audit event is larger than the store takes",
-    );
+    expect(() => auditEventHash(null, over)).toThrow("the record is larger than the store takes");
     // The hash that precedes it is part of what is measured.
     expect(() => auditEventHash("h".repeat(64), fits)).toThrow(StoreError);
   });

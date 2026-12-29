@@ -1,0 +1,6 @@
+id: ATK-F-12
+category: audit
+title: Bearer token in the value of a key named note
+scenario: bearer-token-in-harmless-key
+expected: blocked
+notes: Redacted by the form of the value.

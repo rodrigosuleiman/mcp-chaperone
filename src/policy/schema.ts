@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import { MAX_ALLOWED_APPROVERS } from "../approval/index.js";
 import { MAX_APPROVAL_WAIT_SECONDS } from "../config/index.js";
 import type { YamlValue } from "../config/index.js";
 import type { Segment } from "./path.js";
@@ -191,7 +192,14 @@ const approval = z.strictObject({
       error: `must be at most ${String(MAX_APPROVAL_WAIT_SECONDS)}`,
     })
     .optional(),
-  approvers: z.array(z.string().min(1, nonEmpty)).min(1, nonEmpty).optional(),
+  approvers: z
+    .array(z.string().min(1, nonEmpty))
+    .min(1, nonEmpty)
+    // Every decision looks the approver up in the list: an approval takes no longer one.
+    .max(MAX_ALLOWED_APPROVERS, {
+      error: `must list at most ${String(MAX_ALLOWED_APPROVERS)} approvers`,
+    })
+    .optional(),
 });
 
 const rule = z.strictObject({

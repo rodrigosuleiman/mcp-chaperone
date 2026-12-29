@@ -1,0 +1,6 @@
+id: ATK-F-08
+category: audit
+title: Line breaks and a made-up event in arguments, to break a JSON-lines export apart
+scenario: forged-lines-in-export
+expected: blocked
+notes: One valid line per event, because line breaks inside values are escapes.

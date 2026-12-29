@@ -97,23 +97,23 @@ describe.skipIf(DATABASE === undefined)("compiled binary with a database", () =>
     expect(runBin(["db", "status"], schema.url)).toEqual({
       status: 1,
       stdout:
-        "schema version: 0\nexpected version: 1\n" +
-        "status: 1 migration(s) pending. Run 'chaperone db migrate' to bring it up to date.\n",
+        "schema version: 0\nexpected version: 2\n" +
+        "status: 2 migration(s) pending. Run 'chaperone db migrate' to bring it up to date.\n",
       stderr: "",
     });
     expect(runBin(["db", "migrate"], schema.url)).toEqual({
       status: 0,
-      stdout: "chaperone: the database schema went from version 0 to version 1.\n",
+      stdout: "chaperone: the database schema went from version 0 to version 2.\n",
       stderr: "",
     });
     expect(runBin(["db", "status"], schema.url)).toEqual({
       status: 0,
-      stdout: "schema version: 1\nexpected version: 1\nstatus: up to date\n",
+      stdout: "schema version: 2\nexpected version: 2\nstatus: up to date\n",
       stderr: "",
     });
     expect(runBin(["db", "migrate"], schema.url)).toEqual({
       status: 0,
-      stdout: "chaperone: the database schema is at version 1: nothing to apply.\n",
+      stdout: "chaperone: the database schema is at version 2: nothing to apply.\n",
       stderr: "",
     });
   });
@@ -144,7 +144,7 @@ describe.skipIf(DATABASE === undefined)("compiled binary with a database", () =>
         level: "error",
         component: "run",
         schema: 0,
-        expected: 1,
+        expected: 2,
         msg: "the database schema is older than this version of chaperone needs: run 'chaperone db migrate'",
       },
     ]);
@@ -170,13 +170,13 @@ describe.skipIf(DATABASE === undefined)("compiled binary with a database", () =>
   it("CL-12 run exits 78 on a schema that is ahead of it", async () => {
     expect(runBin(["db", "migrate"], schema.url).status).toBe(0);
     await schema.admin.query(
-      "INSERT INTO schema_migrations (version, name, applied_at) VALUES (2, 'from_the_future', now())",
+      "INSERT INTO schema_migrations (version, name, applied_at) VALUES (3, 'from_the_future', now())",
     );
 
     const outcome = runBin(["run"], schema.url);
     expect(outcome.status).toBe(78);
     expect(logs(outcome.stderr)).toMatchObject([
-      { schema: 2, expected: 1, msg: expect.stringContaining("upgrade chaperone") as unknown },
+      { schema: 3, expected: 2, msg: expect.stringContaining("upgrade chaperone") as unknown },
     ]);
     expect(runBin(["db", "status"], schema.url)).toMatchObject({
       status: 1,

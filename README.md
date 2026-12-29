@@ -11,11 +11,12 @@ actions, and a tamper-evident audit trail. Sits between any MCP client and serve
 > the stdio gateway (`chaperone run`), which applies the policy file to every `tools/call`
 > request, forwards only what the policy allows, [records every decision](#the-audit-trail)
 > before anything is forwarded, leaves the tools the policy denies outright out of `tools/list`
-> and picks up changes to the policy file while it runs, and the commands that check a policy
-> and say what it decides about a call (`chaperone policy lint`, `chaperone policy test`).
-> **Approvals are not implemented yet: a call that requires approval is denied. The audit
-> trail is written, but the commands that read and verify it are not there yet.** The gateway
-> is being built in small, reviewed pull requests.
+> and picks up changes to the policy file while it runs, the commands that check a policy
+> and say what it decides about a call (`chaperone policy lint`, `chaperone policy test`), and
+> the commands that [read, export and verify the audit trail](#reading-and-verifying-the-trail)
+> (`chaperone audit`). **Approvals are not implemented yet: a call that requires approval is
+> denied.** The people who will decide them can already be [registered](#approvers)
+> (`chaperone approver`). The gateway is being built in small, reviewed pull requests.
 
 ## What it will do
 
@@ -132,7 +133,7 @@ chaperone db migrate   # applies what is missing, each migration in a transactio
 - An audit event is at most 1 MiB of JSON; a larger one is refused, never cut.
 
 With `store.driver: memory` there is no database: nothing survives the process, only the
-10,000 most recent audit events are kept, and the `db` commands exit with 78. Every audit
+10,000 most recent audit events are kept, and the `db`, `audit` and `approver` commands exit with 78. Every audit
 event is written to stderr as one JSON line instead, whatever `logging.level` says. It is for
 tests and for trying the gateway, not for running it.
 
@@ -204,9 +205,114 @@ audit:
 - An event is at most 1 MiB. With `audit.max_arg_bytes` raised near that, or a tool name of
   that size allowed, events stop fitting, and a call whose event does not fit is treated like
   any other that cannot be recorded.
-- `audit.hash_chain: false` has no effect: events are always chained. The commands that
-  read, export and verify the trail, and the trigger that makes the table insert-only, are
-  not part of this version yet.
+- **The table is insert-only.** A trigger refuses every `UPDATE`, `DELETE` and `TRUNCATE` on
+  `audit_events`, whether or not the statement matches a row. It stops mistakes and anything
+  done through an ordinary role. It does not stop the owner of the table or a database
+  superuser, who can disable it.
+- **The chain is what makes a change visible**
+  ([ADR-0004](docs/adr/0004-write-ahead-audit-with-hash-chain.md)). Each event's `hash` is
+  the SHA-256 of the previous event's hash and of the event itself, and appends from every
+  gateway process are serialized, so the trail is one chain. Reading it in order finds the
+  first event that was changed, removed from the middle or the beginning, inserted or moved.
+  It does **not** find events removed from the end, or a trail rewritten from some event on
+  with every later hash computed again: both leave a chain that fits, and only a hash of the
+  trail's last event noted outside the database gives them away. An event's position (`seq`)
+  is not part of its hash, and positions may skip numbers.
+- `audit.hash_chain: false` has no effect: events are always chained.
+
+### Reading and verifying the trail
+
+```sh
+chaperone audit tail -n 20            # the last 20 events, oldest first, one line each
+chaperone audit tail --follow --json  # every new event as it is recorded, one JSON object per line
+chaperone audit export --format jsonl --since 2026-12-01 --out december.jsonl
+chaperone audit export --format csv   # with a header; to stdout without --out
+chaperone audit head                  # position and hash of the last event
+chaperone audit verify --expect-head <hash>
+```
+
+The four commands read the database named by `store.url`, change nothing in it, and need the
+schema this version works with: on any other they exit with 78 and say to run
+`chaperone db migrate`. On a database they cannot reach they exit with 1.
+
+- **`audit tail`** prints the most recent events (10 without `-n`, at most 10,000): position,
+  time, type, then the fields that have a value. Tool names, client names and the like are
+  chosen by a client or a model, so a value that is not plain letters, digits and `_ . : / @ -`
+  is printed in double quotes with JSON escapes, control characters and direction marks
+  included, and cut after 64 characters: a recorded value cannot forge a field, a line or a
+  terminal command. `--json` prints each event whole. `--follow` keeps running, looks for new
+  events once a second, and exits with 0 on `SIGINT`, `SIGTERM` or `SIGHUP`.
+- **`audit export`** writes every event in the order they were recorded. `--since` keeps the
+  events recorded at or after a time and `--until` those before it; a time is a date
+  (`2026-12-01`, midnight UTC) or a date and time with its zone (`2026-12-01T08:30:00-03:00`).
+  The filter goes by the time each gateway gave its events, which need not grow with their
+  position. `--out` creates the file, readable by its owner only, and never replaces one that
+  exists; if the export cannot be completed, the file is removed and the exit code is 1.
+  - `jsonl`: one JSON object per line, with the column names of the table, `seq` first and
+    `prev_hash` and `hash` last. A line break, a control character or a Unicode line separator
+    inside a value is written as an escape, so one line is always one event.
+  - `csv`: a header and one row per event, quoted as RFC 4180 describes, with lines ending in
+    a line feed. The arguments and the detail are JSON text in one cell. **A cell that begins
+    with `=`, `+`, `-`, `@`, a tab or a carriage return gets an apostrophe in front**, so that
+    a spreadsheet does not run what a model put in an argument as a formula. A column without
+    a value is an empty cell; an empty string is `""`. Other control characters are written as
+    they were recorded: open a CSV export in a spreadsheet, not on a terminal.
+- **`audit verify`** reads the whole trail and checks the chain. Exit code 0 when every event
+  fits; 1 when one does not, with the position of the first such event and what is wrong with
+  it (`hash_mismatch`: the event was changed; `broken_link`: an event was removed, inserted or
+  moved just before it; `out_of_order`; `head_mismatch`), and never anything of an event's
+  content; and 1 when the trail could not be read to its end, which is reported as "NOT
+  verified", never as intact.
+- **`audit head`** prints the `seq` and the `hash` of the last event. Events removed from the
+  end of the trail leave a chain that fits, so `audit verify` alone cannot see them: note the
+  hash somewhere outside the database (a ticket, another system's log) and give it to
+  `audit verify --expect-head` later. The trail must then **end** at that hash, so verify
+  against the head noted last: events recorded after it was noted are a `head_mismatch` too.
+
+## Approvers
+
+An approver is a person who may decide the calls a policy holds back for approval. Nothing asks
+for a decision yet (approvals are not implemented), and the registry is ready for when it does.
+
+```sh
+chaperone approver add maria      # registers her and prints her token, once
+chaperone approver list           # name, active or disabled, and since when; one line each
+chaperone approver disable maria  # her token is the token of nobody from then on
+```
+
+```text
+approver: maria
+token: 3q2-7wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+This token is shown this once and cannot be shown again: only its SHA-256 hash is kept.
+Hand it to the approver over a channel you trust. Whoever holds it decides as this approver.
+```
+
+- **The token is 32 random bytes** from the operating system, printed as 43 characters. The
+  database is given its SHA-256 and nothing else, so the token cannot be read back from the
+  database, from a backup or by any command: a lost token is replaced by disabling the
+  approver and registering another.
+- **The token is the approver.** There is no password and no second factor next to it. It is
+  printed on stdout: mind the terminal's scrollback and anything that records the session.
+- **A token nobody could read is taken back.** If the output cannot be written
+  (a pipe whose reader has gone away, say), the approver is disabled again and the command
+  exits with 1, because nobody is known to hold that token. The name is spent all the same.
+- **A name is 1 to 64 characters from `a-z`, `0-9` and `-`**, and it is what a policy lists
+  under `approval.approvers`. It cannot begin with a hyphen on the command line, which would
+  read it as an option. A name that is taken is refused with exit code 1, and a name is never
+  given to a second token, not even after its approver was disabled: what the audit trail
+  says `maria` decided was always decided with the same token.
+- **Disabling is for good.** An approver is never removed and never enabled again. Disabling
+  one that is already disabled changes nothing and exits with 0; a name nobody has exits
+  with 1.
+- **`approver list` never prints a token hash**: it is of no use to a person, and it is what a
+  guess at a token would be checked against.
+- At most 1,000 approvers are kept, disabled ones included.
+- Like the `audit` commands, these exit with 78 on a schema that is not the one this version
+  works with and with the memory store, with 1 when the database cannot be used, and never
+  print the connection URL.
+- Registering and disabling approvers is not recorded in the audit trail. Whoever can run
+  these commands with the database's credentials can make an approver; keep the credentials
+  with the people who may.
 
 ## What happens to a tool call
 
@@ -655,7 +761,7 @@ push and pull request and fails on any case that does not have the result it exp
 
 Current numbers:
 
-149 cases, 149 with the expected result. Block rate: 126 of 126 (100.0%). False positive rate: 0 of 17 (0.0%). Known gaps: 6.
+171 cases, 171 with the expected result. Block rate: 144 of 144 (100.0%). False positive rate: 0 of 17 (0.0%). Known gaps: 10.
 
 Results of this project's own test suite against its own reference policies. Not an independent
 audit.
@@ -678,6 +784,14 @@ What the suite covers so far:
   inside batches, tool names that are almost an allowed one, repeated `method`, `params` and
   `name` keys, keys that read like those without being them, lines that are not one message, request ids used twice, and a server that
   answers calls it never received or sends tool calls of its own.
+- **Audit trail** (22 cases): events changed, removed, inserted or exchanged in the database
+  with the insert-only trigger disabled, and the trail shortened or rewritten with its hashes
+  computed again, with and without a hash kept elsewhere; changes attempted through the
+  gateway's own kind of connection; arguments built to forge lines of a JSON-lines export or
+  formulas in a CSV export; secrets under nested keys, in lists and inside text; 3 MB of
+  arguments; a database taken down so that calls would leave no record; a gateway killed right
+  after it forwarded a call; a client that names itself after someone else; a tool name of 256
+  characters of junk; and SQL in every recorded field.
 - **Reflection** (3 cases): instructions for the model in the arguments and in the tool name
   of a denied call never come back in the answer.
 - **Resources** (4 cases): input without end, oversized lines, a client that stops reading.
@@ -690,12 +804,17 @@ everything else denied), `filesystem-sandbox-nfkc.yaml` (the same for a server t
 Unicode in paths) and `argument-shapes.yaml` (conditions on a number and on the elements of a
 list). They match patterns and are examples, not guarantees.
 
-The six known gaps, and the harmless calls the reference policies deny on purpose, are in
+The ten known gaps, and the harmless calls the reference policies deny on purpose, are in
 [docs/limitations.md](docs/limitations.md): an argument given twice under names that differ
 only in case, a `SELECT` that calls a function the policy has never heard of, three statements
-that a server other than a default PostgreSQL reads differently, and a symbolic link that
-leaves the allowed directory. Cases for approvals and the audit trail arrive with the features
-they attack.
+that a server other than a default PostgreSQL reads differently, a symbolic link that leaves
+the allowed directory, the end of the audit trail removed or rewritten when no hash of it was
+kept outside the database, and a secret that no redaction pattern knows (cut in two, or
+encoded). Cases for approvals arrive with the feature they attack.
+
+The audit cases run against a real PostgreSQL: `npm run test:security` needs
+`CHAPERONE_TEST_DATABASE_URL`, like the integration tests, and a case that cannot reach a
+database counts as failed, never as skipped.
 
 ## Development
 
@@ -715,12 +834,13 @@ npm run check   # lint, typecheck, every test layer and the coverage gates
 | `npm run test:integration` | integration tests against the compiled binary and, when `CHAPERONE_TEST_DATABASE_URL` names one, a real PostgreSQL |
 | `npm run db:up`, `db:down` | starts and removes a PostgreSQL for development with Docker Compose                                                |
 | `npm run test:e2e`         | end-to-end tests with the official MCP SDKs                                                                        |
-| `npm run test:security`    | attack suite; writes `docs/security-report.md`                                                                     |
+| `npm run test:security`    | attack suite, against the PostgreSQL that `CHAPERONE_TEST_DATABASE_URL` names; writes `docs/security-report.md`    |
 | `npm run test:coverage`    | unit, property and integration tests with coverage gates                                                           |
 | `npm run check`            | everything above except the attack suite; must be green                                                            |
 
 Continuous integration runs the same steps on Linux and macOS with Node.js 24 and 26, against
-a PostgreSQL started for the job, and the attack suite in a workflow of its own.
+a PostgreSQL started for the job, and the attack suite in a workflow of its own, with a
+PostgreSQL of its own.
 
 Protocol facts the gateway relies on are recorded, with links to the specification, in
 [docs/protocol-notes.md](docs/protocol-notes.md).

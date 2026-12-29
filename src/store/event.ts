@@ -17,11 +17,12 @@ import type {
   AuditDecision,
   AuditEventFields,
   AuditEventInput,
+  AuditEventRecord,
   AuditFilter,
   JsonValue,
 } from "./types.js";
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const APPROVER_NAME = /^[a-z0-9-]{1,64}$/;
 /** Printable ASCII without spaces: what a digest in hex or base64 is made of. */
 const TOKEN_HASH = /^[\x21-\x7e]{1,256}$/;
@@ -43,7 +44,7 @@ type TextField =
 type UuidField = "gatewayInstance" | "callId" | "approvalId";
 type IntegerField = "durationMs" | "resultBytes";
 
-function invalid(field: string): StoreError {
+export function invalid(field: string): StoreError {
   return new StoreError("invalid_input", { field });
 }
 
@@ -51,7 +52,7 @@ function invalid(field: string): StoreError {
 const EARLIEST = new Date("0001-01-01T00:00:00.000Z").getTime();
 const LATEST = new Date("9999-12-31T23:59:59.999Z").getTime();
 
-function isValidDate(value: unknown): value is Date {
+export function isValidDate(value: unknown): value is Date {
   if (!(value instanceof Date)) {
     return false;
   }
@@ -144,7 +145,7 @@ export function jsonDepth(text: string): number {
  * Whatever is recorded is read back from this text, so the caller's value is
  * never kept and is never recorded in any other spelling.
  */
-function jsonText(value: unknown, field: string): string | null {
+export function jsonText(value: unknown, field: string): string | null {
   if (value === undefined || value === null) {
     return null;
   }
@@ -262,6 +263,20 @@ export function auditEventColumns(event: AuditEventInput): Record<string, JsonVa
     result_bytes: event.resultBytes ?? null,
     trace_id: event.traceId ?? null,
     detail: event.detail ?? null,
+  };
+}
+
+/**
+ * A recorded event as it is written wherever the trail leaves the store as
+ * JSON: its position first, then the event under the column names of the
+ * audit table, then the previous hash and its own.
+ */
+export function auditRecordColumns(record: AuditEventRecord): Record<string, JsonValue> {
+  return {
+    seq: record.seq,
+    ...auditEventColumns(record),
+    prev_hash: record.prevHash,
+    hash: record.hash,
   };
 }
 

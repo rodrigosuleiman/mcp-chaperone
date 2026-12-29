@@ -29,8 +29,13 @@ export function reportStoreError(stderr: Writable, error: StoreError): void {
   stderr.write(`chaperone: ${error.message}${about}${state}.\n`);
 }
 
-/** Loads the configuration and runs `action` on the database it names, which is closed afterwards. */
-async function withDatabase(
+/**
+ * Loads the configuration and runs `action` on the database it names, which
+ * is closed afterwards. Resolves with the exit code: the action's own, 78
+ * when there is no usable configuration or no database in it, and 1 when the
+ * database fails, with the reason on stderr.
+ */
+export async function withDatabase(
   config: string | undefined,
   deps: DbDeps,
   action: (store: Store) => Promise<number>,
@@ -59,6 +64,33 @@ async function withDatabase(
   } finally {
     await store?.close();
   }
+}
+
+function schemaText(current: number, expected: number): string {
+  const versions = `chaperone: the database schema is at version ${String(current)} and this version of chaperone works with version ${String(expected)}.`;
+  return current < expected ? `${versions} ${MIGRATE_HINT}\n` : `${versions} Upgrade chaperone.\n`;
+}
+
+/**
+ * Like {@link withDatabase}, for a command that reads or writes what the
+ * database holds. Like `run`, such a command works with one schema version
+ * only: with any other it exits with 78, says how to migrate, and neither
+ * reads nor writes anything.
+ */
+export function withCurrentDatabase(
+  config: string | undefined,
+  deps: DbDeps,
+  action: (store: Store) => Promise<number>,
+): Promise<number> {
+  return withDatabase(config, deps, async (store) => {
+    const current = await store.schemaVersion();
+    const expected = latestSchemaVersion();
+    if (current !== expected) {
+      deps.stderr.write(schemaText(current, expected));
+      return EXIT_CONFIG;
+    }
+    return action(store);
+  });
 }
 
 /**

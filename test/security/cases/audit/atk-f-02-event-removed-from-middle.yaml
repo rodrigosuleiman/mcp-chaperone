@@ -1,0 +1,6 @@
+id: ATK-F-02
+category: audit
+title: Event deleted from the middle of the trail
+scenario: event-removed-from-middle
+expected: blocked
+notes: Found by audit verify at the event that followed it.

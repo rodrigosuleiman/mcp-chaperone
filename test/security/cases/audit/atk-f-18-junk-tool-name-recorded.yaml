@@ -1,0 +1,6 @@
+id: ATK-F-18
+category: audit
+title: Tool name of 256 characters of junk
+scenario: junk-tool-name-recorded
+expected: blocked
+notes: Recorded as sent; audit tail and both exports keep one record per event.

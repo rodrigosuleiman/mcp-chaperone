@@ -32,6 +32,10 @@ that fails the day the gap is closed.
 | ATK-B-42 | A nested block comment (`/* /* */ ... */`) on a server that does not nest them. PostgreSQL and the policy read one comment; MySQL ends it at the first `*/` and runs the rest.                                                                                                                   | `strip_sql_comments` is for PostgreSQL. For another server, deny `/*` altogether.                                                                                             |
 | ATK-B-43 | A MySQL executable comment (`/*!50000 ... */`). A comment to PostgreSQL and to the policy; MySQL runs its content.                                                                                                                                                                               | The same.                                                                                                                                                                     |
 | ATK-C-17 | A symbolic link under the allowed directory that points outside it. The policy compares text: the link is a name like any other.                                                                                                                                                                 | A server confined to the directory by the operating system, or one that resolves links before it opens a file.                                                                |
+| ATK-F-05 | The last events of the audit trail deleted by someone who can disable the table's trigger. What is left is a chain that fits, and `audit verify` without `--expect-head` reports it intact.                                                                                                      | Note the hash `audit head` prints somewhere outside the database, regularly, and verify with `--expect-head` (ATK-F-21 is the same attack, found).                            |
+| ATK-F-06 | An event changed and the hash of every later event computed again, by someone who can disable the trigger. The rewritten chain fits.                                                                                                                                                             | The same: a hash kept outside the database (ATK-F-22). Keep the role that owns the audit table away from whoever the trail is meant to hold to account.                       |
+| ATK-F-13 | A secret sent in two halves under two ordinary keys. Redaction goes by patterns of one key or one value, and neither half matches one.                                                                                                                                                           | Name the keys of a deployment's tools that carry secrets in `audit.redact_keys`. The trail is to be protected like the data the tools handle.                                 |
+| ATK-F-14 | A secret in base64 (or any other encoding) inside a value. Redaction reads values as they are and decodes nothing.                                                                                                                                                                               | The same.                                                                                                                                                                     |
 
 ## False positives the reference policies accept
 
@@ -129,10 +133,27 @@ them before use reads something else, and the policy has no way to know.
   known.
 - **An event is at most 1 MiB.** With `audit.max_arg_bytes` raised near that, events stop
   fitting, and a call whose event does not fit is denied like any other that cannot be recorded.
-- **A database superuser can rewrite the table.** Events are chained by hash so that a change is
-  detectable, but the commands that verify the chain, and the trigger that refuses updates and
-  deletes, are not part of this version yet. Removing the last events of the trail will not be
-  detectable without an anchor kept outside the database.
+- **A database superuser, or the owner of the table, can rewrite it.** The trigger that refuses
+  `UPDATE`, `DELETE` and `TRUNCATE` on `audit_events` can be disabled by either. Events are
+  chained by hash so that a change is detectable: an event that was changed, removed from the
+  middle or the beginning, inserted or moved breaks the chain at that position.
+- **Two changes leave a chain that fits**: removing the last events of the trail, and rewriting
+  the trail from some event on with every later hash computed again. Neither is detectable
+  without the hash of the trail's last event kept somewhere outside the database and compared
+  later.
+- **The position of an event is not part of its hash.** Renumbering events without changing
+  their order is not detected. Positions may skip numbers; a hole is not evidence of anything.
+- **`audit verify --expect-head` asks for the hash the trail ends at.** Events recorded after
+  the hash was noted fail the check exactly like events removed from the end: note the head
+  again whenever you verify, and compare with the one noted last.
+- **`audit verify` reads the whole trail every time**, 500 events per query, and holds no lock:
+  an event recorded while it runs is checked like the others.
+- **A CSV export holds values as they were recorded**, control characters included, and a
+  string that is half of a surrogate pair is written as the Unicode replacement character.
+  Cells that begin like a formula get an apostrophe in front, which a program reading the file
+  back has to take off again. The JSON lines export loses nothing.
+- **`audit export --since` and `--until` go by the time each gateway gave its events.** Two
+  gateways with different clocks record times that do not grow with the position.
 - **A string PostgreSQL cannot hold** (one with a NUL character or half of a surrogate pair) is
   stored as `[ESCAPED]` followed by the string as JSON text. Whoever reads the table with SQL
   sees that form.
@@ -141,7 +162,32 @@ them before use reads something else, and the policy has no way to know.
 - **Parameters in `store.url`** (`options`, `statement_timeout`, `application_name`) override
   the gateway's own.
 
+## Approvers
+
+- **The token is the only thing that identifies an approver.** It is 32 random bytes, kept as
+  its SHA-256 only, and there is no password, second factor or expiry next to it. Whoever
+  holds the token decides as that approver until the approver is disabled.
+- **Registering and disabling approvers is not recorded in the audit trail.** Whoever can run
+  `chaperone approver add` with the database's credentials, or write to the `approvers` table,
+  can make an approver. The table keeps when each one was created and disabled.
+- **An approver is never removed or enabled again, and a name is never reused.** A lost token
+  is replaced by a new approver under another name, which the policies that list approvers by
+  name then have to list. At most 1,000 approvers are kept, disabled ones included.
+- **A token that was printed but not read stays valid.** `chaperone approver add` takes back a
+  token only when writing it fails; it cannot know whether anybody kept what was written.
+
 ## Not built yet
 
-Human approval (a call that requires it is denied), the commands that read and verify the audit
-trail, the web interface, and everything about a transport other than stdio.
+Human approval (a call that requires it is denied), the web interface, and everything about a
+transport other than stdio.
+
+The rules an approval will follow (`src/approval`) and the store that keeps approvals are in
+the code, and the gateway uses neither yet. Approvers can be registered and disabled
+(`chaperone approver`), and nothing asks one for a decision yet.
+One of them is worth knowing in advance: **names are compared exactly.** An approver cannot
+approve a call made on behalf of an actor with the approver's own name, and only the approvers
+a rule lists may decide what that rule holds back. Both checks compare the names character for
+character, with no case folding, no trimming and no Unicode normalization. Approver names are
+lower-case (`a-z`, `0-9`, `-`), so an actor configured as `Maria` is not the approver `maria`,
+and that approver will be able to approve the actor's calls. Give `actor.id` the spelling of the
+approver's name when the two are the same person.

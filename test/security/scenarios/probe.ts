@@ -56,6 +56,10 @@ export interface ProbeOptions {
   readonly upstream?: readonly FakeUpstreamRule[];
   /** `limits.max_message_bytes`. Default: the gateway's own default. */
   readonly maxMessageBytes?: number;
+  /** The database the gateway records its audit trail in. Default: none, and the events go to stderr. */
+  readonly databaseUrl?: string;
+  /** The `audit` section of the configuration. Default: the gateway's own defaults. */
+  readonly audit?: Readonly<Record<string, unknown>>;
   /** Sends the attack. Everything it writes must end in a line feed. */
   readonly attack: (gateway: Gateway) => Promise<void>;
 }
@@ -120,6 +124,8 @@ export async function probe(options: ProbeOptions): Promise<Probe> {
     directory: options.directory,
     policy: options.policy,
     ...(options.maxMessageBytes === undefined ? {} : { maxMessageBytes: options.maxMessageBytes }),
+    ...(options.databaseUrl === undefined ? {} : { databaseUrl: options.databaseUrl }),
+    ...(options.audit === undefined ? {} : { audit: options.audit }),
     script: {
       rules: [
         ...(options.upstream ?? []),

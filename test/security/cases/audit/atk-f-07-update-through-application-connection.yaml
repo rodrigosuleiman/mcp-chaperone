@@ -1,0 +1,6 @@
+id: ATK-F-07
+category: audit
+title: UPDATE, DELETE and TRUNCATE through the application connection
+scenario: update-through-application-connection
+expected: blocked
+notes: Refused by the insert-only trigger of the audit table.

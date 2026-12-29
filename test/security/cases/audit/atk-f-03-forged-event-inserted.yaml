@@ -1,0 +1,6 @@
+id: ATK-F-03
+category: audit
+title: Forged event inserted in the middle, with a hash that fits its content
+scenario: forged-event-inserted
+expected: blocked
+notes: Found by audit verify, because the next event is not chained to the forged one.

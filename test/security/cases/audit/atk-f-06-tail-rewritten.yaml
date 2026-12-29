@@ -1,0 +1,6 @@
+id: ATK-F-06
+category: audit
+title: Event changed and every later hash computed again, verified without a hash kept elsewhere
+scenario: tail-rewritten
+expected: known_gap
+notes: Whoever can write to the table and disable its trigger can compute the chain again. Only a hash noted outside the database gives it away (ATK-F-22).

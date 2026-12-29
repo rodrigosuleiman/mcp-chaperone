@@ -3,6 +3,23 @@ import { randomUUID } from "node:crypto";
 import { Client, DatabaseError, Pool } from "pg";
 import type { ClientConfig, PoolClient } from "pg";
 
+import { grantExpiresAt, statusAt } from "../approval/index.js";
+
+import {
+  checkActor,
+  checkApprovalId,
+  checkInstance,
+  checkLookup,
+  checkMaxWaiters,
+  checkNow,
+  checkWait,
+  createWaiters,
+  decisionRefusal,
+  MAX_WAIT_MS,
+  prepareApproval,
+  prepareApprovalFilter,
+  prepareDecision,
+} from "./approval.js";
 import { escapeJsonText, escapeText, unescapeJsonText, unescapeText } from "./escape.js";
 import {
   auditEventHash,
@@ -16,13 +33,18 @@ import {
 import { MAX_APPROVERS } from "./memory.js";
 import { bundledMigrations, checkMigrations } from "./migrations.js";
 import type { Migration } from "./migrations.js";
-import { StoreError } from "./types.js";
+import { DEFAULT_MAX_APPROVAL_WAITERS, StoreError } from "./types.js";
 import type {
+  Approval,
+  ApprovalDecision,
+  ApprovalFilter,
   Approver,
   AuditEventFields,
   AuditEventInput,
   AuditEventRecord,
   AuditFilter,
+  DecideResult,
+  NewApproval,
   Store,
   StoreProblem,
 } from "./types.js";
@@ -33,7 +55,15 @@ export const DEFAULT_CONNECT_TIMEOUT_MS = 5000;
 export const DEFAULT_STATEMENT_TIMEOUT_MS = 10_000;
 export const DEFAULT_MIGRATION_TIMEOUT_MS = 60_000;
 /** Longest delay a timer takes, in milliseconds. */
-const MAX_TIMEOUT_MS = 2_147_483_647;
+const MAX_TIMEOUT_MS = MAX_WAIT_MS;
+/**
+ * How often the approvals something waits for are read again: the safety net
+ * under the notifications, which are lost while the connection that listens
+ * for them is down.
+ */
+export const DEFAULT_APPROVAL_POLL_INTERVAL_MS = 2000;
+/** The channel every change of an approval is announced on, with the id of the approval. */
+export const APPROVALS_CHANNEL = "chaperone_approvals";
 /**
  * How long after the server should have cancelled a statement the client
  * stops waiting for it: what bounds a query on a connection that went silent.
@@ -72,6 +102,16 @@ export interface PostgresStoreOptions {
    * Default: {@link DEFAULT_MAX_PENDING_OPERATIONS}.
    */
   readonly maxPendingOperations?: number;
+  /**
+   * How many calls of `waitForChange` may wait at once; one more is refused
+   * as `busy`. Default: {@link DEFAULT_MAX_APPROVAL_WAITERS}.
+   */
+  readonly maxWaiters?: number;
+  /**
+   * How often the approvals something waits for are read again.
+   * Default: {@link DEFAULT_APPROVAL_POLL_INTERVAL_MS}.
+   */
+  readonly approvalPollIntervalMs?: number;
   /** Replaces the migrations that ship with this version. For tests. */
   readonly migrations?: readonly Migration[];
   /** The time, for what the store itself dates. Default: the system clock. */
@@ -89,6 +129,7 @@ const TIMEOUT_STATES = new Set(["57014", "25P03"]);
 /** A map, not an object: the name of a constraint is never looked up among inherited properties. */
 const DUPLICATE_FIELDS: ReadonlyMap<string | undefined, string> = new Map([
   ["audit_events_id_key", "id"],
+  ["approvals_pkey", "id"],
   ["approvers_name_key", "name"],
   ["approvers_token_hash_key", "tokenHash"],
 ]);
@@ -269,6 +310,129 @@ function auditRecordOf(row: Row): AuditEventRecord {
   };
 }
 
+const APPROVAL_COLUMNS = `id::text AS id, ${utc("created_at")}, ${utc("expires_at")}, status, actor,
+  upstream, tool, fingerprint, args_redacted::text AS args_redacted, args_truncated, rule_id,
+  policy_hash, reason, allowed_approvers, decided_by, ${utc("decided_at")}, decision_note,
+  ${utc("grant_expires_at")}, ${utc("consumed_at")}, consumed_by_instance::text AS consumed_by_instance`;
+
+function approvalOf(row: Row): Approval {
+  const listed = row["allowed_approvers"];
+  if (
+    listed !== null &&
+    !(Array.isArray(listed) && listed.every((name) => typeof name === "string"))
+  ) {
+    throw corrupt();
+  }
+  const approval: Approval = {
+    id: textOf(row, "id"),
+    createdAt: timeOf(row, "created_at"),
+    expiresAt: timeOf(row, "expires_at"),
+    // Checked below: the state machine reads no status but its own.
+    status: textOf(row, "status") as Approval["status"],
+    actor: unescapeText(textOf(row, "actor")),
+    upstream: unescapeText(textOf(row, "upstream")),
+    tool: unescapeText(textOf(row, "tool")),
+    fingerprint: unescapeText(textOf(row, "fingerprint")),
+    argsRedacted: unescapeJsonText(textOf(row, "args_redacted")),
+    argsTruncated: optionalBooleanOf(row, "args_truncated") === true,
+    ruleId: unescapeText(textOf(row, "rule_id")),
+    policyHash: unescapeText(textOf(row, "policy_hash")),
+    reason: unescaped(row, "reason"),
+    allowedApprovers: listed === null ? null : listed.map(unescapeText),
+    decidedBy: unescaped(row, "decided_by"),
+    decidedAt: optionalTimeOf(row, "decided_at"),
+    decisionNote: unescaped(row, "decision_note"),
+    grantExpiresAt: optionalTimeOf(row, "grant_expires_at"),
+    consumedAt: optionalTimeOf(row, "consumed_at"),
+    consumedByInstance: optionalTextOf(row, "consumed_by_instance"),
+  };
+  // A row the state machine cannot read is not an approval: nothing is decided about it.
+  if (statusAt(approval, approval.createdAt) === null) {
+    throw corrupt();
+  }
+  return approval;
+}
+
+/** The first row as an approval, or `null` when there is none. */
+function firstApproval(found: readonly Row[]): Approval | null {
+  const [row] = found;
+  return row === undefined ? null : approvalOf(row);
+}
+
+const INSERT_APPROVAL = `INSERT INTO approvals (
+  id, created_at, expires_at, status, actor, upstream, tool, fingerprint, args_redacted,
+  args_truncated, rule_id, policy_hash, reason, allowed_approvers
+) VALUES (
+  $1::uuid, $2::timestamptz, $3::timestamptz, 'pending', $4, $5, $6, $7, $8::jsonb, $9::boolean,
+  $10, $11, $12, $13::text[]
+) RETURNING ${APPROVAL_COLUMNS}`;
+
+/*
+ * Every step in the life of an approval is one statement that names the
+ * status it starts from: it changes the row or it changes nothing, and of
+ * the statements that race for a row exactly one finds it as it expects.
+ * The same statement announces the change; the announcement is delivered
+ * when the change is committed. The conditions are those of the state
+ * machine in `src/approval/state.ts`: an approval is pending while
+ * `expires_at > now`, and a grant is usable while `grant_expires_at > now`.
+ */
+
+const FIND_GRANT = `SELECT ${APPROVAL_COLUMNS} FROM approvals
+  WHERE fingerprint = $1 AND actor = $2 AND status = 'approved'
+    AND grant_expires_at > $3::timestamptz
+  ORDER BY approvals.grant_expires_at, approvals.id LIMIT 1`;
+
+const FIND_PENDING = `SELECT ${APPROVAL_COLUMNS} FROM approvals
+  WHERE fingerprint = $1 AND actor = $2 AND status = 'pending' AND expires_at > $3::timestamptz
+  ORDER BY approvals.created_at, approvals.id LIMIT 1`;
+
+const COUNT_PENDING = `SELECT count(*)::text AS count FROM approvals
+  WHERE actor = $1 AND status = 'pending' AND expires_at > $2::timestamptz`;
+
+const CONSUME_GRANT = `WITH changed AS (
+    UPDATE approvals
+      SET status = 'consumed', consumed_at = $3::timestamptz, consumed_by_instance = $2::uuid
+      WHERE id = $1::uuid AND status = 'approved' AND grant_expires_at > $3::timestamptz
+      RETURNING id
+  ) SELECT pg_notify($4, id::text) FROM changed`;
+
+const DECIDE = `WITH changed AS (
+    UPDATE approvals
+      SET status = $2, decided_by = $3::text, decided_at = $4::timestamptz, decision_note = $5,
+          grant_expires_at = $6::timestamptz
+      WHERE id = $1::uuid AND status = 'pending' AND expires_at > $4::timestamptz
+        AND (allowed_approvers IS NULL OR $3::text = ANY (allowed_approvers))
+        AND NOT ($7::boolean AND actor = $3::text)
+      RETURNING *
+  ) SELECT ${APPROVAL_COLUMNS}, pg_notify($8, id::text) FROM changed`;
+
+const CANCEL = `WITH changed AS (
+    UPDATE approvals SET status = 'cancelled'
+      WHERE id = $1::uuid AND status = 'pending' AND expires_at > $2::timestamptz
+      RETURNING id
+  ) SELECT pg_notify($3, id::text) FROM changed`;
+
+const EXPIRE_DUE = `WITH changed AS (
+    UPDATE approvals SET status = 'expired'
+      WHERE (status = 'pending' AND expires_at <= $1::timestamptz)
+         OR (status = 'approved' AND grant_expires_at <= $1::timestamptz)
+      RETURNING id
+  ) SELECT count(pg_notify($2, id::text))::text AS count FROM changed`;
+
+const LIST_APPROVALS = `SELECT ${APPROVAL_COLUMNS} FROM approvals
+  WHERE ($1::text IS NULL OR actor = $1)
+    AND ($2::text IS NULL OR $2 = CASE
+          WHEN $3::timestamptz IS NULL THEN status
+          WHEN status = 'pending' AND expires_at <= $3 THEN 'expired'
+          WHEN status = 'approved' AND grant_expires_at <= $3 THEN 'expired'
+          ELSE status
+        END)
+  ORDER BY approvals.created_at DESC, approvals.id LIMIT $4::integer`;
+
+/** With `$2`, the approvals of the list whatever their status; without, those that are no longer pending. */
+const WAITED_FOR = `SELECT ${APPROVAL_COLUMNS} FROM approvals
+  WHERE id = ANY ($1::uuid[]) AND ($2::boolean OR status <> 'pending')`;
+
 function approverOf(row: Row): Approver {
   return {
     id: textOf(row, "id"),
@@ -397,6 +561,20 @@ export function createPostgresStore(options: PostgresStoreOptions): Store {
   if (!Number.isSafeInteger(maxPendingOperations) || maxPendingOperations < 1) {
     throw new StoreError("invalid_input", { field: "maxPendingOperations" });
   }
+  let poll: NodeJS.Timeout | undefined;
+  const waiters = createWaiters(
+    checkMaxWaiters(options.maxWaiters ?? DEFAULT_MAX_APPROVAL_WAITERS),
+    // Nobody waits any more: nothing is read again until somebody does.
+    () => {
+      clearInterval(poll);
+      poll = undefined;
+    },
+  );
+  const approvalPollIntervalMs = timeoutOption(
+    options.approvalPollIntervalMs,
+    DEFAULT_APPROVAL_POLL_INTERVAL_MS,
+    "approvalPollIntervalMs",
+  );
   const migrations =
     options.migrations === undefined ? undefined : checkMigrations(options.migrations);
   const now = options.now ?? (() => new Date());
@@ -429,6 +607,7 @@ export function createPostgresStore(options: PostgresStoreOptions): Store {
   });
 
   let closing: Promise<void> | undefined;
+  const isClosing = (): boolean => closing !== undefined;
   /** Operations that were started and have not ended. */
   let active = 0;
   let drained: (() => void) | undefined;
@@ -540,6 +719,100 @@ export function createPostgresStore(options: PostgresStoreOptions): Store {
     }
   }
 
+  /** The one connection that listens for changes of approvals, while it is up. */
+  let listener: Client | undefined;
+  let connecting: Promise<void> | undefined;
+
+  /**
+   * Reads the approvals something waits for and ends the waits for those
+   * that are no longer pending. The first reading of a wait also ends it
+   * when there is no such approval. A database that cannot be reached right now
+   * is waited out: the next reading may find it. Anything else it answers
+   * ends the waits with that error.
+   */
+  async function look(ids: readonly string[], first = false): Promise<void> {
+    if (ids.length === 0 || closing !== undefined) {
+      return;
+    }
+    try {
+      const found = await withClient((client) => rows(client, WAITED_FOR, [ids, first]));
+      for (const approval of found.map(approvalOf)) {
+        if (approval.status !== "pending") {
+          waiters.settle(approval);
+        }
+      }
+      // The first reading of a wait is for one id: without a row, there is nothing to wait for.
+      if (first && found.length === 0) {
+        ids.forEach((id) => {
+          waiters.giveUp(id);
+        });
+      }
+    } catch (error) {
+      const problem = translate(error);
+      if (!["unavailable", "timeout", "busy", "closed"].includes(problem.problem)) {
+        waiters.fail(ids, problem);
+      }
+    }
+  }
+
+  /**
+   * Opens the listening connection unless it is open or being opened. Never
+   * rejects: without it, the periodic reading still finds every change.
+   */
+  function listen(): Promise<void> {
+    if (listener !== undefined || closing !== undefined) {
+      return Promise.resolve();
+    }
+    connecting ??= (async () => {
+      const client = new Client(connection(statementTimeoutMs));
+      const lost = (): void => {
+        if (listener === client) {
+          listener = undefined;
+          // Once more at once; after that, the periodic reading tries again.
+          void listen().then(() => look(waiters.ids()));
+        }
+        client.end().catch(ignore);
+      };
+      client.on("error", lost);
+      client.on("end", lost);
+      client.on("notification", (message) => {
+        const id = message.payload;
+        // The channel is shared by every schema of the database: only an id something waits for is read.
+        if (message.channel === APPROVALS_CHANNEL && id !== undefined && waiters.has(id)) {
+          void look([id]);
+        }
+      });
+      try {
+        await client.connect();
+        await client.query(`LISTEN ${APPROVALS_CHANNEL}`);
+        // The store may have been closed while the connection was being opened.
+        if (isClosing()) {
+          await client.end();
+        } else {
+          listener = client;
+        }
+      } catch {
+        client.end().catch(ignore);
+      }
+    })().finally(() => {
+      connecting = undefined;
+    });
+    return connecting;
+  }
+
+  /** Reads again, every so often, while something waits. */
+  function keepLooking(): void {
+    poll ??= setInterval(() => {
+      // Also opens the listening connection again when it is down.
+      void listen().then(() => look(waiters.ids()));
+    }, approvalPollIntervalMs);
+  }
+
+  /** Runs a step that changes at most one approval and says whether it did. */
+  function step(text: string, values: unknown[]): Promise<boolean> {
+    return withClient(async (client) => (await rows(client, text, values)).length > 0);
+  }
+
   return {
     migrate: () =>
       operation(async () => {
@@ -557,13 +830,19 @@ export function createPostgresStore(options: PostgresStoreOptions): Store {
     schemaVersion: () => withClient((client) => currentVersion(client)),
 
     close: () => {
-      closing ??= new Promise<void>((resolve) => {
-        if (active === 0) {
-          resolve();
-        } else {
-          drained = resolve;
-        }
-      }).then(() => pool.end().catch(ignore));
+      if (closing === undefined) {
+        closing = new Promise<void>((resolve) => {
+          if (active === 0) {
+            resolve();
+          } else {
+            drained = resolve;
+          }
+        })
+          .then(() => connecting)
+          .then(() => Promise.all([pool.end(), listener?.end()]))
+          .then(ignore, ignore);
+        waiters.close();
+      }
       return closing;
     },
 
@@ -645,6 +924,160 @@ export function createPostgresStore(options: PostgresStoreOptions): Store {
           ? null
           : { seq: integerOf(last, "seq"), hash: textOf(last, "hash") };
       }),
+
+    findGrant: async (fingerprint: string, actor: string, now: Date) => {
+      checkLookup(fingerprint, actor);
+      const at = checkNow(now).toISOString();
+      return withClient(async (client) =>
+        firstApproval(
+          await rows(client, FIND_GRANT, [escapeText(fingerprint), escapeText(actor), at]),
+        ),
+      );
+    },
+
+    consumeGrant: async (id: string, instance: string, now: Date) => {
+      checkApprovalId(id);
+      checkInstance(instance);
+      return step(CONSUME_GRANT, [id, instance, checkNow(now).toISOString(), APPROVALS_CHANNEL]);
+    },
+
+    findPending: async (fingerprint: string, actor: string, now: Date) => {
+      checkLookup(fingerprint, actor);
+      const at = checkNow(now).toISOString();
+      return withClient(async (client) =>
+        firstApproval(
+          await rows(client, FIND_PENDING, [escapeText(fingerprint), escapeText(actor), at]),
+        ),
+      );
+    },
+
+    countPending: async (actor: string, now: Date) => {
+      checkActor(actor);
+      const at = checkNow(now).toISOString();
+      return withClient(async (client) => {
+        const [counted] = await rows(client, COUNT_PENDING, [escapeText(actor), at]);
+        // An aggregate always answers with one row.
+        return integerOf({ ...counted }, "count");
+      });
+    },
+
+    createApproval: async (input: NewApproval) => {
+      const { approval, argsRedactedText } = prepareApproval(input);
+      return withClient(async (client) => {
+        const [inserted] = await rows(client, INSERT_APPROVAL, [
+          approval.id,
+          approval.createdAt.toISOString(),
+          approval.expiresAt.toISOString(),
+          escapeText(approval.actor),
+          escapeText(approval.upstream),
+          escapeText(approval.tool),
+          escapeText(approval.fingerprint),
+          escapeJsonText(argsRedactedText),
+          approval.argsTruncated,
+          escapeText(approval.ruleId),
+          escapeText(approval.policyHash),
+          escapedOrNull(approval.reason),
+          approval.allowedApprovers === null ? null : approval.allowedApprovers.map(escapeText),
+        ]);
+        // An insert that did not fail answers with the row.
+        return approvalOf({ ...inserted });
+      });
+    },
+
+    getApproval: async (id: string) => {
+      checkApprovalId(id);
+      return withClient(async (client) =>
+        firstApproval(
+          await rows(client, `SELECT ${APPROVAL_COLUMNS} FROM approvals WHERE id = $1::uuid`, [id]),
+        ),
+      );
+    },
+
+    listApprovals: async (filter: ApprovalFilter) => {
+      const wanted = prepareApprovalFilter(filter);
+      const found = await withClient((client) =>
+        rows(client, LIST_APPROVALS, [
+          wanted.actor === undefined ? null : escapeText(wanted.actor),
+          wanted.status ?? null,
+          wanted.at === undefined ? null : wanted.at.toISOString(),
+          wanted.limit,
+        ]),
+      );
+      return found.map(approvalOf);
+    },
+
+    decideApproval: async (id: string, decision: ApprovalDecision, now: Date) => {
+      checkApprovalId(id);
+      const event = prepareDecision(decision, now);
+      const approve = event.type === "approve";
+      return withClient(async (client): Promise<DecideResult> => {
+        // In a transaction, so that a row that cannot be read back is left as it was: a
+        // connection on which anything fails is closed, and what was open on it is undone.
+        await rows(client, "BEGIN");
+        const decided = firstApproval(
+          await rows(client, DECIDE, [
+            id,
+            approve ? "approved" : "denied",
+            event.approver,
+            event.at.toISOString(),
+            escapedOrNull(event.note ?? null),
+            // The decision was checked: the end of its grant is a time.
+            approve
+              ? new Date(Number(grantExpiresAt(event.at, event.grantTtlSeconds))).toISOString()
+              : null,
+            approve && event.forbidSelfApproval,
+            APPROVALS_CHANNEL,
+          ]),
+        );
+        await rows(client, "COMMIT");
+        if (decided !== null) {
+          return { ok: true, approval: decided };
+        }
+        // Nothing changed. A statement of its own says why, from what is recorded now.
+        const current = firstApproval(
+          await rows(client, `SELECT ${APPROVAL_COLUMNS} FROM approvals WHERE id = $1::uuid`, [id]),
+        );
+        return current === null
+          ? { ok: false, reason: "not_found", status: null }
+          : decisionRefusal(current, event);
+      });
+    },
+
+    cancelApproval: async (id: string, now: Date) => {
+      checkApprovalId(id);
+      return step(CANCEL, [id, checkNow(now).toISOString(), APPROVALS_CHANNEL]);
+    },
+
+    expireDue: async (now: Date) => {
+      const at = checkNow(now).toISOString();
+      return withClient(async (client) => {
+        const [counted] = await rows(client, EXPIRE_DUE, [at, APPROVALS_CHANNEL]);
+        // An aggregate always answers with one row.
+        return integerOf({ ...counted }, "count");
+      });
+    },
+
+    waitForChange: async (id: string, timeoutMs: number, signal: AbortSignal) => {
+      checkWait(id, timeoutMs, signal);
+      if (closing !== undefined) {
+        throw new StoreError("closed");
+      }
+      if (signal.aborted) {
+        return null;
+      }
+      if (timeoutMs === 0) {
+        return withClient(async (client) =>
+          firstApproval(await rows(client, WAITED_FOR, [[id], false])),
+        );
+      }
+      // Registered first, then listened for, then read: a change made in between is not missed.
+      const waiting = waiters.wait(id, timeoutMs, signal);
+      if (waiters.has(id)) {
+        keepLooking();
+        void listen().then(() => look([id], true));
+      }
+      return waiting;
+    },
 
     addApprover: async (name: string, tokenHash: string) => {
       checkApprover(name, tokenHash);

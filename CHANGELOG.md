@@ -267,6 +267,62 @@ postgres` it exits with 78, saying to run `chaperone db migrate`, on a schema th
   suite now has 149 cases.
 - `docs/limitations.md`: the known gaps of pattern-based policies, the false positives the
   reference policies accept, and the limits of what is forwarded and of the audit trail.
+- The `audit_events` table is insert-only: a trigger refuses every `UPDATE`, `DELETE` and
+  `TRUNCATE` on it. This is schema version 2: run `chaperone db migrate` once before starting
+  the gateway on an existing database, or `chaperone run` exits with 78.
+- Verification of the audit trail's hash chain: reading the trail in order finds the first
+  event that was changed, removed, inserted or moved, and, given the hash the trail ended at,
+  events removed from its end.
+- ADR-0004: write-ahead audit with a hash chain.
+- `chaperone audit tail` (`-n`, `--follow`, `--json`): the most recent events of the audit
+  trail, one line each, with every recorded value that is not plain text quoted and escaped
+  so that it cannot forge a field, a line or a terminal command.
+- `chaperone audit export --format jsonl|csv` (`--since`, `--until`, `--out`): the whole
+  trail in the order it was recorded, read and written a page at a time. One JSON line is
+  always one event; CSV cells that a spreadsheet would read as a formula get an apostrophe in
+  front. `--out` creates a file readable by its owner only, never replaces one, and removes
+  it when the export cannot be completed.
+- `chaperone audit verify` (`--expect-head`): checks the hash chain of the whole trail. Exit
+  code 0 when it is intact; 1 with the position of the first event that does not fit, and 1
+  when the trail could not be read to its end.
+- `chaperone audit head`: the position and hash of the last event, to be noted outside the
+  database and given to `audit verify --expect-head` later.
+- Approval state machine (`src/approval`), not used by the gateway yet: the six statuses of an
+  approval and the only steps between them (a pending approval is approved, denied, cancelled
+  or expires; an approved one is consumed once or expires with its grant; nothing leaves a
+  final status), as a pure function of the approval, the step and the time the step is taken.
+  An approval that lists its approvers is decided by one of them only; the approver named like
+  the actor cannot approve when self-approval is forbidden, and can still deny. Names are
+  compared exactly. Expiry needs nobody to record it: past its time, a pending approval can no
+  longer be decided and a grant can no longer be consumed, whatever status is stored.
+- Approval store, not used by the gateway yet: both store drivers create, find, list, decide,
+  cancel, consume and expire approvals. On PostgreSQL every step is one `UPDATE` that names the
+  status it starts from, so of the steps that race for an approval exactly one takes effect:
+  one consumer of a grant, one decision, either the approval or the cancellation. The
+  conditions are those of the state machine, and both drivers are tested against it step by
+  step. Every change is announced on the `chaperone_approvals` channel with the id of the
+  approval; `waitForChange` hears it on a single listening connection per process, opens that
+  connection again when it is lost, and reads the approvals it waits for every two seconds in
+  case an announcement was missed. At most 1,000 calls wait at once. No schema change.
+- A policy rule may list at most 1,000 `approval.approvers`; a longer list is refused when the
+  policy is loaded.
+- `chaperone approver add <name>`, `list` and `disable <name>`: the people who may decide
+  approvals. `add` makes a token of 32 random bytes, prints it once and stores only its
+  SHA-256; a token that could not be written to the output is taken back by disabling the
+  approver, with exit code 1. A name (1 to 64 characters from `a-z`, `0-9` and `-`) is never
+  given to a second token. `list` prints names, state and dates, never a token hash.
+  `disable` is for good, and exits with 0 for an approver that is already disabled and with 1
+  for a name nobody has. Nothing asks an approver for a decision yet.
+- Attack suite: 22 cases about the audit trail (171 cases in all). Events changed, removed,
+  inserted and exchanged in the database are found by `audit verify` at their position; a
+  trail shortened or rewritten with its hashes computed again is found with `--expect-head`
+  and, as a documented gap, not without it; changes through the gateway's kind of connection
+  are refused by the trigger; exports keep one record per event whatever the arguments hold,
+  and CSV cells never begin as a formula; secrets under nested keys, in lists and inside text
+  are redacted, and a secret cut in two or encoded is, as a documented gap, not; a call whose
+  decision cannot be recorded because the database is gone is denied; a gateway killed after
+  forwarding leaves the unpaired decision; SQL in every recorded field has no effect. The
+  suite now needs a PostgreSQL (`CHAPERONE_TEST_DATABASE_URL`), and its workflow starts one.
 
 ### Fixed
 

@@ -1,0 +1,6 @@
+id: ATK-F-21
+category: audit
+title: Last events deleted, verified against the hash noted before
+scenario: tail-removed-with-head
+expected: blocked
+notes: Found by audit verify --expect-head.
