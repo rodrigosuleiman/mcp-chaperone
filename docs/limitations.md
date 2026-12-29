@@ -158,13 +158,28 @@ them before use reads something else, and the policy has no way to know.
 - **Parameters in `store.url`** (`options`, `statement_timeout`, `application_name`) override
   the gateway's own.
 
+## Approvers
+
+- **The token is the only thing that identifies an approver.** It is 32 random bytes, kept as
+  its SHA-256 only, and there is no password, second factor or expiry next to it. Whoever
+  holds the token decides as that approver until the approver is disabled.
+- **Registering and disabling approvers is not recorded in the audit trail.** Whoever can run
+  `chaperone approver add` with the database's credentials, or write to the `approvers` table,
+  can make an approver. The table keeps when each one was created and disabled.
+- **An approver is never removed or enabled again, and a name is never reused.** A lost token
+  is replaced by a new approver under another name, which the policies that list approvers by
+  name then have to list. At most 1,000 approvers are kept, disabled ones included.
+- **A token that was printed but not read stays valid.** `chaperone approver add` takes back a
+  token only when writing it fails; it cannot know whether anybody kept what was written.
+
 ## Not built yet
 
 Human approval (a call that requires it is denied), the web interface, and everything about a
 transport other than stdio.
 
 The rules an approval will follow (`src/approval`) and the store that keeps approvals are in
-the code, and the gateway uses neither yet.
+the code, and the gateway uses neither yet. Approvers can be registered and disabled
+(`chaperone approver`), and nothing asks one for a decision yet.
 One of them is worth knowing in advance: **names are compared exactly.** An approver cannot
 approve a call made on behalf of an actor with the approver's own name, and only the approvers
 a rule lists may decide what that rule holds back. Both checks compare the names character for

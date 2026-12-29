@@ -1,6 +1,8 @@
 import { Command, CommanderError, Option } from "commander";
 
 import { VERSION } from "../version.js";
+import { approverAddCommand, approverDisableCommand, approverListCommand } from "./approver.js";
+import type { ApproverDeps } from "./approver.js";
 import {
   auditExportCommand,
   auditHeadCommand,
@@ -77,7 +79,7 @@ interface PolicyTestCommandOptions extends CommandOptions {
  */
 export async function main(
   argv: readonly string[],
-  deps: RunDeps & Pick<AuditDeps, "followPause">,
+  deps: RunDeps & Pick<AuditDeps, "followPause"> & Pick<ApproverDeps, "newToken">,
 ): Promise<number> {
   const separator = argv.indexOf(SEPARATOR);
   const own = separator === -1 ? argv : argv.slice(0, separator);
@@ -312,6 +314,45 @@ export async function main(
     .option(CONFIG_OPTION, CONFIG_HELP)
     .action((options: CommandOptions) => {
       outcome.code = auditHeadCommand(options.config, deps);
+    });
+
+  const approver = program
+    .command("approver")
+    .description("register the people who may decide approvals, list them, or disable one")
+    .helpCommand(false);
+
+  approver
+    .command("add")
+    .description(
+      "register an approver and print its token, once: only the SHA-256 hash of the token " +
+        "is kept, so it cannot be shown again",
+    )
+    .argument("<name>", "1 to 64 characters from a-z, 0-9 and '-'")
+    .option(CONFIG_OPTION, CONFIG_HELP)
+    .action((name: string, options: CommandOptions) => {
+      // A closed pipe must not end this command with 0: a token nobody read is taken back.
+      stopWatching();
+      outcome.code = approverAddCommand(options.config, name, deps);
+    });
+
+  approver
+    .command("list")
+    .description("print every approver, one per line: name, active or disabled, and since when")
+    .option(CONFIG_OPTION, CONFIG_HELP)
+    .action((options: CommandOptions) => {
+      outcome.code = approverListCommand(options.config, deps);
+    });
+
+  approver
+    .command("disable")
+    .description(
+      "make an approver's token the token of nobody; an approver is never removed or " +
+        "enabled again, and its name stays taken",
+    )
+    .argument("<name>", "name of the approver")
+    .option(CONFIG_OPTION, CONFIG_HELP)
+    .action((name: string, options: CommandOptions) => {
+      outcome.code = approverDisableCommand(options.config, name, deps);
     });
 
   try {

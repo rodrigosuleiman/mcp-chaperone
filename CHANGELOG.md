@@ -306,6 +306,13 @@ postgres` it exits with 78, saying to run `chaperone db migrate`, on a schema th
   case an announcement was missed. At most 1,000 calls wait at once. No schema change.
 - A policy rule may list at most 1,000 `approval.approvers`; a longer list is refused when the
   policy is loaded.
+- `chaperone approver add <name>`, `list` and `disable <name>`: the people who may decide
+  approvals. `add` makes a token of 32 random bytes, prints it once and stores only its
+  SHA-256; a token that could not be written to the output is taken back by disabling the
+  approver, with exit code 1. A name (1 to 64 characters from `a-z`, `0-9` and `-`) is never
+  given to a second token. `list` prints names, state and dates, never a token hash.
+  `disable` is for good, and exits with 0 for an approver that is already disabled and with 1
+  for a name nobody has. Nothing asks an approver for a decision yet.
 
 ### Fixed
 

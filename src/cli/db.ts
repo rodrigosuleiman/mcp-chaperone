@@ -66,6 +66,33 @@ export async function withDatabase(
   }
 }
 
+function schemaText(current: number, expected: number): string {
+  const versions = `chaperone: the database schema is at version ${String(current)} and this version of chaperone works with version ${String(expected)}.`;
+  return current < expected ? `${versions} ${MIGRATE_HINT}\n` : `${versions} Upgrade chaperone.\n`;
+}
+
+/**
+ * Like {@link withDatabase}, for a command that reads or writes what the
+ * database holds. Like `run`, such a command works with one schema version
+ * only: with any other it exits with 78, says how to migrate, and neither
+ * reads nor writes anything.
+ */
+export function withCurrentDatabase(
+  config: string | undefined,
+  deps: DbDeps,
+  action: (store: Store) => Promise<number>,
+): Promise<number> {
+  return withDatabase(config, deps, async (store) => {
+    const current = await store.schemaVersion();
+    const expected = latestSchemaVersion();
+    if (current !== expected) {
+      deps.stderr.write(schemaText(current, expected));
+      return EXIT_CONFIG;
+    }
+    return action(store);
+  });
+}
+
 /**
  * `chaperone db migrate`: applies the migrations the database is missing,
  * each in a transaction of its own. Nothing else ever changes the schema.

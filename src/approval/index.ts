@@ -16,3 +16,9 @@ export type {
   TransitionRefusal,
   TransitionResult,
 } from "./state.js";
+export {
+  APPROVER_TOKEN_BYTES,
+  approverTokenHash,
+  isApproverToken,
+  newApproverToken,
+} from "./token.js";

@@ -4,13 +4,13 @@ import type { Writable } from "node:stream";
 
 import { verifyChain } from "../audit/index.js";
 import type { ChainProblem } from "../audit/index.js";
-import { auditRecordColumns, latestSchemaVersion, MAX_AUDIT_LIST_LIMIT } from "../store/index.js";
+import { auditRecordColumns, MAX_AUDIT_LIST_LIMIT } from "../store/index.js";
 import type { AuditEventRecord, JsonValue, Store } from "../store/index.js";
-import { MIGRATE_HINT, withDatabase } from "./db.js";
+import { withCurrentDatabase } from "./db.js";
 import type { DbDeps } from "./db.js";
 import { SHUTDOWN_SIGNALS } from "./deps.js";
 import type { CliDeps } from "./deps.js";
-import { EXIT_CONFIG, EXIT_ERROR, EXIT_OK, EXIT_USAGE } from "./exit-codes.js";
+import { EXIT_ERROR, EXIT_OK, EXIT_USAGE } from "./exit-codes.js";
 
 /** What an export needs of the file it creates. */
 export interface ExportFile {
@@ -335,11 +335,6 @@ export function parseInstant(text: string): Date | undefined {
   return instantYear < 1 || instantYear > 9999 ? undefined : instant;
 }
 
-function schemaText(current: number, expected: number): string {
-  const versions = `chaperone: the database schema is at version ${String(current)} and this version of chaperone works with version ${String(expected)}.`;
-  return current < expected ? `${versions} ${MIGRATE_HINT}\n` : `${versions} Upgrade chaperone.\n`;
-}
-
 /**
  * Runs `action` on the audit trail the configuration names. Like `run`,
  * these commands work with one schema version only: with any other they
@@ -351,13 +346,7 @@ function withTrail(
   deps: AuditDeps,
   action: (store: Store) => Promise<number>,
 ): Promise<number> {
-  return withDatabase(config, deps, async (store) => {
-    const current = await store.schemaVersion();
-    const expected = latestSchemaVersion();
-    if (current !== expected) {
-      deps.stderr.write(schemaText(current, expected));
-      return EXIT_CONFIG;
-    }
+  return withCurrentDatabase(config, deps, async (store) => {
     try {
       return await action(store);
     } catch (error) {

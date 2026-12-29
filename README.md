@@ -15,7 +15,8 @@ actions, and a tamper-evident audit trail. Sits between any MCP client and serve
 > and say what it decides about a call (`chaperone policy lint`, `chaperone policy test`), and
 > the commands that [read, export and verify the audit trail](#reading-and-verifying-the-trail)
 > (`chaperone audit`). **Approvals are not implemented yet: a call that requires approval is
-> denied.** The gateway is being built in small, reviewed pull requests.
+> denied.** The people who will decide them can already be [registered](#approvers)
+> (`chaperone approver`). The gateway is being built in small, reviewed pull requests.
 
 ## What it will do
 
@@ -132,7 +133,7 @@ chaperone db migrate   # applies what is missing, each migration in a transactio
 - An audit event is at most 1 MiB of JSON; a larger one is refused, never cut.
 
 With `store.driver: memory` there is no database: nothing survives the process, only the
-10,000 most recent audit events are kept, and the `db` and `audit` commands exit with 78. Every audit
+10,000 most recent audit events are kept, and the `db`, `audit` and `approver` commands exit with 78. Every audit
 event is written to stderr as one JSON line instead, whatever `logging.level` says. It is for
 tests and for trying the gateway, not for running it.
 
@@ -267,6 +268,51 @@ schema this version works with: on any other they exit with 78 and say to run
   hash somewhere outside the database (a ticket, another system's log) and give it to
   `audit verify --expect-head` later. The trail must then **end** at that hash, so verify
   against the head noted last: events recorded after it was noted are a `head_mismatch` too.
+
+## Approvers
+
+An approver is a person who may decide the calls a policy holds back for approval. Nothing asks
+for a decision yet (approvals are not implemented), and the registry is ready for when it does.
+
+```sh
+chaperone approver add maria      # registers her and prints her token, once
+chaperone approver list           # name, active or disabled, and since when; one line each
+chaperone approver disable maria  # her token is the token of nobody from then on
+```
+
+```text
+approver: maria
+token: 3q2-7wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+This token is shown this once and cannot be shown again: only its SHA-256 hash is kept.
+Hand it to the approver over a channel you trust. Whoever holds it decides as this approver.
+```
+
+- **The token is 32 random bytes** from the operating system, printed as 43 characters. The
+  database is given its SHA-256 and nothing else, so the token cannot be read back from the
+  database, from a backup or by any command: a lost token is replaced by disabling the
+  approver and registering another.
+- **The token is the approver.** There is no password and no second factor next to it. It is
+  printed on stdout: mind the terminal's scrollback and anything that records the session.
+- **A token nobody could read is taken back.** If the output cannot be written
+  (a pipe whose reader has gone away, say), the approver is disabled again and the command
+  exits with 1, because nobody is known to hold that token. The name is spent all the same.
+- **A name is 1 to 64 characters from `a-z`, `0-9` and `-`**, and it is what a policy lists
+  under `approval.approvers`. It cannot begin with a hyphen on the command line, which would
+  read it as an option. A name that is taken is refused with exit code 1, and a name is never
+  given to a second token, not even after its approver was disabled: what the audit trail
+  says `maria` decided was always decided with the same token.
+- **Disabling is for good.** An approver is never removed and never enabled again. Disabling
+  one that is already disabled changes nothing and exits with 0; a name nobody has exits
+  with 1.
+- **`approver list` never prints a token hash**: it is of no use to a person, and it is what a
+  guess at a token would be checked against.
+- At most 1,000 approvers are kept, disabled ones included.
+- Like the `audit` commands, these exit with 78 on a schema that is not the one this version
+  works with and with the memory store, with 1 when the database cannot be used, and never
+  print the connection URL.
+- Registering and disabling approvers is not recorded in the audit trail. Whoever can run
+  these commands with the database's credentials can make an approver; keep the credentials
+  with the people who may.
 
 ## What happens to a tool call
 
