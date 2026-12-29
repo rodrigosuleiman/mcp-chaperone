@@ -139,7 +139,17 @@ them before use reads something else, and the policy has no way to know.
   later.
 - **The position of an event is not part of its hash.** Renumbering events without changing
   their order is not detected. Positions may skip numbers; a hole is not evidence of anything.
-- **The commands that verify the chain are not part of this version yet.**
+- **`audit verify --expect-head` asks for the hash the trail ends at.** Events recorded after
+  the hash was noted fail the check exactly like events removed from the end: note the head
+  again whenever you verify, and compare with the one noted last.
+- **`audit verify` reads the whole trail every time**, 500 events per query, and holds no lock:
+  an event recorded while it runs is checked like the others.
+- **A CSV export holds values as they were recorded**, control characters included, and a
+  string that is half of a surrogate pair is written as the Unicode replacement character.
+  Cells that begin like a formula get an apostrophe in front, which a program reading the file
+  back has to take off again. The JSON lines export loses nothing.
+- **`audit export --since` and `--until` go by the time each gateway gave its events.** Two
+  gateways with different clocks record times that do not grow with the position.
 - **A string PostgreSQL cannot hold** (one with a NUL character or half of a surrogate pair) is
   stored as `[ESCAPED]` followed by the string as JSON text. Whoever reads the table with SQL
   sees that form.
@@ -150,5 +160,5 @@ them before use reads something else, and the policy has no way to know.
 
 ## Not built yet
 
-Human approval (a call that requires it is denied), the commands that read and verify the audit
-trail, the web interface, and everything about a transport other than stdio.
+Human approval (a call that requires it is denied), the web interface, and everything about a
+transport other than stdio.

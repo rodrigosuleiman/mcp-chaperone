@@ -29,8 +29,13 @@ export function reportStoreError(stderr: Writable, error: StoreError): void {
   stderr.write(`chaperone: ${error.message}${about}${state}.\n`);
 }
 
-/** Loads the configuration and runs `action` on the database it names, which is closed afterwards. */
-async function withDatabase(
+/**
+ * Loads the configuration and runs `action` on the database it names, which
+ * is closed afterwards. Resolves with the exit code: the action's own, 78
+ * when there is no usable configuration or no database in it, and 1 when the
+ * database fails, with the reason on stderr.
+ */
+export async function withDatabase(
   config: string | undefined,
   deps: DbDeps,
   action: (store: Store) => Promise<number>,

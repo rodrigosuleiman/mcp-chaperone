@@ -13,7 +13,13 @@ import type { PolicyReload, PolicyWatch, PolicyWatchOptions } from "../policy/in
 import { startProxy } from "../proxy/index.js";
 import { createRedactor } from "../redaction/index.js";
 import type { ProxyEvent, ProxyExit, RunningProxy, StartProxyOptions } from "../proxy/index.js";
-import { auditEventColumns, latestSchemaVersion, openStore, StoreError } from "../store/index.js";
+import {
+  auditEventColumns,
+  auditRecordColumns,
+  latestSchemaVersion,
+  openStore,
+  StoreError,
+} from "../store/index.js";
 import type { AuditEventInput, AuditEventRecord, Store, StoreSelection } from "../store/index.js";
 import {
   buildUpstreamEnv,
@@ -213,12 +219,7 @@ function auditorFor(
           onRecorded: (record: AuditEventRecord) => {
             eventLog.info(
               {
-                event: {
-                  seq: record.seq,
-                  ...auditEventColumns(record),
-                  prev_hash: record.prevHash,
-                  hash: record.hash,
-                },
+                event: auditRecordColumns(record),
               },
               "audit event",
             );

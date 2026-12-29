@@ -272,8 +272,21 @@ postgres` it exits with 78, saying to run `chaperone db migrate`, on a schema th
   the gateway on an existing database, or `chaperone run` exits with 78.
 - Verification of the audit trail's hash chain: reading the trail in order finds the first
   event that was changed, removed, inserted or moved, and, given the hash the trail ended at,
-  events removed from its end. The command that runs it comes later.
+  events removed from its end.
 - ADR-0004: write-ahead audit with a hash chain.
+- `chaperone audit tail` (`-n`, `--follow`, `--json`): the most recent events of the audit
+  trail, one line each, with every recorded value that is not plain text quoted and escaped
+  so that it cannot forge a field, a line or a terminal command.
+- `chaperone audit export --format jsonl|csv` (`--since`, `--until`, `--out`): the whole
+  trail in the order it was recorded, read and written a page at a time. One JSON line is
+  always one event; CSV cells that a spreadsheet would read as a formula get an apostrophe in
+  front. `--out` creates a file readable by its owner only, never replaces one, and removes
+  it when the export cannot be completed.
+- `chaperone audit verify` (`--expect-head`): checks the hash chain of the whole trail. Exit
+  code 0 when it is intact; 1 with the position of the first event that does not fit, and 1
+  when the trail could not be read to its end.
+- `chaperone audit head`: the position and hash of the last event, to be noted outside the
+  database and given to `audit verify --expect-head` later.
 
 ### Fixed
 

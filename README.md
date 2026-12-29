@@ -11,11 +11,11 @@ actions, and a tamper-evident audit trail. Sits between any MCP client and serve
 > the stdio gateway (`chaperone run`), which applies the policy file to every `tools/call`
 > request, forwards only what the policy allows, [records every decision](#the-audit-trail)
 > before anything is forwarded, leaves the tools the policy denies outright out of `tools/list`
-> and picks up changes to the policy file while it runs, and the commands that check a policy
-> and say what it decides about a call (`chaperone policy lint`, `chaperone policy test`).
-> **Approvals are not implemented yet: a call that requires approval is denied. The audit
-> trail is written, chained and insert-only, but the commands that read and verify it are not
-> there yet.** The gateway is being built in small, reviewed pull requests.
+> and picks up changes to the policy file while it runs, the commands that check a policy
+> and say what it decides about a call (`chaperone policy lint`, `chaperone policy test`), and
+> the commands that [read, export and verify the audit trail](#reading-and-verifying-the-trail)
+> (`chaperone audit`). **Approvals are not implemented yet: a call that requires approval is
+> denied.** The gateway is being built in small, reviewed pull requests.
 
 ## What it will do
 
@@ -132,7 +132,7 @@ chaperone db migrate   # applies what is missing, each migration in a transactio
 - An audit event is at most 1 MiB of JSON; a larger one is refused, never cut.
 
 With `store.driver: memory` there is no database: nothing survives the process, only the
-10,000 most recent audit events are kept, and the `db` commands exit with 78. Every audit
+10,000 most recent audit events are kept, and the `db` and `audit` commands exit with 78. Every audit
 event is written to stderr as one JSON line instead, whatever `logging.level` says. It is for
 tests and for trying the gateway, not for running it.
 
@@ -217,9 +217,56 @@ audit:
   with every later hash computed again: both leave a chain that fits, and only a hash of the
   trail's last event noted outside the database gives them away. An event's position (`seq`)
   is not part of its hash, and positions may skip numbers.
-- `audit.hash_chain: false` has no effect: events are always chained. The commands that
-  read, export and verify the trail are not part of this version yet; the verification
-  itself is, and the tests run it against the database.
+- `audit.hash_chain: false` has no effect: events are always chained.
+
+### Reading and verifying the trail
+
+```sh
+chaperone audit tail -n 20            # the last 20 events, oldest first, one line each
+chaperone audit tail --follow --json  # every new event as it is recorded, one JSON object per line
+chaperone audit export --format jsonl --since 2026-12-01 --out december.jsonl
+chaperone audit export --format csv   # with a header; to stdout without --out
+chaperone audit head                  # position and hash of the last event
+chaperone audit verify --expect-head <hash>
+```
+
+The four commands read the database named by `store.url`, change nothing in it, and need the
+schema this version works with: on any other they exit with 78 and say to run
+`chaperone db migrate`. On a database they cannot reach they exit with 1.
+
+- **`audit tail`** prints the most recent events (10 without `-n`, at most 10,000): position,
+  time, type, then the fields that have a value. Tool names, client names and the like are
+  chosen by a client or a model, so a value that is not plain letters, digits and `_ . : / @ -`
+  is printed in double quotes with JSON escapes, control characters and direction marks
+  included, and cut after 64 characters: a recorded value cannot forge a field, a line or a
+  terminal command. `--json` prints each event whole. `--follow` keeps running, looks for new
+  events once a second, and exits with 0 on `SIGINT`, `SIGTERM` or `SIGHUP`.
+- **`audit export`** writes every event in the order they were recorded. `--since` keeps the
+  events recorded at or after a time and `--until` those before it; a time is a date
+  (`2026-12-01`, midnight UTC) or a date and time with its zone (`2026-12-01T08:30:00-03:00`).
+  The filter goes by the time each gateway gave its events, which need not grow with their
+  position. `--out` creates the file, readable by its owner only, and never replaces one that
+  exists; if the export cannot be completed, the file is removed and the exit code is 1.
+  - `jsonl`: one JSON object per line, with the column names of the table, `seq` first and
+    `prev_hash` and `hash` last. A line break, a control character or a Unicode line separator
+    inside a value is written as an escape, so one line is always one event.
+  - `csv`: a header and one row per event, quoted as RFC 4180 describes, with lines ending in
+    a line feed. The arguments and the detail are JSON text in one cell. **A cell that begins
+    with `=`, `+`, `-`, `@`, a tab or a carriage return gets an apostrophe in front**, so that
+    a spreadsheet does not run what a model put in an argument as a formula. A column without
+    a value is an empty cell; an empty string is `""`. Other control characters are written as
+    they were recorded: open a CSV export in a spreadsheet, not on a terminal.
+- **`audit verify`** reads the whole trail and checks the chain. Exit code 0 when every event
+  fits; 1 when one does not, with the position of the first such event and what is wrong with
+  it (`hash_mismatch`: the event was changed; `broken_link`: an event was removed, inserted or
+  moved just before it; `out_of_order`; `head_mismatch`), and never anything of an event's
+  content; and 1 when the trail could not be read to its end, which is reported as "NOT
+  verified", never as intact.
+- **`audit head`** prints the `seq` and the `hash` of the last event. Events removed from the
+  end of the trail leave a chain that fits, so `audit verify` alone cannot see them: note the
+  hash somewhere outside the database (a ticket, another system's log) and give it to
+  `audit verify --expect-head` later. The trail must then **end** at that hash, so verify
+  against the head noted last: events recorded after it was noted are a `head_mismatch` too.
 
 ## What happens to a tool call
 

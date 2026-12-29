@@ -17,6 +17,7 @@ import type {
   AuditDecision,
   AuditEventFields,
   AuditEventInput,
+  AuditEventRecord,
   AuditFilter,
   JsonValue,
 } from "./types.js";
@@ -262,6 +263,20 @@ export function auditEventColumns(event: AuditEventInput): Record<string, JsonVa
     result_bytes: event.resultBytes ?? null,
     trace_id: event.traceId ?? null,
     detail: event.detail ?? null,
+  };
+}
+
+/**
+ * A recorded event as it is written wherever the trail leaves the store as
+ * JSON: its position first, then the event under the column names of the
+ * audit table, then the previous hash and its own.
+ */
+export function auditRecordColumns(record: AuditEventRecord): Record<string, JsonValue> {
+  return {
+    seq: record.seq,
+    ...auditEventColumns(record),
+    prev_hash: record.prevHash,
+    hash: record.hash,
   };
 }
 

@@ -1,6 +1,15 @@
 import { Command, CommanderError, Option } from "commander";
 
 import { VERSION } from "../version.js";
+import {
+  auditExportCommand,
+  auditHeadCommand,
+  auditTailCommand,
+  auditVerifyCommand,
+  DEFAULT_TAIL_EVENTS,
+  EXPORT_FORMATS,
+} from "./audit.js";
+import type { AuditDeps } from "./audit.js";
 import { dbMigrateCommand, dbStatusCommand } from "./db.js";
 import type { CliDeps } from "./deps.js";
 import { EXIT_OK, EXIT_USAGE } from "./exit-codes.js";
@@ -34,6 +43,23 @@ interface CommandOptions {
   readonly config?: string;
 }
 
+interface AuditTailCommandOptions extends CommandOptions {
+  readonly lines?: string;
+  readonly follow?: boolean;
+  readonly json?: boolean;
+}
+
+interface AuditExportCommandOptions extends CommandOptions {
+  readonly format: (typeof EXPORT_FORMATS)[number];
+  readonly since?: string;
+  readonly until?: string;
+  readonly out?: string;
+}
+
+interface AuditVerifyCommandOptions extends CommandOptions {
+  readonly expectHead?: string;
+}
+
 interface PolicyTestCommandOptions extends CommandOptions {
   readonly tool: string;
   readonly args: string;
@@ -49,7 +75,10 @@ interface PolicyTestCommandOptions extends CommandOptions {
  * output goes to stdout and errors go to stderr, except in `run`, where
  * stdout carries nothing but the protocol.
  */
-export async function main(argv: readonly string[], deps: RunDeps): Promise<number> {
+export async function main(
+  argv: readonly string[],
+  deps: RunDeps & Pick<AuditDeps, "followPause">,
+): Promise<number> {
   const separator = argv.indexOf(SEPARATOR);
   const own = separator === -1 ? argv : argv.slice(0, separator);
   const upstreamCommand = separator === -1 ? undefined : argv.slice(separator + 1);
@@ -187,6 +216,102 @@ export async function main(argv: readonly string[], deps: RunDeps): Promise<numb
     .option(CONFIG_OPTION, CONFIG_HELP)
     .action((options: CommandOptions) => {
       outcome.code = dbStatusCommand(options.config, deps);
+    });
+
+  const audit = program
+    .command("audit")
+    .description("read, export and verify the audit trail in the database")
+    .helpCommand(false);
+
+  audit
+    .command("tail")
+    .description(
+      "print the most recent events, oldest first, one per line; " +
+        "values that are not plain text are quoted and escaped",
+    )
+    .option(
+      "-n, --lines <count>",
+      `how many events to print (default: ${String(DEFAULT_TAIL_EVENTS)})`,
+    )
+    .option("--follow", "keep running and print each new event as it is recorded")
+    .option("--json", "print each event as one JSON object per line, with every field")
+    .option(CONFIG_OPTION, CONFIG_HELP)
+    .action((options: AuditTailCommandOptions) => {
+      outcome.code = auditTailCommand(
+        {
+          config: options.config,
+          lines: options.lines,
+          follow: options.follow === true,
+          json: options.json === true,
+        },
+        deps,
+      );
+    });
+
+  audit
+    .command("export")
+    .description(
+      "write every event, in the order they were recorded, as JSON lines or as CSV with a " +
+        "header; in CSV, a cell that a spreadsheet would read as a formula gets an apostrophe in front",
+    )
+    .addOption(
+      new Option("--format <format>", "format of the export")
+        .choices(EXPORT_FORMATS)
+        .makeOptionMandatory(),
+    )
+    .option(
+      "--since <time>",
+      "only events recorded at or after this time: a date (UTC) or a time with its zone",
+    )
+    .option("--until <time>", "only events recorded before this time")
+    .option(
+      "--out <file>",
+      "create this file and write the export to it instead of stdout; an existing file is never replaced",
+    )
+    .option(CONFIG_OPTION, CONFIG_HELP)
+    .action((options: AuditExportCommandOptions) => {
+      outcome.code = auditExportCommand(
+        {
+          config: options.config,
+          format: options.format,
+          since: options.since,
+          until: options.until,
+          out: options.out,
+        },
+        deps,
+      );
+    });
+
+  audit
+    .command("verify")
+    .description(
+      "read the whole trail and check its hash chain; exits 0 when every event fits, " +
+        "and 1 when one does not (its position is printed) or the trail could not be read",
+    )
+    .option(
+      "--expect-head <hash>",
+      "also require the trail to end at this hash, as 'audit head' printed it earlier: " +
+        "without it, events removed from the end are not detected",
+    )
+    .option(CONFIG_OPTION, CONFIG_HELP)
+    .action((options: AuditVerifyCommandOptions) => {
+      // A closed pipe must not end this command with 0: it answers for itself.
+      stopWatching();
+      outcome.code = auditVerifyCommand(
+        { config: options.config, expectHead: options.expectHead },
+        deps,
+      );
+    });
+
+  audit
+    .command("head")
+    .description(
+      "print the position and the hash of the last event, to be noted outside the database " +
+        "and given to 'audit verify --expect-head' later",
+    )
+    .option(CONFIG_OPTION, CONFIG_HELP)
+    .action((options: CommandOptions) => {
+      outcome.code = auditHeadCommand(options.config, deps);
     });
 
   try {
