@@ -141,12 +141,15 @@ export interface CallAuditor {
    * Records that an approval was asked for on behalf of a call that requires
    * one. Resolves with whether the call may go on waiting for it: `false`
    * when that could not be recorded and the gateway stops what it cannot
-   * record, and for a ticket that does not wait for an approval.
+   * record, and for a ticket that does not wait for an approval. A call that
+   * uses a grant, or waits for an approval an identical call asked for,
+   * records none; one that has to ask again records each approval.
    */
   approvalRequested(ticket: CallTicket, approval: RequestedApproval): Promise<boolean>;
   /**
-   * Records what became of the approval a call asked for. Only `granted` can
-   * let the call through, and it resolves with whether it does: the grant is
+   * Records what became of the approval a call waited for, whichever call
+   * asked for it. Only `granted` can let the call through, and it resolves
+   * with whether it does: the grant is
    * recorded as a second decision of the call, before anything is forwarded,
    * and a grant that cannot be recorded stops the call like any decision
    * that cannot. Every other settlement resolves with `false` and is
@@ -236,7 +239,7 @@ interface CallState {
    * Set while the call waits for a human: what the events about the
    * approval repeat of the call. Dropped once the approval is settled.
    */
-  approval: { readonly args: Partial<AuditEventInput>; id: string | undefined } | undefined;
+  approval: { readonly args: Partial<AuditEventInput> } | undefined;
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -442,17 +445,16 @@ export function createAuditor(options: AuditorOptions): Auditor {
       identity: { ...identity, argsFingerprint: args.argsFingerprint ?? null },
       decision: stopped === undefined ? wanted : "error",
       stopped,
-      approval: asks && proceed ? { args, id: undefined } : undefined,
+      approval: asks && proceed ? { args } : undefined,
     });
     return ticket;
   }
 
   async function requested(ticket: CallTicket, approval: RequestedApproval): Promise<boolean> {
     const call = calls.get(ticket);
-    if (call?.approval === undefined || call.approval.id !== undefined || !UUID.test(approval.id)) {
+    if (call?.approval === undefined || !UUID.test(approval.id)) {
       return false;
     }
-    call.approval.id = approval.id;
     const recorded = await append({
       id: newId(),
       ts: now(),
@@ -489,8 +491,8 @@ export function createAuditor(options: AuditorOptions): Auditor {
       return false;
     }
     call.decision = `approval_${settlement.status}`;
-    // A grant is of the approval that was asked for on behalf of this call, and of no other.
-    if (settlement.status !== "granted" || approvalId === null || approvalId !== waiting.id) {
+    // The grant may be of an approval an identical call asked for: its id is what ties them.
+    if (settlement.status !== "granted" || approvalId === null) {
       if (settlement.status === "granted") {
         call.decision = "error";
         call.stopped = "approval_unavailable";

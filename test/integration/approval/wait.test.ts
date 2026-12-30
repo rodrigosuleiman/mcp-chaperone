@@ -121,7 +121,7 @@ interface Running {
 async function startBinary(
   store: Record<string, unknown>,
   approval: Record<string, unknown> = {},
-  options: { watch?: boolean; level?: string } = {},
+  options: { watch?: boolean; level?: string; actor?: string } = {},
 ): Promise<Running> {
   cases += 1;
   const directory = join(scratch, `case-${String(cases)}`);
@@ -136,7 +136,7 @@ async function startBinary(
       version: 1,
       upstream: { name: "fake", command: fake.command, args: fake.args, env: fake.env },
       policy: { path: "policy.yaml", watch: options.watch ?? false },
-      actor: { id: "tester" },
+      actor: { id: options.actor ?? "tester" },
       store,
       approval,
       logging: { level: options.level ?? "error" },
@@ -641,6 +641,296 @@ describe.skipIf(databaseUrl === undefined)("chaperone run: calls that require ap
       await relay.cut();
     }
   }, 60_000);
+});
+
+describe.skipIf(databaseUrl === undefined)("chaperone run: grants and shared approvals", () => {
+  const ARGS = { path: "/tmp/report.txt", options: { append: true, mode: "w" } };
+
+  /** The events of the trail about calls and approvals, once there are `count` of them. */
+  async function trail(store: Store, count: number): Promise<AuditEventRecord[]> {
+    return until(
+      async () => {
+        const events = (await store.listAudit({})).filter(
+          (event) => event.eventType !== "gateway_start" && event.eventType !== "gateway_stop",
+        );
+        return events.length >= count ? events : undefined;
+      },
+      `${String(count)} events about calls on record`,
+    );
+  }
+
+  /**
+   * Two identical calls, 1 and 2, that wait for one approval. Resolves with
+   * it once the gateway has both: a call it answers afterwards was read
+   * after them, and went through the trail after them.
+   */
+  async function twoWaiting(gateway: Running, store: Store): Promise<Approval> {
+    await gateway.harness.send(call(1, "write_file", ARGS));
+    await gateway.harness.send(call(2, "write_file", ARGS));
+    await trail(store, 3);
+    await gateway.harness.send(call("after", "echo", {}));
+    await gateway.answer("after");
+    const [shared] = await pendingApprovals(store);
+    expect(await store.listApprovals({})).toHaveLength(1);
+    if (shared === undefined) {
+      throw new Error("there is no pending approval");
+    }
+    return shared;
+  }
+
+  /** Asks without waiting, has the approval approved, and returns it. */
+  async function approvedBefore(
+    gateway: Running,
+    store: Store,
+    grantTtlSeconds = 300,
+  ): Promise<Approval> {
+    await gateway.harness.send(call("first", "at_once", ARGS));
+    const [approval] = await pendingApprovals(store);
+    expect(await gateway.answer("first")).toEqual(denial("first", pendingText(approval?.id ?? "")));
+    const decided = await store.decideApproval(
+      approval?.id ?? "",
+      { action: "approve", approver: "bob", grantTtlSeconds, forbidSelfApproval: true },
+      new Date(),
+    );
+    if (!decided.ok) {
+      throw new Error(`the approval was not approved: ${decided.reason}`);
+    }
+    return decided.approval;
+  }
+
+  it("AW-05 AW-08 AW-26 AW-27 approved after the wait was over: the identical call, its keys in another order, is forwarded and nobody is asked again", async () => {
+    const { schema, store } = await database();
+    const gateway = await startBinary({ driver: "postgres", url: schema.url });
+    const approval = await approvedBefore(gateway, store);
+    expect(gateway.received()).toEqual([]);
+
+    const retry = call(2, "at_once", { options: { mode: "w", append: true }, path: ARGS.path });
+    await gateway.harness.send(retry);
+    // What goes out is the retry as it was evaluated, not the call that was asked about.
+    const forwarded = JSON.stringify(retry);
+    expect(await gateway.answer(2)).toEqual({
+      jsonrpc: "2.0",
+      id: 2,
+      result: { line: Buffer.from(forwarded).toString("base64") },
+    });
+    expect(gateway.received()).toEqual([forwarded]);
+    await gateway.harness.close({ timeoutMs: WAIT_MS });
+
+    const events = await store.listAudit({});
+    expect(summary(events)).toEqual([
+      ["call_decision", "approval_pending", null],
+      ["approval_requested", "approval_pending", null],
+      ["call_completed", "approval_pending", "not_forwarded"],
+      // The retry: it asked for nothing, and the grant it used is on record before it went out.
+      ["call_decision", "approval_pending", null],
+      ["call_decision", "approval_granted", null],
+      ["call_completed", "approval_granted", "forwarded_ok"],
+    ]);
+    const [, , requested, , second, granted, completed] = events;
+    expect([granted?.approvalId, completed?.approvalId]).toEqual([approval.id, approval.id]);
+    expect(new Set([second?.callId, granted?.callId, completed?.callId]).size).toBe(1);
+    expect(second?.callId).not.toBe(requested?.callId);
+    expect(second?.argsFingerprint).toBe(approval.fingerprint);
+    expect(await store.listApprovals({})).toHaveLength(1);
+    expect(await store.getApproval(approval.id)).toMatchObject({
+      status: "consumed",
+      consumedByInstance: events[0]?.gatewayInstance,
+    });
+  }, 30_000);
+
+  it("AW-06 a third identical call, after the grant was used, asks again", async () => {
+    const { schema, store } = await database();
+    const gateway = await startBinary({ driver: "postgres", url: schema.url });
+    const approval = await approvedBefore(gateway, store);
+    await gateway.harness.send(call(2, "at_once", ARGS));
+    expect(await gateway.answer(2)).toMatchObject({
+      result: { line: expect.any(String) as string },
+    });
+
+    await gateway.harness.send(call(3, "at_once", ARGS));
+    const [again] = await pendingApprovals(store);
+    expect(again?.id).not.toBe(approval.id);
+    expect(await gateway.answer(3)).toEqual(denial(3, pendingText(again?.id ?? "")));
+    expect(gateway.received()).toHaveLength(1);
+  }, 30_000);
+
+  it("AW-07 a call with other arguments does not use the grant, and the grant stays for the call it was given to", async () => {
+    const { schema, store } = await database();
+    const gateway = await startBinary({ driver: "postgres", url: schema.url });
+    const approval = await approvedBefore(gateway, store);
+    const variations = [
+      { ...ARGS, path: "/etc/passwd" },
+      { ...ARGS, extra: true },
+      { ...ARGS, path: `${ARGS.path} ` },
+      { path: ARGS.path },
+    ];
+    for (const [n, args] of variations.entries()) {
+      await gateway.harness.send(call(10 + n, "at_once", args));
+      const answer = (await gateway.answer(10 + n)) as { result: { content: { text: string }[] } };
+      expect(answer.result.content[0]?.text).toContain("is still pending");
+      expect(answer.result.content[0]?.text).not.toContain(approval.id);
+    }
+    expect(await pendingApprovals(store, variations.length)).toHaveLength(variations.length);
+    expect(gateway.received()).toEqual([]);
+    expect(await store.getApproval(approval.id)).toMatchObject({ status: "approved" });
+    // The call it was given to still goes through.
+    await gateway.harness.send(call(2, "at_once", ARGS));
+    expect(await gateway.answer(2)).toMatchObject({
+      result: { line: expect.any(String) as string },
+    });
+  }, 30_000);
+
+  it("AW-09 the identical call of a gateway that runs for another actor does not use the grant", async () => {
+    const { schema, store } = await database();
+    const gateway = await startBinary({ driver: "postgres", url: schema.url });
+    const approval = await approvedBefore(gateway, store);
+    const other = await startBinary(
+      { driver: "postgres", url: schema.url },
+      {},
+      { actor: "other" },
+    );
+    await other.harness.send(call(2, "at_once", ARGS));
+    const [theirs] = await pendingApprovals(store);
+    expect(theirs).toMatchObject({ actor: "other", fingerprint: approval.fingerprint });
+    expect(await other.answer(2)).toEqual(denial(2, pendingText(theirs?.id ?? "")));
+    expect(other.received()).toEqual([]);
+    expect(await store.getApproval(approval.id)).toMatchObject({ status: "approved" });
+  }, 30_000);
+
+  it("AW-10 a grant that ran out is not used: the call asks again", async () => {
+    const { schema, store } = await database();
+    const gateway = await startBinary({ driver: "postgres", url: schema.url });
+    const approval = await approvedBefore(gateway, store, 1);
+    await until(
+      async () => (await store.findGrant(approval.fingerprint, "tester", new Date())) === null,
+      "the grant to run out",
+    );
+    await gateway.harness.send(call(2, "at_once", ARGS));
+    const [again] = await pendingApprovals(store);
+    expect(again?.id).not.toBe(approval.id);
+    expect(await gateway.answer(2)).toEqual(denial(2, pendingText(again?.id ?? "")));
+    expect(gateway.received()).toEqual([]);
+    expect(await store.getApproval(approval.id)).toMatchObject({ consumedAt: null });
+  }, 30_000);
+
+  it("AW-12 AW-13 two identical calls at once share one approval; approved, one is forwarded and the other asks again", async () => {
+    const { schema, store } = await database();
+    const gateway = await startBinary({ driver: "postgres", url: schema.url });
+    await gateway.harness.send(call(1, "write_file", ARGS));
+    await gateway.harness.send(call(2, "write_file", ARGS));
+    // Two decisions, one request.
+    expect(summary(await trail(store, 3)).sort()).toEqual([
+      ["approval_requested", "approval_pending", null],
+      ["call_decision", "approval_pending", null],
+      ["call_decision", "approval_pending", null],
+    ]);
+    const [shared] = await pendingApprovals(store);
+    expect(await store.listApprovals({})).toHaveLength(1);
+    expect(gateway.harness.messages()).toEqual([]);
+
+    await approve(store, shared?.id ?? "");
+    const [again] = await pendingApprovals(store);
+    expect(again?.id).not.toBe(shared?.id);
+    expect(again).toMatchObject({ fingerprint: shared?.fingerprint, actor: "tester" });
+    await until(() => gateway.received().length === 1, "one call to be forwarded");
+    const through = JSON.parse(gateway.received()[0] ?? "null") as Message;
+    expect(await gateway.answer(through["id"] as number)).toMatchObject({
+      result: { line: expect.any(String) as string },
+    });
+    // The other call waits for the approval it asked for in its turn.
+    const held = through["id"] === 1 ? 2 : 1;
+    await deny(store, again?.id ?? "");
+    expect(await gateway.answer(held)).toEqual(
+      denial(held, `A human reviewer denied this action (approval: ${again?.id ?? ""}).`),
+    );
+    expect(gateway.received()).toHaveLength(1);
+    expect(await store.getApproval(shared?.id ?? "")).toMatchObject({ status: "consumed" });
+    await gateway.harness.close({ timeoutMs: WAIT_MS });
+    const events = await store.listAudit({});
+    expect(events.filter((event) => event.eventType === "approval_requested")).toHaveLength(2);
+    expect(summary(events.filter((event) => event.eventType === "call_completed")).sort()).toEqual([
+      ["call_completed", "approval_denied", "not_forwarded"],
+      ["call_completed", "approval_granted", "forwarded_ok"],
+    ]);
+  }, 30_000);
+
+  it("AW-12 AW-13 two gateways of one actor share the approval of an identical call, and one of them uses the grant", async () => {
+    const { schema, store } = await database();
+    const gateways = [
+      await startBinary({ driver: "postgres", url: schema.url }),
+      await startBinary({ driver: "postgres", url: schema.url }),
+    ] as const;
+    await Promise.all(gateways.map((gateway) => gateway.harness.send(call(1, "write_file", ARGS))));
+    await trail(store, 3);
+    const [shared] = await pendingApprovals(store);
+    expect(await store.listApprovals({})).toHaveLength(1);
+
+    await approve(store, shared?.id ?? "");
+    const [again] = await pendingApprovals(store);
+    expect(again?.id).not.toBe(shared?.id);
+    await until(
+      () => gateways.some((gateway) => gateway.received().length === 1),
+      "one gateway to forward the call",
+    );
+    expect(gateways.map((gateway) => gateway.received().length).sort()).toEqual([0, 1]);
+    expect(await store.listApprovals({})).toHaveLength(2);
+  }, 30_000);
+
+  it("AW-18 AW-26 one of two calls that wait for an approval is cancelled: the approval stays, and the other call is forwarded once it is approved", async () => {
+    const { schema, store } = await database();
+    const gateway = await startBinary({ driver: "postgres", url: schema.url });
+    const shared = await twoWaiting(gateway, store);
+    await gateway.harness.send({
+      jsonrpc: "2.0",
+      method: "notifications/cancelled",
+      params: { requestId: 1 },
+    });
+    const events = await until(async () => {
+      const ended = (await store.listAudit({})).filter(
+        (event) => event.eventType === "call_completed" && event.requestId === "n:1",
+      );
+      return ended.length === 1 ? ended : undefined;
+    }, "the cancelled call to be on record");
+    expect(events[0]).toMatchObject({
+      decision: "approval_cancelled",
+      outcome: "not_forwarded",
+      approvalId: shared.id,
+    });
+    expect(await store.getApproval(shared.id)).toMatchObject({ status: "pending" });
+
+    await approve(store, shared.id);
+    expect(await gateway.answer(2)).toMatchObject({
+      result: { line: expect.any(String) as string },
+    });
+    const forwarded = gateway.received().map((line) => (JSON.parse(line) as Message)["id"]);
+    expect(forwarded).toEqual(["after", 2]);
+    expect(gateway.harness.messages().map((message) => (message as Message)["id"])).toEqual([
+      "after",
+      2,
+    ]);
+    expect(await store.listApprovals({})).toHaveLength(1);
+  }, 30_000);
+
+  it("AW-18 both calls that wait for an approval are cancelled: the approval is cancelled with the last", async () => {
+    const { schema, store } = await database();
+    const gateway = await startBinary({ driver: "postgres", url: schema.url });
+    const shared = await twoWaiting(gateway, store);
+    for (const requestId of [2, 1]) {
+      await gateway.harness.send({
+        jsonrpc: "2.0",
+        method: "notifications/cancelled",
+        params: { requestId },
+      });
+    }
+    await until(
+      async () => (await store.getApproval(shared.id))?.status === "cancelled",
+      "the approval to be cancelled",
+    );
+    expect(gateway.received()).toHaveLength(1);
+    expect(gateway.harness.messages().map((message) => (message as Message)["id"])).toEqual([
+      "after",
+    ]);
+  }, 30_000);
 });
 
 describe("chaperone run: calls that require approval with the memory store", () => {

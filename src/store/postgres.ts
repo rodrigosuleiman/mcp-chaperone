@@ -10,6 +10,7 @@ import {
   checkApprovalId,
   checkInstance,
   checkLookup,
+  checkMaxPending,
   checkMaxWaiters,
   checkNow,
   checkWait,
@@ -45,6 +46,7 @@ import type {
   AuditFilter,
   DecideResult,
   NewApproval,
+  OpenedApproval,
   Store,
   StoreProblem,
 } from "./types.js";
@@ -85,6 +87,12 @@ const ITERATE_PAGE_SIZE = 500;
  */
 const APPEND_LOCK = 0x6d63_7001;
 const MIGRATION_LOCK = 0x6d63_7002;
+/**
+ * First key of the lock that calls asking for an approval take. The second
+ * key is derived from the schema and the actor: calls of different actors
+ * do not wait for each other.
+ */
+const OPEN_APPROVAL_LOCK = 0x6d63_7003;
 
 export interface PostgresStoreOptions {
   /** `postgres://` or `postgresql://` connection URL. Never logged and never part of an error. */
@@ -445,6 +453,25 @@ function approverOf(row: Row): Approver {
 
 function escapedOrNull(value: string | null): string | null {
   return value === null ? null : escapeText(value);
+}
+
+/** The values of an insert into `approvals`, in the order of {@link INSERT_APPROVAL}. */
+function approvalValues(approval: Approval, argsRedactedText: string): unknown[] {
+  return [
+    approval.id,
+    approval.createdAt.toISOString(),
+    approval.expiresAt.toISOString(),
+    escapeText(approval.actor),
+    escapeText(approval.upstream),
+    escapeText(approval.tool),
+    escapeText(approval.fingerprint),
+    escapeJsonText(argsRedactedText),
+    approval.argsTruncated,
+    escapeText(approval.ruleId),
+    escapeText(approval.policyHash),
+    escapedOrNull(approval.reason),
+    approval.allowedApprovers === null ? null : approval.allowedApprovers.map(escapeText),
+  ];
 }
 
 /** The values of an insert into `audit_events`, in the order of {@link INSERT_AUDIT}. */
@@ -964,23 +991,52 @@ export function createPostgresStore(options: PostgresStoreOptions): Store {
     createApproval: async (input: NewApproval) => {
       const { approval, argsRedactedText } = prepareApproval(input);
       return withClient(async (client) => {
-        const [inserted] = await rows(client, INSERT_APPROVAL, [
-          approval.id,
-          approval.createdAt.toISOString(),
-          approval.expiresAt.toISOString(),
-          escapeText(approval.actor),
-          escapeText(approval.upstream),
-          escapeText(approval.tool),
-          escapeText(approval.fingerprint),
-          escapeJsonText(argsRedactedText),
-          approval.argsTruncated,
-          escapeText(approval.ruleId),
-          escapeText(approval.policyHash),
-          escapedOrNull(approval.reason),
-          approval.allowedApprovers === null ? null : approval.allowedApprovers.map(escapeText),
-        ]);
+        const [inserted] = await rows(
+          client,
+          INSERT_APPROVAL,
+          approvalValues(approval, argsRedactedText),
+        );
         // An insert that did not fail answers with the row.
         return approvalOf({ ...inserted });
+      });
+    },
+
+    openApproval: async (input: NewApproval, maxPending: number) => {
+      const { approval, argsRedactedText } = prepareApproval(input);
+      const most = checkMaxPending(maxPending);
+      const actor = escapeText(approval.actor);
+      const at = approval.createdAt.toISOString();
+      return withClient(async (client): Promise<OpenedApproval> => {
+        await rows(client, "BEGIN");
+        // One actor's calls take turns, whichever process they come from: what the lookup and
+        // the count see cannot change before the insert is committed.
+        await rows(
+          client,
+          "SELECT pg_advisory_xact_lock($1, COALESCE(hashtext(current_schema() || chr(10) || $2::text), 0))",
+          [OPEN_APPROVAL_LOCK, actor],
+        );
+        // Statements of their own: they must see what was committed while the lock was awaited.
+        const existing = firstApproval(
+          await rows(client, FIND_PENDING, [escapeText(approval.fingerprint), actor, at]),
+        );
+        if (existing !== null) {
+          await rows(client, "COMMIT");
+          return { outcome: "existing", approval: existing };
+        }
+        const [counted] = await rows(client, COUNT_PENDING, [actor, at]);
+        // An aggregate always answers with one row.
+        if (integerOf({ ...counted }, "count") >= most) {
+          await rows(client, "COMMIT");
+          return { outcome: "limit", approval: null };
+        }
+        const [inserted] = await rows(
+          client,
+          INSERT_APPROVAL,
+          approvalValues(approval, argsRedactedText),
+        );
+        await rows(client, "COMMIT");
+        // An insert that did not fail answers with the row.
+        return { outcome: "created", approval: approvalOf({ ...inserted }) };
       });
     },
 

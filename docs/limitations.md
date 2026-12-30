@@ -188,13 +188,27 @@ them before use reads something else, and the policy has no way to know.
 - **The reviewer sees the redacted arguments, and approves the real ones.** What is kept and
   shown of a call is what the audit trail keeps: secrets replaced, long values cut. The
   approval covers the call as it was evaluated, identified by its fingerprint.
-- **`approval.max_pending` is checked before the approval is created, not together with it.**
-  Two gateway processes running for the same actor can each find room and go over the limit
-  by as many calls as arrive at the same moment.
-- **An approval that could not be cancelled stays pending until it expires.** When the client
-  cancels a waiting call, or goes away, while the database cannot be reached, the gateway has
-  no way to cancel the approval. Somebody can still approve it within `approval.ttl_seconds`.
-  Nothing is forwarded on it: the call it was asked for is over.
+- **An approval covers the next identical call, whoever sends it.** A grant is found by the
+  fingerprint of the call and the actor, not by the request that asked for it. A call that
+  was approved after the client gave up, or after it was cancelled, lets through the next
+  call of the same actor with the same server, tool and arguments that arrives within
+  `approval.grant_ttl_seconds`, once. Keep that time short.
+- **An approval that was not cancelled stays pending until it expires.** A gateway cancels an
+  approval only when it asked for it itself and the last of its calls that wait for it is
+  cancelled. An approval is therefore left pending, for up to `approval.ttl_seconds`, when the
+  cancelled call was waiting for an approval another gateway process asked for, when the
+  database cannot be reached at that moment, and when the gateway that asked has forgotten it
+  (it remembers the last 1,000 it asked for). Somebody can still approve it, and the approval
+  then covers the next identical call, as above.
+- **Calls in other gateway processes are not counted when an approval is cancelled.** A
+  gateway knows which of its own calls wait for an approval, not which calls of another
+  process do. When the gateway that asked for an approval cancels it, an identical call that
+  waits for it in another process of the same actor is told that the request ended without a
+  decision, and asks again when it is repeated.
+- **Calls of one actor that require approval take turns in the database.** Looking for a
+  pending approval, counting against `approval.max_pending` and creating the approval happen
+  under one lock per actor, held for those three statements. This is what keeps the limit
+  exact; it also means such calls of one actor do not start their wait in parallel.
 - **A database outage during a wait is noticed when the wait ends.** The gateway keeps waiting
   and looking; it answers the call when its wait is over, with a denial if the approval cannot
   be read by then.
@@ -204,7 +218,6 @@ them before use reads something else, and the policy has no way to know.
 
 ## Not built yet
 
-Deciding an approval (the commands and the web interface an approver uses), using an approval
-that was given after the call's wait ran out, notifications about new approvals, and
-everything about a transport other than stdio. Until an approval can be decided, a call that
+Deciding an approval (the commands and the web interface an approver uses), notifications
+about new approvals, and everything about a transport other than stdio. Until an approval can be decided, a call that
 requires one is held for its wait and then answered as pending.

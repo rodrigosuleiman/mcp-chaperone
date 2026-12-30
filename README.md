@@ -397,14 +397,17 @@ message that is not a tool call, is left alone.
 A call that matches a `require_approval` rule is neither forwarded nor denied on the spot. The
 gateway asks a human and holds the call:
 
-1. It records an **approval** in the database, as pending: on whose behalf the call is made
+1. It looks for an approval of the same call that somebody gave already, and for one that
+   somebody is being asked for ([below](#the-same-call-again)). When there is neither, it
+   records an **approval** in the database, as pending: on whose behalf the call is made
    (`actor.id`), the server, the tool, the arguments as they are
    [redacted for the audit trail](#the-audit-trail), the rule with its `reason`, who may decide
    (the rule's `approvers`), and the fingerprint of the call, a SHA-256 over the server, the
    tool and the arguments exactly as they were evaluated. The arguments themselves are not
    kept. The audit trail gets an `approval_requested` event.
-2. It waits for the decision: for the `wait_seconds` of the rule, or else for
-   `approval.wait_seconds` (45 by default), and never past the time the approval expires
+2. It waits for the decision: until the `wait_seconds` of the rule, or else
+   `approval.wait_seconds` (45 by default), have passed since the call arrived, and never past
+   the time the approval expires
    (`approval.ttl_seconds` after it was asked for, 900 by default). Keep the wait below the
    request timeout of the client, which is 60 seconds in the official SDKs
    ([protocol notes](docs/protocol-notes.md#9-default-request-timeouts)), or the client gives up
@@ -413,7 +416,7 @@ gateway asks a human and holds the call:
 
 | What happened                                             | What the client gets                                                                                                                                            | Reaches the server |
 | --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------ |
-| approved within the wait                                  | the server's answer, byte for byte                                                                                                                              | yes                |
+| approved, within the wait or before the call was repeated | the server's answer, byte for byte                                                                                                                              | yes                |
 | approved, and the policy in force by then denies the call | the denial of that policy                                                                                                                                       | no                 |
 | denied by an approver                                     | `A human reviewer denied this action (approval: <id>).`                                                                                                         | no                 |
 | nobody decided within the wait                            | `This action requires human approval and is still pending (approval: <id>). Do not change the arguments. Retry the exact same call after it has been approved.` | no                 |
@@ -441,7 +444,8 @@ gateway asks a human and holds the call:
 - **A cancellation ends the wait.** The approval is cancelled, which is final: nobody can
   approve it afterwards. Nothing is sent to the server, not even the cancellation, because the
   server never saw the call. The same happens to every waiting call when the client closes its
-  end or the gateway is stopped.
+  end or the gateway is stopped. An approval that other calls share is cancelled with the last
+  of them ([below](#the-same-call-again)).
 - **Progress.** While a call waits, a client that sent a `progressToken` with it gets a
   `notifications/progress` every 10 seconds, counting up from 1, with the message
   `Waiting for human approval.`. None is sent without a token, or once the call was answered or
@@ -457,11 +461,43 @@ gateway asks a human and holds the call:
 - With `store.driver: memory` there is nowhere to keep an approval: the call is denied at once
   with the text `approvals require the postgres store`.
 
+### The same call again
+
+Two calls are the same call when they have the same fingerprint and the same actor: the same
+server, the same tool and the same arguments, on behalf of the same `actor.id`. The order of
+the keys in the arguments does not matter. Anything else does: another value, one more or one
+less key, a space more in a string, another tool, another actor.
+
+- **A call that was approved after its wait ran out goes through when it is repeated.** The
+  approval stays `approved` for `approval.grant_ttl_seconds` after the decision (the grant).
+  The same call, arriving within that time, uses the grant and is forwarded without anybody
+  being asked again. This is what the answer `still pending ... Retry the exact same call
+after it has been approved` is for. What is forwarded is the repeated call as it was
+  evaluated when it arrived, under the policy in force then: a policy that denies it by then
+  denies it, and the grant is left to run out.
+- **A grant lets one call through.** Using it is the one conditional statement described
+  above: of any number of identical calls that arrive together, from one gateway process or
+  from several, exactly one is forwarded. The others ask like a call nobody approved. A third
+  identical call, after the grant was used, asks again; so does one that arrives after the
+  grant ran out.
+- **Identical calls share one pending approval.** A call whose approval is still pending is
+  not asked about twice: the second call waits for the approval of the first, for its own
+  wait. Finding the pending approval or creating one is a single step in the database, taken
+  in turn by the calls of one actor, so identical calls from several gateway processes share
+  one approval too, and `approval.max_pending` cannot be passed by asking at the same time. A
+  call that joins an approval adds no `approval_requested` event; its `call_decision` and
+  `call_completed` events carry the fingerprint and, at the end, the id of the approval.
+- **When the shared approval is approved, one call goes on and the others ask again.** The
+  ones that did not get the grant create a new approval (with an `approval_requested` event of
+  their own) and wait for it for what is left of their wait. A call does this at most 8 times.
+- **A cancelled call takes the approval with it only when no identical call is waiting.** The
+  gateway cancels an approval it asked for when the last of its calls that wait for it is
+  cancelled. It leaves alone an approval that another gateway process asked for.
+
 **Not built yet.** Nothing can decide an approval yet: the commands an approver approves and
-denies with, and the web page, come next. A call repeated after its wait ran out asks again
-instead of finding the approval that was asked for before. No notification is sent when an
-approval is asked for. Until these exist, a `require_approval` rule holds a call for its wait
-and then says it is pending.
+denies with, and the web page, come next. No notification is sent when an approval is asked
+for. Until these exist, a `require_approval` rule holds a call for its wait and then says it
+is pending.
 
 ## What the client sees of `tools/list`
 

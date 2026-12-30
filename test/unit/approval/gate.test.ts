@@ -7,7 +7,9 @@ import {
   approvalDeniedText,
   approvalPendingText,
   createApprovalGate,
+  MAX_APPROVALS_PER_ASK,
   MAX_GATE_WAIT_SECONDS,
+  MAX_REMEMBERED_APPROVALS,
 } from "../../../src/approval/index.js";
 import type {
   ApprovalAnswer,
@@ -22,6 +24,7 @@ import { createMemoryStore, StoreError } from "../../../src/store/index.js";
 import type { Approval, Store } from "../../../src/store/index.js";
 
 const INSTANCE = "00000000-0000-4000-8000-000000000001";
+const OTHER_INSTANCE = "00000000-0000-4000-8000-0000000000ff";
 const POLICY_HASH = "a".repeat(64);
 const START = Date.UTC(2026, 11, 29, 12, 0, 0);
 const WAIT_MS = 3000;
@@ -90,8 +93,8 @@ function setup(
   const waits: number[] = [];
   const gate = createApprovalGate({
     store: {
-      countPending: (actor, at) => store.countPending(actor, at),
-      createApproval: (input) => store.createApproval(input),
+      findGrant: (print, actor, at) => store.findGrant(print, actor, at),
+      openApproval: (input, most) => store.openApproval(input, most),
       getApproval: (id) => store.getApproval(id),
       waitForChange: (id, timeoutMs, signal) => {
         waits.push(timeoutMs);
@@ -257,17 +260,18 @@ describe("createApprovalGate, asking", () => {
 
   it("counts absent and null arguments as an empty object, and says when what it keeps was cut", async () => {
     const s = setup({ redactor: redactorOf(64) });
-    expect(await s.ask({ arguments: undefined, waitSeconds: 0 })).toMatchObject({
-      outcome: "pending",
-    });
-    expect(await s.ask({ arguments: null, waitSeconds: 0 })).toMatchObject({ outcome: "pending" });
+    const absent = await s.ask({ arguments: undefined, waitSeconds: 0 });
+    expect(absent).toMatchObject({ outcome: "pending" });
+    // The same call as far as anybody can tell: it shares the approval.
+    expect(await s.ask({ arguments: null, waitSeconds: 0 })).toEqual(absent);
+    expect(await s.ask({ arguments: {}, waitSeconds: 0 })).toEqual(absent);
     expect(await s.ask({ arguments: { text: "x".repeat(500) }, waitSeconds: 0 })).toMatchObject({
       outcome: "pending",
     });
-    const [none, nothing, cut] = s.requested;
+    expect(s.requested).toHaveLength(2);
+    const [none, cut] = s.requested;
     const empty = fingerprint({ upstream: "files", tool: "write_file", arguments: {} });
     expect(none).toMatchObject({ fingerprint: empty, argsRedacted: {}, argsTruncated: false });
-    expect(nothing).toMatchObject({ fingerprint: empty, argsRedacted: {}, argsTruncated: false });
     expect(cut).toMatchObject({ argsTruncated: true, reason: "Writes are reviewed." });
     expect(JSON.stringify(cut?.argsRedacted).length).toBeLessThanOrEqual(64);
   });
@@ -374,16 +378,35 @@ describe("createApprovalGate, asking", () => {
     expect(await s.ask()).toEqual({ outcome: "closed", approvalId: s.requested[0]?.id });
   });
 
-  it("a grant somebody else used first is closed, not granted", async () => {
+  it("a grant that is gone when the call gets to it makes the call ask again, within the same wait", async () => {
     const s = setup({}, (store) => ({
+      waitForChange: async (id, timeoutMs, signal) => {
+        s.waits.push(timeoutMs);
+        if (s.waits.length > 1) {
+          // Nobody decides the second approval.
+          return null;
+        }
+        await s.approve(id);
+        s.advance(20_000);
+        return store.waitForChange(id, 0, signal);
+      },
       consumeGrant: async (id, _instance, at) => {
-        expect(await store.consumeGrant(id, "00000000-0000-4000-8000-0000000000ff", at)).toBe(true);
+        expect(await store.consumeGrant(id, OTHER_INSTANCE, at)).toBe(true);
         return store.consumeGrant(id, INSTANCE, at);
       },
     }));
-    const asking = s.ask();
-    await s.approve((await s.created()).id);
-    expect(await asking).toMatchObject({ outcome: "closed" });
+    const answer = await s.ask({ waitSeconds: 60 });
+    expect(s.requested).toHaveLength(2);
+    expect(answer).toEqual({ outcome: "pending", approvalId: s.requested[1]?.id });
+    // The second wait is what was left of the first.
+    expect(s.waits).toEqual([60_000, 40_000]);
+    expect(await s.store.getApproval(s.requested[0]?.id ?? "")).toMatchObject({
+      status: "consumed",
+      consumedByInstance: OTHER_INSTANCE,
+    });
+    expect(await s.store.getApproval(s.requested[1]?.id ?? "")).toMatchObject({
+      status: "pending",
+    });
   });
 
   it("an approval cancelled by somebody else is closed", async () => {
@@ -510,6 +533,447 @@ describe("createApprovalGate, asking", () => {
   );
 });
 
+describe("createApprovalGate, grants", () => {
+  /** Asks without waiting, has the approval approved, and returns its id. */
+  async function approvedBefore(s: Setup, overrides: Partial<ApprovalAsk> = {}): Promise<string> {
+    const answer = await s.ask({ waitSeconds: 0, ...overrides });
+    expect(answer.outcome).toBe("pending");
+    await s.approve(answer.approvalId ?? "");
+    return answer.approvalId ?? "";
+  }
+
+  it("AW-05 approved after the wait was over: the identical call uses the grant and asks nobody", async () => {
+    const s = setup();
+    const approvalId = await approvedBefore(s);
+    s.advance(10_000);
+    const answer = await s.ask();
+    expect(answer).toEqual({ outcome: "granted", approvalId });
+    expect(Object.isFrozen(answer)).toBe(true);
+    // Nothing was created, nobody was told and nothing was waited for.
+    expect(s.requested).toHaveLength(1);
+    expect(s.waits).toEqual([]);
+    expect(await s.store.listApprovals({})).toHaveLength(1);
+    expect(await s.store.getApproval(approvalId)).toMatchObject({
+      status: "consumed",
+      consumedAt: new Date(START + 10_000),
+      consumedByInstance: INSTANCE,
+    });
+  });
+
+  it("AW-06 a third identical call, after the grant was used, asks again", async () => {
+    const s = setup();
+    const approvalId = await approvedBefore(s);
+    expect(await s.ask()).toEqual({ outcome: "granted", approvalId });
+    const third = await s.ask({ waitSeconds: 0 });
+    expect(third.outcome).toBe("pending");
+    expect(third.approvalId).not.toBe(approvalId);
+    expect(s.requested.map((approval) => approval.id)).toEqual([approvalId, third.approvalId]);
+  });
+
+  it.each([
+    ["another value", { path: "/tmp/other.txt", password: "hunter2" }],
+    ["one more key", { path: "/tmp/report.txt", password: "hunter2", mode: "w" }],
+    ["one more space", { path: "/tmp/report.txt ", password: "hunter2" }],
+    ["one key less", { path: "/tmp/report.txt" }],
+  ])("AW-07 a call with %s does not use the grant", async (_name, changed) => {
+    const s = setup();
+    const approvalId = await approvedBefore(s);
+    const answer = await s.ask({ waitSeconds: 0, arguments: changed });
+    expect(answer.outcome).toBe("pending");
+    expect(answer.approvalId).not.toBe(approvalId);
+    // The grant is still there for the call it was given to.
+    expect(await s.store.getApproval(approvalId)).toMatchObject({ status: "approved" });
+  });
+
+  it("AW-07 a call of another tool with the same arguments does not use the grant", async () => {
+    const s = setup();
+    const approvalId = await approvedBefore(s);
+    const answer = await s.ask({ waitSeconds: 0, tool: "delete_file" });
+    expect(answer.outcome).toBe("pending");
+    expect(await s.store.getApproval(approvalId)).toMatchObject({ status: "approved" });
+  });
+
+  it("AW-08 the same arguments with their keys in another order use the grant", async () => {
+    const s = setup();
+    const approvalId = await approvedBefore(s, {
+      arguments: { path: "/tmp/report.txt", options: { append: true, mode: "w" } },
+    });
+    const answer = await s.ask({
+      arguments: { options: { mode: "w", append: true }, path: "/tmp/report.txt" },
+    });
+    expect(answer).toEqual({ outcome: "granted", approvalId });
+  });
+
+  it.each([
+    ["actor", { actor: "carol" }],
+    ["upstream", { upstream: "other-files" }],
+  ])("AW-09 the identical call of another %s does not use the grant", async (_name, other) => {
+    const s = setup();
+    const approvalId = await approvedBefore(s);
+    const told: Approval[] = [];
+    const gate = createApprovalGate({
+      store: s.store,
+      redactor: redactorOf(),
+      actor: "alice",
+      upstream: "files",
+      instance: OTHER_INSTANCE,
+      ttlSeconds: 900,
+      maxPending: 3,
+      now: () => s.now(),
+      ...other,
+    });
+    const answer = await gate.ask(
+      {
+        tool: "write_file",
+        arguments: { path: "/tmp/report.txt", password: "hunter2" },
+        ruleId: "reviewed",
+        policyHash: POLICY_HASH,
+        reason: undefined,
+        waitSeconds: 0,
+        approvers: undefined,
+      },
+      {
+        signal: new AbortController().signal,
+        onRequested: (approval) => {
+          told.push(approval);
+          return Promise.resolve(true);
+        },
+      },
+    );
+    expect(answer).toEqual({ outcome: "pending", approvalId: told[0]?.id });
+    expect(answer.approvalId).not.toBe(approvalId);
+    expect(await s.store.getApproval(approvalId)).toMatchObject({ status: "approved" });
+  });
+
+  it("AW-10 a grant that ran out is not used: the call asks again", async () => {
+    const s = setup();
+    const approvalId = await approvedBefore(s);
+    // Approved with a grant of 300 seconds.
+    s.advance(300_000);
+    const answer = await s.ask({ waitSeconds: 0 });
+    expect(answer.outcome).toBe("pending");
+    expect(answer.approvalId).not.toBe(approvalId);
+    expect(await s.store.getApproval(approvalId)).toMatchObject({
+      status: "approved",
+      consumedAt: null,
+    });
+  });
+
+  it("a grant is used one second before it runs out", async () => {
+    const s = setup();
+    const approvalId = await approvedBefore(s);
+    s.advance(299_000);
+    expect(await s.ask()).toEqual({ outcome: "granted", approvalId });
+  });
+
+  it("of two identical calls that find one grant, one uses it and the other asks", async () => {
+    const s = setup({}, () => ({ waitForChange: () => Promise.resolve(null) }));
+    const approvalId = await approvedBefore(s);
+    const answers = await Promise.all([s.ask(), s.ask()]);
+    expect(answers.map((answer) => answer.outcome).sort()).toEqual(["granted", "pending"]);
+    const asked = answers.find((answer) => answer.outcome === "pending");
+    expect(asked?.approvalId).not.toBe(approvalId);
+    expect(s.requested).toHaveLength(2);
+  });
+
+  it("a call withdrawn while its grant was being looked up leaves the grant unused", async () => {
+    const controller = new AbortController();
+    let withdraw = false;
+    const s = setup({}, (store) => ({
+      findGrant: async (print, actor, at) => {
+        if (withdraw) {
+          controller.abort();
+        }
+        return store.findGrant(print, actor, at);
+      },
+    }));
+    const approvalId = await approvedBefore(s);
+    withdraw = true;
+    expect(await s.ask({}, { signal: controller.signal })).toEqual({
+      outcome: "cancelled",
+      approvalId: undefined,
+    });
+    expect(await s.store.getApproval(approvalId)).toMatchObject({ status: "approved" });
+  });
+
+  it("AW-32 a store that fails at using a grant it found: unavailable, never granted", async () => {
+    const s = setup({}, () => ({
+      consumeGrant: () => Promise.reject(new StoreError("unavailable")),
+    }));
+    await approvedBefore(s);
+    expect(await s.ask()).toEqual({ outcome: "unavailable", approvalId: undefined });
+    expect(s.requested).toHaveLength(1);
+  });
+});
+
+describe("createApprovalGate, calls that share an approval", () => {
+  it("AW-12 two identical calls at the same time create one approval, and one is told about it", async () => {
+    const s = setup({}, () => ({ waitForChange: () => Promise.resolve(null) }));
+    const answers = await Promise.all([s.ask(), s.ask()]);
+    expect(s.requested).toHaveLength(1);
+    const approvalId = s.requested[0]?.id;
+    expect(answers).toEqual([
+      { outcome: "pending", approvalId },
+      { outcome: "pending", approvalId },
+    ]);
+    expect(await s.store.listApprovals({})).toHaveLength(1);
+  });
+
+  it("AW-12 a call that comes while an identical one waits joins its approval", async () => {
+    const s = setup();
+    const first = s.ask();
+    const approval = await s.created();
+    const second = s.ask({ ruleId: "another-rule", reason: "Asked later." });
+    await until(() => s.waits.length === 2, "the second call to wait");
+    await s.deny(approval.id);
+    expect(await Promise.all([first, second])).toEqual([
+      { outcome: "denied", approvalId: approval.id },
+      { outcome: "denied", approvalId: approval.id },
+    ]);
+    // The approval is the one the first call asked for, as it asked for it.
+    expect(s.requested).toHaveLength(1);
+    expect(await s.store.getApproval(approval.id)).toMatchObject({
+      ruleId: "reviewed",
+      reason: "Writes are reviewed.",
+    });
+  });
+
+  it("a call that joins an approval waits no longer than its own wait and the approval's expiry", async () => {
+    const s = setup({ ttlSeconds: 100 }, () => ({
+      waitForChange: (_id, timeoutMs) => {
+        s.waits.push(timeoutMs);
+        return Promise.resolve(null);
+      },
+    }));
+    await s.ask({ waitSeconds: 0 });
+    s.advance(70_000);
+    expect(await s.ask({ waitSeconds: 10 })).toMatchObject({ outcome: "pending" });
+    expect(await s.ask({ waitSeconds: 60 })).toMatchObject({ outcome: "pending" });
+    expect(s.waits).toEqual([10_000, 30_000]);
+    expect(s.requested).toHaveLength(1);
+  });
+
+  it("AW-13 the shared approval is approved: one call goes on, the other asks again", async () => {
+    const s = setup({}, (store) => ({
+      waitForChange: (id, timeoutMs, signal) => {
+        s.waits.push(timeoutMs);
+        // Nobody decides the approval the second call asks for.
+        return id === s.requested[0]?.id
+          ? store.waitForChange(id, timeoutMs, signal)
+          : Promise.resolve(null);
+      },
+    }));
+    const first = s.ask();
+    const approval = await s.created();
+    const second = s.ask();
+    await until(() => s.waits.length === 2, "the second call to wait");
+    await s.approve(approval.id);
+    const answers = await Promise.all([first, second]);
+    expect(answers.map((answer) => answer.outcome).sort()).toEqual(["granted", "pending"]);
+    expect(answers.find((answer) => answer.outcome === "granted")?.approvalId).toBe(approval.id);
+    expect(s.requested).toHaveLength(2);
+    expect(answers.find((answer) => answer.outcome === "pending")?.approvalId).toBe(
+      s.requested[1]?.id,
+    );
+    expect(await s.store.getApproval(approval.id)).toMatchObject({ status: "consumed" });
+    expect(await s.store.getApproval(s.requested[1]?.id ?? "")).toMatchObject({
+      status: "pending",
+    });
+  });
+
+  it("AW-13 a call that finds the approval it waited for used already asks again", async () => {
+    const s = setup({}, (store) => ({
+      waitForChange: async (id, _timeoutMs, signal) => {
+        if (id !== s.requested[0]?.id) {
+          return null;
+        }
+        await s.approve(id);
+        expect(await store.consumeGrant(id, OTHER_INSTANCE, s.now())).toBe(true);
+        return store.waitForChange(id, 0, signal);
+      },
+    }));
+    const answer = await s.ask();
+    expect(s.requested).toHaveLength(2);
+    expect(answer).toEqual({ outcome: "pending", approvalId: s.requested[1]?.id });
+  });
+
+  it("a call that loses every grant to an identical call stops asking", async () => {
+    const s = setup({ maxPending: 1 }, (store) => ({
+      waitForChange: async (id, _timeoutMs, signal) => {
+        await s.approve(id);
+        expect(await store.consumeGrant(id, OTHER_INSTANCE, s.now())).toBe(true);
+        return store.waitForChange(id, 0, signal);
+      },
+    }));
+    const answer = await s.ask();
+    expect(s.requested).toHaveLength(MAX_APPROVALS_PER_ASK);
+    expect(answer).toEqual({ outcome: "closed", approvalId: s.requested.at(-1)?.id });
+    expect(await s.store.countPending("alice", s.now())).toBe(0);
+  });
+
+  it("a call withdrawn between two approvals asks for no other", async () => {
+    const controller = new AbortController();
+    const s = setup({}, (store) => ({
+      waitForChange: async (id, _timeoutMs, signal) => {
+        await s.approve(id);
+        expect(await store.consumeGrant(id, OTHER_INSTANCE, s.now())).toBe(true);
+        const used = await store.waitForChange(id, 0, signal);
+        controller.abort();
+        return used;
+      },
+    }));
+    const answer = await s.ask({}, { signal: controller.signal });
+    expect(s.requested).toHaveLength(1);
+    expect(answer).toEqual({ outcome: "cancelled", approvalId: s.requested[0]?.id });
+  });
+
+  it("AW-18 one of two calls that wait for an approval is withdrawn: the approval stays for the other", async () => {
+    const s = setup();
+    const controller = new AbortController();
+    const first = s.ask({ waitSeconds: 3600 }, { signal: controller.signal });
+    const approval = await s.created();
+    const second = s.ask({ waitSeconds: 3600 });
+    await until(() => s.waits.length === 2, "the second call to wait");
+    // The call that asked for it is the one withdrawn.
+    controller.abort();
+    expect(await first).toEqual({ outcome: "cancelled", approvalId: approval.id });
+    expect(await s.store.getApproval(approval.id)).toMatchObject({ status: "pending" });
+    await s.approve(approval.id);
+    expect(await second).toEqual({ outcome: "granted", approvalId: approval.id });
+  });
+
+  it("AW-18 a call is withdrawn while an identical one is still on its way to the approval: the approval stays", async () => {
+    let release: () => void = () => undefined;
+    let lookups = 0;
+    const s = setup({}, (store) => ({
+      findGrant: async (print, actor, at) => {
+        lookups += 1;
+        if (lookups === 2) {
+          // The second call is held before it knows of any approval.
+          await new Promise<void>((resolve) => {
+            release = resolve;
+          });
+        }
+        return store.findGrant(print, actor, at);
+      },
+    }));
+    const controller = new AbortController();
+    const first = s.ask({ waitSeconds: 3600 }, { signal: controller.signal });
+    const approval = await s.created();
+    const second = s.ask({ waitSeconds: 3600 });
+    await until(() => lookups === 2, "the second call to look for a grant");
+    controller.abort();
+    expect(await first).toEqual({ outcome: "cancelled", approvalId: approval.id });
+    expect(await s.store.getApproval(approval.id)).toMatchObject({ status: "pending" });
+    release();
+    await until(() => s.waits.length === 2, "the second call to wait");
+    await s.approve(approval.id);
+    expect(await second).toEqual({ outcome: "granted", approvalId: approval.id });
+    expect(s.requested).toHaveLength(1);
+  });
+
+  it("AW-18 the last call that waits for an approval of this gate is withdrawn: it is cancelled", async () => {
+    const s = setup();
+    const controllers = [new AbortController(), new AbortController()] as const;
+    const first = s.ask({ waitSeconds: 3600 }, { signal: controllers[0].signal });
+    const approval = await s.created();
+    const second = s.ask({ waitSeconds: 3600 }, { signal: controllers[1].signal });
+    await until(() => s.waits.length === 2, "the second call to wait");
+    controllers[1].abort();
+    expect(await second).toEqual({ outcome: "cancelled", approvalId: approval.id });
+    expect(await s.store.getApproval(approval.id)).toMatchObject({ status: "pending" });
+    controllers[0].abort();
+    expect(await first).toEqual({ outcome: "cancelled", approvalId: approval.id });
+    expect(await s.store.getApproval(approval.id)).toMatchObject({ status: "cancelled" });
+  });
+
+  it("a call that repeats one whose wait is over is withdrawn: the approval this gate asked for is cancelled", async () => {
+    const s = setup();
+    const earlier = await s.ask({ waitSeconds: 0 });
+    const controller = new AbortController();
+    const asking = s.ask({ waitSeconds: 3600 }, { signal: controller.signal });
+    await until(() => s.waits.length === 1, "the repeated call to wait");
+    controller.abort();
+    expect(await asking).toEqual({ outcome: "cancelled", approvalId: earlier.approvalId });
+    expect(await s.store.getApproval(earlier.approvalId ?? "")).toMatchObject({
+      status: "cancelled",
+    });
+  });
+
+  it("a withdrawn call leaves an approval somebody else asked for as it is", async () => {
+    const s = setup();
+    // Asked for by another gateway that runs for the same actor.
+    const theirs = await s.store.createApproval({
+      id: "00000000-0000-4000-8000-00000000aaaa",
+      createdAt: s.now(),
+      ttlSeconds: 900,
+      actor: "alice",
+      upstream: "files",
+      tool: "write_file",
+      fingerprint: fingerprint({
+        upstream: "files",
+        tool: "write_file",
+        arguments: { path: "/tmp/report.txt", password: "hunter2" },
+      }),
+      argsRedacted: {},
+      ruleId: "reviewed",
+      policyHash: POLICY_HASH,
+    });
+    const controller = new AbortController();
+    const asking = s.ask({ waitSeconds: 3600 }, { signal: controller.signal });
+    await until(() => s.waits.length === 1, "the call to wait");
+    controller.abort();
+    expect(await asking).toEqual({ outcome: "cancelled", approvalId: theirs.id });
+    expect(s.requested).toEqual([]);
+    expect(await s.store.getApproval(theirs.id)).toMatchObject({ status: "pending" });
+  });
+
+  it("an approval whose request could not be put on record is cancelled, whoever else found it", async () => {
+    let release: (recorded: boolean) => void = () => undefined;
+    const s = setup({}, () => ({ waitForChange: () => new Promise(() => undefined) }));
+    const first = s.ask(
+      {},
+      {
+        onRequested: () =>
+          new Promise<boolean>((resolve) => {
+            release = resolve;
+          }),
+      },
+    );
+    const approval = await s.created();
+    const second = s.ask();
+    await until(
+      () => s.store.listApprovals({}).then(() => true),
+      "the second call to have looked the approval up",
+    );
+    release(false);
+    expect(await first).toEqual({ outcome: "unavailable", approvalId: approval.id });
+    expect(await s.store.getApproval(approval.id)).toMatchObject({ status: "cancelled" });
+    void second;
+  });
+
+  it(`remembers the last ${String(MAX_REMEMBERED_APPROVALS)} approvals it asked for: an older one is no longer cancelled`, async () => {
+    const most = MAX_REMEMBERED_APPROVALS + 1;
+    const s = setup({ maxPending: most });
+    const ids: (string | undefined)[] = [];
+    for (let n = 0; n < most; n += 1) {
+      ids.push((await s.ask({ waitSeconds: 0, arguments: { n } })).approvalId);
+    }
+    for (const [n, status] of [
+      [0, "pending"],
+      [1, "cancelled"],
+    ] as const) {
+      const controller = new AbortController();
+      const waited = s.waits.length;
+      const asking = s.ask({ waitSeconds: 3600, arguments: { n } }, { signal: controller.signal });
+      await until(() => s.waits.length > waited, "the repeated call to wait");
+      controller.abort();
+      expect(await asking).toEqual({ outcome: "cancelled", approvalId: ids[n] });
+      expect(await s.store.getApproval(ids[n] ?? "")).toMatchObject({ status });
+    }
+  });
+});
+
 describe("createApprovalGate, failing closed", () => {
   it.each([-1, 1.5, NaN, MAX_GATE_WAIT_SECONDS + 1])(
     "a wait of %d seconds asks nobody",
@@ -536,7 +1000,7 @@ describe("createApprovalGate, failing closed", () => {
     expect(s.waits).toEqual([MAX_GATE_WAIT_SECONDS * 1000]);
   });
 
-  it.each(["countPending", "createApproval"] as const)(
+  it.each(["findGrant", "openApproval"] as const)(
     "AW-32 a store that fails at %s: unavailable, and nothing was created",
     async (method) => {
       const s = setup({}, () => ({
@@ -602,7 +1066,7 @@ describe("createApprovalGate, failing closed", () => {
 
   it("a store that throws instead of rejecting is unavailable too", async () => {
     const s = setup({}, () => ({
-      countPending: () => {
+      findGrant: () => {
         throw new Error("broken");
       },
     }));

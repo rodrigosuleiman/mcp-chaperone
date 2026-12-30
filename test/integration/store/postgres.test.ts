@@ -793,6 +793,59 @@ describe.skipIf(DATABASE === undefined)("postgres store", () => {
       expect(await store.findGrant(FINGERPRINT, "alice", at(21))).toBeNull();
     });
 
+    it("AW-12 of 50 identical calls that ask at once over several processes' worth of stores, one creates the approval", async () => {
+      const stores = [store, open(), open(), open(), open()];
+
+      const opened = await Promise.all(
+        Array.from({ length: 50 }, (_, n) =>
+          (stores[n % stores.length] ?? store).openApproval(approval(0x100 + n), 2),
+        ),
+      );
+
+      expect(opened.filter((one) => one.outcome === "created")).toHaveLength(1);
+      expect(opened.filter((one) => one.outcome === "existing")).toHaveLength(49);
+      expect(new Set(opened.map((one) => one.approval?.id)).size).toBe(1);
+      expect(await store.listApprovals({})).toHaveLength(1);
+    });
+
+    it("AW-16 of 50 different calls of one actor that ask at once over several stores, the limit is never passed", async () => {
+      const stores = [store, open(), open(), open(), open()];
+
+      const opened = await Promise.all(
+        Array.from({ length: 50 }, (_, n) =>
+          (stores[n % stores.length] ?? store).openApproval(
+            approval(0x100 + n, { fingerprint: `call-${String(n)}` }),
+            7,
+          ),
+        ),
+      );
+
+      expect(opened.filter((one) => one.outcome === "created")).toHaveLength(7);
+      expect(opened.filter((one) => one.outcome === "limit")).toHaveLength(43);
+      expect(await store.countPending("alice", at(1))).toBe(7);
+    });
+
+    it("calls of different actors that ask at once do not count against each other", async () => {
+      const stores = [store, open(), open()];
+
+      const opened = await Promise.all(
+        Array.from({ length: 30 }, (_, n) =>
+          (stores[n % stores.length] ?? store).openApproval(
+            approval(0x100 + n, {
+              actor: `actor-${String(n % 3)}`,
+              fingerprint: `call-${String(n)}`,
+            }),
+            4,
+          ),
+        ),
+      );
+
+      expect(opened.filter((one) => one.outcome === "created")).toHaveLength(12);
+      for (const actor of ["actor-0", "actor-1", "actor-2"]) {
+        expect(await store.countPending(actor, at(1))).toBe(4);
+      }
+    });
+
     it("PG-12 of 20 decisions on one pending approval at once, exactly one wins", async () => {
       await store.createApproval(approval(1));
       const stores = [store, open(), open(), open()];

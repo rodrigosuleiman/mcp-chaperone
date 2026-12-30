@@ -338,6 +338,16 @@ postgres` it exits with 78, saying to run `chaperone db migrate`, on a schema th
   10 seconds. `call_completed` now says `approval_granted`, `approval_denied`,
   `approval_pending`, `approval_expired` or `approval_cancelled`. Nothing can decide an
   approval yet. With `store.driver: memory` such a call is still denied at once.
+- Grants and shared approvals: a call that was approved after its wait ran out goes through
+  when the identical call (same server, tool, arguments in any key order, and actor) is
+  repeated within `approval.grant_ttl_seconds`, without anybody being asked again. The grant
+  is used once: of identical calls that arrive together, from one gateway process or several,
+  exactly one is forwarded and the others ask. Identical calls share one pending approval
+  instead of creating one each; when it is approved, one goes on and the others ask again
+  within what is left of their wait. Finding the pending approval, checking
+  `approval.max_pending` and creating the approval are now one step in the database, taken in
+  turn by the calls of one actor, so the limit holds across gateway processes. A cancelled
+  call cancels the approval only when no identical call of the same gateway waits for it.
 - `approval.ttl_seconds` and `approval.grant_ttl_seconds` are limited to 31,622,400 seconds
   (366 days); a larger value used to load and then fail when an approval was created.
 

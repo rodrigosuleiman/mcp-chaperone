@@ -5,7 +5,9 @@ export {
   approvalDeniedText,
   approvalPendingText,
   createApprovalGate,
+  MAX_APPROVALS_PER_ASK,
   MAX_GATE_WAIT_SECONDS,
+  MAX_REMEMBERED_APPROVALS,
 } from "./gate.js";
 export type {
   ApprovalAnswer,

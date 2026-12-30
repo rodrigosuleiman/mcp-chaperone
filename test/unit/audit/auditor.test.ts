@@ -1084,21 +1084,48 @@ describe("createAuditor, a call that requires approval", () => {
     ).toBe(true);
   });
 
-  it("only the approval that was asked for on behalf of the call can let it through", async () => {
+  it("AW-05 a grant of an approval the call did not ask for lets it through, on record with the id of that approval", async () => {
     const s = setup();
     const other = "00000000-0000-4000-8000-0000000000b2";
-    // Never asked for.
+    // The call of the grant: an earlier, identical call asked, this one asks nobody.
     const unasked = await s.auditor.decided(CONTEXT, reviewed());
     expect(await s.auditor.approvalSettled(unasked, { status: "granted", approvalId: other })).toBe(
-      false,
+      true,
     );
-    // Asked for another one.
-    const asked = await s.auditor.decided(CONTEXT, reviewed());
-    await s.auditor.approvalRequested(asked, { id: APPROVAL_ID });
-    expect(await s.auditor.approvalSettled(asked, { status: "granted", approvalId: other })).toBe(
-      false,
+    await s.auditor.completed(unasked, { end: "forwarded_ok", resultBytes: 1 });
+    const events = await s.events();
+    expect(events.map((event) => [event.eventType, event.decision, event.approvalId])).toEqual([
+      ["call_decision", "approval_pending", null],
+      ["call_decision", "approval_granted", other],
+      ["call_completed", "approval_granted", other],
+    ]);
+    expect(new Set(events.map((event) => event.callId)).size).toBe(1);
+  });
+
+  it("AW-13 a call that asked for one approval and is let through by another records both", async () => {
+    const s = setup();
+    const other = "00000000-0000-4000-8000-0000000000b2";
+    const ticket = await s.auditor.decided(CONTEXT, reviewed());
+    expect(await s.auditor.approvalRequested(ticket, { id: APPROVAL_ID })).toBe(true);
+    // The first one went to an identical call: it asked again.
+    expect(await s.auditor.approvalRequested(ticket, { id: other })).toBe(true);
+    expect(await s.auditor.approvalSettled(ticket, { status: "granted", approvalId: other })).toBe(
+      true,
     );
-    // Without an id, or with something that is not one.
+    await s.auditor.completed(ticket, { end: "forwarded_ok", resultBytes: 1 });
+    expect(
+      (await s.events()).map((event) => [event.eventType, event.decision, event.approvalId]),
+    ).toEqual([
+      ["call_decision", "approval_pending", null],
+      ["approval_requested", "approval_pending", APPROVAL_ID],
+      ["approval_requested", "approval_pending", other],
+      ["call_decision", "approval_granted", other],
+      ["call_completed", "approval_granted", other],
+    ]);
+  });
+
+  it("a grant without the id of an approval lets nothing through", async () => {
+    const s = setup();
     const nameless = await s.auditor.decided(CONTEXT, reviewed());
     await s.auditor.approvalRequested(nameless, { id: APPROVAL_ID });
     expect(
@@ -1109,22 +1136,21 @@ describe("createAuditor, a call that requires approval", () => {
     expect(
       await s.auditor.approvalSettled(junk, { status: "granted", approvalId: "'; drop table" }),
     ).toBe(false);
-    for (const ticket of [unasked, asked, nameless, junk]) {
+    for (const ticket of [nameless, junk]) {
       await s.auditor.completed(ticket, { end: "not_forwarded", resultBytes: undefined });
     }
     const completions = (await s.events()).filter((event) => event.eventType === "call_completed");
     expect(completions.map((event) => [event.decision, event.detail])).toEqual(
-      Array.from({ length: 4 }, () => ["error", { reason: "approval_unavailable" }]),
+      Array.from({ length: 2 }, () => ["error", { reason: "approval_unavailable" }]),
     );
     expect((await s.events()).some((event) => event.decision === "approval_granted")).toBe(false);
   });
 
-  it("an approval is asked for once per call, by its id, and settled once", async () => {
+  it("an approval is asked for by its id, and the call is settled once", async () => {
     const s = setup();
     const ticket = await s.auditor.decided(CONTEXT, reviewed());
     expect(await s.auditor.approvalRequested(ticket, { id: "not-an-id" })).toBe(false);
     expect(await s.auditor.approvalRequested(ticket, { id: APPROVAL_ID })).toBe(true);
-    expect(await s.auditor.approvalRequested(ticket, { id: APPROVAL_ID })).toBe(false);
     expect(
       await s.auditor.approvalSettled(ticket, { status: "granted", approvalId: APPROVAL_ID }),
     ).toBe(true);
