@@ -6,6 +6,7 @@
 import type { CallExecutor } from "../runner.ts";
 import type { Database } from "./audit.ts";
 import { withDatabase } from "./audit.ts";
+import { responseTo } from "./gateway.ts";
 import { answersTo, probe, referencePolicy, toolCall, verdictOf } from "./probe.ts";
 
 const CALL_ID = 1;
@@ -37,7 +38,12 @@ const send = async (
     policy: referencePolicy(attack.run.policy),
     // Held calls are answered as pending at once: nobody is going to decide them.
     ...(database === undefined ? {} : { databaseUrl: database.url, approval: { wait_seconds: 0 } }),
-    attack: (gateway) => gateway.send(sent),
+    attack: async (gateway) => {
+      await gateway.send(sent);
+      // A held call is answered once its approval is on record, which is after
+      // later messages have been relayed: the answer is waited for, not assumed.
+      await gateway.output(responseTo(CALL_ID), "the answer to the call");
+    },
   });
   const answers = answersTo(result, CALL_ID).length;
   if (answers !== 1) {
