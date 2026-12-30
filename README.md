@@ -14,8 +14,9 @@ actions, and a tamper-evident audit trail. Sits between any MCP client and serve
 > and picks up changes to the policy file while it runs, the commands that check a policy
 > and say what it decides about a call (`chaperone policy lint`, `chaperone policy test`), and
 > the commands that [read, export and verify the audit trail](#reading-and-verifying-the-trail)
-> (`chaperone audit`). **Approvals are not implemented yet: a call that requires approval is
-> denied.** The people who will decide them can already be [registered](#approvers)
+> (`chaperone audit`). **Approvals are half built: a call that requires approval is
+> [held while the gateway asks and waits](#calls-that-require-approval), and nothing can give
+> the answer yet.** The people who will decide can already be [registered](#approvers)
 > (`chaperone approver`). The gateway is being built in small, reviewed pull requests.
 
 ## What it will do
@@ -100,8 +101,8 @@ store:
 
 The audit trail and the approvals are kept in PostgreSQL, the only store that keeps anything
 ([ADR-0006](docs/adr/0006-postgresql-only-durable-store.md)). The gateway opens it and checks
-its schema at startup, and writes the [audit trail](#the-audit-trail) to it. Approvals are not
-written yet.
+its schema at startup, and writes the [audit trail](#the-audit-trail) and the
+[approvals](#calls-that-require-approval) to it.
 
 ```yaml
 store:
@@ -122,9 +123,10 @@ chaperone db migrate   # applies what is missing, each migration in a transactio
 - The connection URL is never printed or logged, and neither is anything the database
   answers except its five-character error code. The variables whose name starts with
   `CHAPERONE_`, this URL among them, do not reach the server the gateway starts.
-- Each process keeps at most five connections, gives up connecting after 5 seconds and on a
-  statement after 10, and refuses further operations while 1,000 are already waiting. A
-  database that is down or slow makes operations fail; it does not make the gateway hang.
+- Each process keeps at most five connections, plus one that listens for decisions while a
+  call waits for approval, gives up connecting after 5 seconds and on a statement after 10,
+  and refuses further operations while 1,000 are already waiting. A database that is down or
+  slow makes operations fail; it does not make the gateway hang.
 - Every value is sent to the database as a parameter. Nothing a client or a model supplies
   is ever made part of a statement.
 - A string PostgreSQL cannot hold (one with a NUL character or half of a surrogate pair) is
@@ -271,8 +273,9 @@ schema this version works with: on any other they exit with 78 and say to run
 
 ## Approvers
 
-An approver is a person who may decide the calls a policy holds back for approval. Nothing asks
-for a decision yet (approvals are not implemented), and the registry is ready for when it does.
+An approver is a person who may decide the calls a policy holds back for approval. The gateway
+already [asks and waits](#calls-that-require-approval); the commands an approver decides with
+are not built yet, and the registry is ready for when they are.
 
 ```sh
 chaperone approver add maria      # registers her and prints her token, once
@@ -320,16 +323,16 @@ Every `tools/call` request from the client is decided by the policy file before 
 sent to the server. Everything else is relayed as the line that was received, unless the line
 [could be read in two ways](#messages-that-could-be-read-in-two-ways).
 
-| The call                                            | What the client gets                                         | Reaches the server |
-| --------------------------------------------------- | ------------------------------------------------------------ | ------------------ |
-| is allowed by a rule                                | the server's answer, byte for byte                           | yes                |
-| is denied by a rule                                 | `Blocked by policy (rule: <id>).` and the rule's `message`   | no                 |
-| matches no rule                                     | `Blocked by policy: no rule allows this tool call.`          | no                 |
-| cannot be evaluated                                 | `Blocked by policy: the call could not be evaluated safely.` | no                 |
-| requires approval                                   | a denial: approvals are not implemented yet                  | no                 |
-| is allowed, and the decision cannot be recorded     | `Blocked: the audit log is unavailable.`                     | no                 |
-| is not shaped like a tool call                      | JSON-RPC error `-32602`                                      | no                 |
-| is a notification, or spells the method differently | nothing, or JSON-RPC error `-32601`                          | no                 |
+| The call                                            | What the client gets                                            | Reaches the server |
+| --------------------------------------------------- | --------------------------------------------------------------- | ------------------ |
+| is allowed by a rule                                | the server's answer, byte for byte                              | yes                |
+| is denied by a rule                                 | `Blocked by policy (rule: <id>).` and the rule's `message`      | no                 |
+| matches no rule                                     | `Blocked by policy: no rule allows this tool call.`             | no                 |
+| cannot be evaluated                                 | `Blocked by policy: the call could not be evaluated safely.`    | no                 |
+| requires approval                                   | see [Calls that require approval](#calls-that-require-approval) | when approved      |
+| is allowed, and the decision cannot be recorded     | `Blocked: the audit log is unavailable.`                        | no                 |
+| is not shaped like a tool call                      | JSON-RPC error `-32602`                                         | no                 |
+| is a notification, or spells the method differently | nothing, or JSON-RPC error `-32601`                             | no                 |
 
 - **A denial is a tool result, not a protocol error**, so that the model reads why:
   `{"content":[{"type":"text","text":"..."}],"isError":true}`, with `"resultType":"complete"`
@@ -388,6 +391,77 @@ A request written like that is answered with JSON-RPC error `-32600` (with `id: 
 key is repeated, since the id itself may be the repeated key); a notification or a response
 is dropped. Both are logged. A repeated `params`, and anything below the top level of a
 message that is not a tool call, is left alone.
+
+## Calls that require approval
+
+A call that matches a `require_approval` rule is neither forwarded nor denied on the spot. The
+gateway asks a human and holds the call:
+
+1. It records an **approval** in the database, as pending: on whose behalf the call is made
+   (`actor.id`), the server, the tool, the arguments as they are
+   [redacted for the audit trail](#the-audit-trail), the rule with its `reason`, who may decide
+   (the rule's `approvers`), and the fingerprint of the call, a SHA-256 over the server, the
+   tool and the arguments exactly as they were evaluated. The arguments themselves are not
+   kept. The audit trail gets an `approval_requested` event.
+2. It waits for the decision: for the `wait_seconds` of the rule, or else for
+   `approval.wait_seconds` (45 by default), and never past the time the approval expires
+   (`approval.ttl_seconds` after it was asked for, 900 by default). Keep the wait below the
+   request timeout of the client, which is 60 seconds in the official SDKs
+   ([protocol notes](docs/protocol-notes.md#9-default-request-timeouts)), or the client gives up
+   before the gateway answers.
+3. It does what the decision says:
+
+| What happened                                             | What the client gets                                                                                                                                            | Reaches the server |
+| --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------ |
+| approved within the wait                                  | the server's answer, byte for byte                                                                                                                              | yes                |
+| approved, and the policy in force by then denies the call | the denial of that policy                                                                                                                                       | no                 |
+| denied by an approver                                     | `A human reviewer denied this action (approval: <id>).`                                                                                                         | no                 |
+| nobody decided within the wait                            | `This action requires human approval and is still pending (approval: <id>). Do not change the arguments. Retry the exact same call after it has been approved.` | no                 |
+| the approval expired, or was cancelled by somebody else   | `The approval request for this action ended without a decision (approval: <id>). Retry the exact same call to ask again.`                                       | no                 |
+| the actor already has `approval.max_pending` (50) pending | `Too many actions are already waiting for approval. Try again later.`                                                                                           | no                 |
+| the approval cannot be kept or read                       | `Blocked: this action requires human approval and the approval store is unavailable.`                                                                           | no                 |
+| the client cancels the call (`notifications/cancelled`)   | nothing: a cancelled request is not answered                                                                                                                    | no                 |
+
+- **Waiting holds nothing else back.** Other calls and every other message are relayed while a
+  call waits, in both directions, and any number of calls can wait at once. The id of a waiting
+  request stays taken: a second request with it is refused, and nothing the server says can
+  answer it.
+- **What is approved is what is forwarded.** The line that goes to the server after an approval
+  is the request as it was evaluated when it arrived. The answers above carry fixed wording and
+  the id of the approval, which the gateway made up; they never repeat the tool name or the
+  arguments.
+- **The policy is asked again at the moment of the approval.** If the policy file changed in
+  between and now denies the call, the call is denied although somebody approved it. If it now
+  allows the call, or still asks for approval, the call goes through.
+- **A grant is used once.** The approval becomes `consumed` in one conditional statement
+  before the call is forwarded, with the id of the gateway process that used it, and the audit
+  trail gets a second `call_decision` event, `approval_granted`, before anything is sent. A
+  grant that cannot be recorded stops the call (`Blocked: the audit log is unavailable.`),
+  unless `audit.on_failure` is `allow`.
+- **A cancellation ends the wait.** The approval is cancelled, which is final: nobody can
+  approve it afterwards. Nothing is sent to the server, not even the cancellation, because the
+  server never saw the call. The same happens to every waiting call when the client closes its
+  end or the gateway is stopped.
+- **Progress.** While a call waits, a client that sent a `progressToken` with it gets a
+  `notifications/progress` every 10 seconds, counting up from 1, with the message
+  `Waiting for human approval.`. None is sent without a token, or once the call was answered or
+  cancelled. Whether progress extends the client's timeout is up to the client.
+- **How the call ended is in the audit trail**: its `call_completed` event says
+  `approval_granted`, `approval_denied`, `approval_pending`, `approval_expired` or
+  `approval_cancelled`, with the id of the approval.
+- **A database that goes away during the wait** does not end the wait at once: a database that
+  comes back within it is found again. When the wait is over and the approval cannot be read,
+  the call is denied.
+- `approval.ttl_seconds` and `approval.grant_ttl_seconds` (how long an approved call may still
+  be forwarded, 300 by default) are at most 31,622,400 seconds (366 days).
+- With `store.driver: memory` there is nowhere to keep an approval: the call is denied at once
+  with the text `approvals require the postgres store`.
+
+**Not built yet.** Nothing can decide an approval yet: the commands an approver approves and
+denies with, and the web page, come next. A call repeated after its wait ran out asks again
+instead of finding the approval that was asked for before. No notification is sent when an
+approval is asked for. Until these exist, a `require_approval` rule holds a call for its wait
+and then says it is pending.
 
 ## What the client sees of `tools/list`
 
@@ -643,8 +717,9 @@ rules:
   characters and 2,000 compiled instructions, messages of 500 characters, an approval wait of at
   most 86,400 seconds (one day), tool names of 1,024 UTF-16 code units. The wildcards of one path go through at most 10,000 elements of
   a call's arguments; above that the path is not resolved and the result is indeterminate.
-- Not implemented yet: human approval. A call that matches a `require_approval` rule is
-  denied, with the text `approvals require the postgres store` when `store.driver` is `memory`.
+- A call that matches a `require_approval` rule is [held while a human is asked](#calls-that-require-approval).
+  With `store.driver: memory` there is nowhere to keep an approval, and the call is denied
+  with the text `approvals require the postgres store`.
 
 ## Changing the policy while the gateway runs
 

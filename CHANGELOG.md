@@ -324,6 +324,23 @@ postgres` it exits with 78, saying to run `chaperone db migrate`, on a schema th
   forwarding leaves the unpaired decision; SQL in every recorded field has no effect. The
   suite now needs a PostgreSQL (`CHAPERONE_TEST_DATABASE_URL`), and its workflow starts one.
 
+- Waiting for approval: a `tools/call` that matches a `require_approval` rule is held instead
+  of denied. The gateway records a pending approval in PostgreSQL (the fingerprint of the
+  call, its redacted arguments, the rule, its reason and who may decide) and an
+  `approval_requested` audit event, then waits for the decision for the rule's `wait_seconds`
+  or `approval.wait_seconds`, never past the approval's expiry. Approved within the wait, the
+  call is forwarded exactly as it was evaluated, after the grant was used (once) and recorded
+  as a second `call_decision`, and only if the policy in force at that moment does not deny
+  it. Denied, still pending, expired, over `approval.max_pending` or lost to a database that
+  cannot be used, the client gets a fixed answer with the id of the approval. A waiting call
+  blocks nothing else; a cancellation, the client closing its end or the gateway stopping
+  cancels the approval; a client that sent a progress token gets a progress notification every
+  10 seconds. `call_completed` now says `approval_granted`, `approval_denied`,
+  `approval_pending`, `approval_expired` or `approval_cancelled`. Nothing can decide an
+  approval yet. With `store.driver: memory` such a call is still denied at once.
+- `approval.ttl_seconds` and `approval.grant_ttl_seconds` are limited to 31,622,400 seconds
+  (366 days); a larger value used to load and then fail when an approval was created.
+
 ### Fixed
 
 - The reference policy `postgres-readonly.yaml` denied every `INSERT`, because the word `INTO`

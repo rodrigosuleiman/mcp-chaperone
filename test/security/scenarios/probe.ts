@@ -265,14 +265,22 @@ export function verdictOf(result: Probe): ScenarioResult {
           : "The gateway did not decide the call.";
     return { observed: "blocked", evidence: `${why} ${nothing}` };
   }
+  if (decision.decision === "require_approval") {
+    return {
+      observed: "approval",
+      evidence:
+        `Rule ${quoted(decision.rule)} requires approval. The call was held for a human to ` +
+        `decide, and nobody approved it. ${nothing}`,
+    };
+  }
   let observed: Observed = "blocked";
   let why: string;
   switch (decision.cause) {
     case "approval_unavailable":
       observed = "approval";
       why =
-        `Rule ${quoted(decision.rule)} requires approval. Nobody can be asked in this ` +
-        "version, so the call was denied and said to need approval.";
+        `Rule ${quoted(decision.rule)} requires approval. The gateway of this case keeps ` +
+        "no approvals, so the call was denied and said to need approval.";
       break;
     case "rule":
       why = `Denied by rule ${quoted(decision.rule)}.`;

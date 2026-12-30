@@ -4,6 +4,7 @@ export {
   MAX_QUEUED_AUDIT_EVENTS,
 } from "./auditor.js";
 export type {
+  ApprovalSettlement,
   Auditor,
   AuditorOptions,
   CallAuditor,
@@ -13,6 +14,7 @@ export type {
   CallEnd,
   CallTicket,
   PolicyChange,
+  RequestedApproval,
   UnrecordedProblem,
 } from "./auditor.js";
 export { verifyChain } from "./chain.js";

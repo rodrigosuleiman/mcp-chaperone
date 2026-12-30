@@ -41,7 +41,8 @@ export interface CallContext {
 
 /** What was decided about one tool call. */
 export interface CallDecision {
-  readonly decision: "allow" | "deny";
+  /** `require_approval`: the call waits for a human, and is recorded as pending. */
+  readonly decision: "allow" | "deny" | "require_approval";
   /** The rule that decided, or one of the reserved ids. */
   readonly ruleId: string;
   /** Hash of the policy that decided. `undefined`: the policy in force is recorded. */
@@ -89,7 +90,44 @@ export interface CallTicket {
   readonly proceed: boolean;
 }
 
-/** What the proxy needs of the audit trail. Neither method rejects. */
+/** The approval a call waits for, as far as the trail records it. */
+export interface RequestedApproval {
+  /** A UUID in lower case. */
+  readonly id: string;
+}
+
+/**
+ * How asking for an approval ended for one call.
+ *
+ * - `granted`, `denied`, `pending`, `expired`, `cancelled`: what became of
+ *   the approval, or of the call that waited for it.
+ * - `refused`: nobody was asked, or the answer could not be had; `reason`
+ *   says why in a fixed word.
+ */
+export type ApprovalSettlement =
+  | {
+      readonly status: "granted" | "denied" | "pending" | "expired" | "cancelled";
+      /** `undefined` only for a call withdrawn before anybody was asked. */
+      readonly approvalId: string | undefined;
+    }
+  | {
+      readonly status: "refused";
+      /**
+       * `approval_limit`: the actor has too many approvals pending.
+       * `approval_unavailable`: approvals could not be kept or read.
+       * `audit_unavailable`: asking could not be put on record.
+       * `policy_denied`: the call was approved, and the policy in force by
+       * then denies it.
+       */
+      readonly reason:
+        "approval_limit" | "approval_unavailable" | "audit_unavailable" | "policy_denied";
+      readonly approvalId: string | undefined;
+      /** With `policy_denied`: the rule that denies the call now, and the policy it belongs to. */
+      readonly ruleId?: string | undefined;
+      readonly policyHash?: string | undefined;
+    };
+
+/** What the proxy needs of the audit trail. No method rejects. */
 export interface CallAuditor {
   /**
    * Records the decision about a tool call and resolves once it is durable,
@@ -99,6 +137,22 @@ export interface CallAuditor {
   decided(context: CallContext, decision: CallDecision): Promise<CallTicket>;
   /** Records how the call ended. A ticket counts once; an unknown one is ignored. */
   completed(ticket: CallTicket, completion: CallCompletion): Promise<void>;
+  /**
+   * Records that an approval was asked for on behalf of a call that requires
+   * one. Resolves with whether the call may go on waiting for it: `false`
+   * when that could not be recorded and the gateway stops what it cannot
+   * record, and for a ticket that does not wait for an approval.
+   */
+  approvalRequested(ticket: CallTicket, approval: RequestedApproval): Promise<boolean>;
+  /**
+   * Records what became of the approval a call asked for. Only `granted` can
+   * let the call through, and it resolves with whether it does: the grant is
+   * recorded as a second decision of the call, before anything is forwarded,
+   * and a grant that cannot be recorded stops the call like any decision
+   * that cannot. Every other settlement resolves with `false` and is
+   * recorded when the call is completed.
+   */
+  approvalSettled(ticket: CallTicket, settlement: ApprovalSettlement): Promise<boolean>;
 }
 
 /** A change of the policy in force that was attempted while the gateway ran. */
@@ -168,11 +222,24 @@ export interface Auditor extends CallAuditor {
 /** What is kept about a decided call until it ends. */
 interface CallState {
   readonly startedAt: Date;
-  readonly identity: Partial<AuditEventInput>;
-  readonly decision: AuditDecision;
-  /** Why the call was not carried out although the policy allowed it. */
-  readonly stopped: "audit_unavailable" | "unrecordable_arguments" | undefined;
+  readonly identity: { -readonly [K in keyof AuditEventInput]?: AuditEventInput[K] };
+  decision: AuditDecision;
+  /** Why the call was not carried out although the policy did not deny it. */
+  stopped:
+    | "audit_unavailable"
+    | "unrecordable_arguments"
+    | "approval_limit"
+    | "approval_unavailable"
+    | "policy_denied"
+    | undefined;
+  /**
+   * Set while the call waits for a human: what the events about the
+   * approval repeat of the call. Dropped once the approval is settled.
+   */
+  approval: { readonly args: Partial<AuditEventInput>; id: string | undefined } | undefined;
 }
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 const CLOSED_TICKET: CallTicket = Object.freeze({ proceed: false });
 
@@ -307,7 +374,7 @@ export function createAuditor(options: AuditorOptions): Auditor {
   async function decide(context: CallContext, decision: CallDecision): Promise<CallTicket> {
     const startedAt = now();
     const requestId = requestIdText(context.requestId);
-    const identity: Partial<AuditEventInput> = {
+    const identity: { -readonly [K in keyof AuditEventInput]?: AuditEventInput[K] } = {
       gatewayInstance,
       actor,
       osUser,
@@ -347,14 +414,16 @@ export function createAuditor(options: AuditorOptions): Auditor {
       }
     }
 
-    const allowed = decision.decision === "allow";
+    const allowed = decision.decision !== "deny";
+    const asks = decision.decision === "require_approval";
+    const wanted: AuditDecision = asks ? "approval_pending" : allowed ? "allow" : "deny";
     const recorded = await append({
       id: newId(),
       ts: startedAt,
       eventType: "call_decision",
       ...identity,
       ...args,
-      decision: allowed && !recordable ? "error" : decision.decision,
+      decision: allowed && !recordable ? "error" : wanted,
       detail: detailOf({
         reason: decision.reason,
         arguments: recordable ? undefined : "unrecordable",
@@ -371,10 +440,77 @@ export function createAuditor(options: AuditorOptions): Auditor {
     calls.set(ticket, {
       startedAt,
       identity: { ...identity, argsFingerprint: args.argsFingerprint ?? null },
-      decision: stopped === undefined ? decision.decision : "error",
+      decision: stopped === undefined ? wanted : "error",
       stopped,
+      approval: asks && proceed ? { args, id: undefined } : undefined,
     });
     return ticket;
+  }
+
+  async function requested(ticket: CallTicket, approval: RequestedApproval): Promise<boolean> {
+    const call = calls.get(ticket);
+    if (call?.approval === undefined || call.approval.id !== undefined || !UUID.test(approval.id)) {
+      return false;
+    }
+    call.approval.id = approval.id;
+    const recorded = await append({
+      id: newId(),
+      ts: now(),
+      eventType: "approval_requested",
+      ...call.identity,
+      ...call.approval.args,
+      approvalId: approval.id,
+      decision: "approval_pending",
+    });
+    return recorded || onFailure === "allow";
+  }
+
+  async function settle(ticket: CallTicket, settlement: ApprovalSettlement): Promise<boolean> {
+    const call = calls.get(ticket);
+    const waiting = call?.approval;
+    if (call === undefined || waiting === undefined) {
+      return false;
+    }
+    call.approval = undefined;
+    const approvalId =
+      settlement.approvalId !== undefined && UUID.test(settlement.approvalId)
+        ? settlement.approvalId
+        : null;
+    call.identity.approvalId = approvalId;
+    if (settlement.status === "refused") {
+      call.decision = settlement.reason === "audit_unavailable" ? "error" : "deny";
+      call.stopped = settlement.reason;
+      if (settlement.ruleId !== undefined) {
+        call.identity.ruleId = settlement.ruleId;
+      }
+      if (settlement.policyHash !== undefined) {
+        call.identity.policyHash = settlement.policyHash;
+      }
+      return false;
+    }
+    call.decision = `approval_${settlement.status}`;
+    // A grant is of the approval that was asked for on behalf of this call, and of no other.
+    if (settlement.status !== "granted" || approvalId === null || approvalId !== waiting.id) {
+      if (settlement.status === "granted") {
+        call.decision = "error";
+        call.stopped = "approval_unavailable";
+      }
+      return false;
+    }
+    const recorded = await append({
+      id: newId(),
+      ts: now(),
+      eventType: "call_decision",
+      ...call.identity,
+      ...waiting.args,
+      decision: "approval_granted",
+    });
+    if (recorded || onFailure === "allow") {
+      return true;
+    }
+    call.decision = "error";
+    call.stopped = "audit_unavailable";
+    return false;
   }
 
   async function complete(ticket: CallTicket, completion: CallCompletion): Promise<void> {
@@ -437,6 +573,22 @@ export function createAuditor(options: AuditorOptions): Auditor {
         await complete(ticket, completion);
       } catch {
         // How a call ended never changes what the client gets.
+      }
+    },
+    approvalRequested: async (ticket, approval) => {
+      try {
+        return await requested(ticket, approval);
+      } catch {
+        // Nothing was put on record: the call does not go on.
+        return false;
+      }
+    },
+    approvalSettled: async (ticket, settlement) => {
+      try {
+        return await settle(ticket, settlement);
+      } catch {
+        // Nothing was put on record: the call does not proceed.
+        return false;
       }
     },
     gatewayStarted: (detail) =>

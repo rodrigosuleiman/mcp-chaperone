@@ -859,3 +859,338 @@ describe("createAuditor, the gateway and its policy", () => {
     expect(s.unrecorded).toEqual([]);
   });
 });
+
+const APPROVAL_ID = "00000000-0000-4000-8000-0000000000a1";
+
+function reviewed(...given: [unknown] | []): CallDecision {
+  return { ...allowed(...given), decision: "require_approval", ruleId: "reviewed" };
+}
+
+describe("createAuditor, a call that requires approval", () => {
+  it("AW-25 AW-26 records that the call waits, that somebody was asked, the grant before anything is forwarded, and how the call ended", async () => {
+    const s = setup();
+    const args = { password: "hunter2", sql: "delete from t" };
+    const ticket = await s.auditor.decided(CONTEXT, reviewed(args));
+    expect(ticket).toEqual({ proceed: true });
+    expect(await s.auditor.approvalRequested(ticket, { id: APPROVAL_ID })).toBe(true);
+    s.advance(5000);
+    expect(
+      await s.auditor.approvalSettled(ticket, { status: "granted", approvalId: APPROVAL_ID }),
+    ).toBe(true);
+    // The grant is in the trail before anybody is told the call may proceed.
+    expect(await s.events()).toHaveLength(3);
+    s.advance(40);
+    await s.auditor.completed(ticket, { end: "forwarded_ok", resultBytes: 10 });
+
+    const events = await s.events();
+    expect(
+      events.map((event) => [event.eventType, event.decision, event.approvalId, event.outcome]),
+    ).toEqual([
+      ["call_decision", "approval_pending", null, null],
+      ["approval_requested", "approval_pending", APPROVAL_ID, null],
+      ["call_decision", "approval_granted", APPROVAL_ID, null],
+      ["call_completed", "approval_granted", APPROVAL_ID, "forwarded_ok"],
+    ]);
+    // One call: the same call id, request, tool, rule and fingerprint throughout.
+    for (const event of events) {
+      expect(event).toMatchObject({
+        callId: "00000000-0000-4000-8000-000000000011",
+        requestId: "n:7",
+        actor: "alice",
+        upstream: "postgres",
+        tool: "query",
+        ruleId: "reviewed",
+        policyHash: "b".repeat(64),
+        argsFingerprint: fingerprintOf(args),
+      });
+    }
+    // What a reviewer is shown and what is kept about the grant are the redacted arguments.
+    for (const event of events.slice(0, 3)) {
+      expect(event.argsRedacted).toEqual({ password: "[REDACTED]", sql: "delete from t" });
+      expect(event.argsTruncated).toBe(false);
+    }
+    expect(events[3]).toMatchObject({ argsRedacted: null, durationMs: 5040, resultBytes: 10 });
+    expect(events.map((event) => event.ts.getTime() - START)).toEqual([0, 0, 5000, 5040]);
+    expect(JSON.stringify(events)).not.toContain("hunter2");
+    expect(s.unrecorded).toEqual([]);
+  });
+
+  it.each([
+    ["denied", "approval_denied"],
+    ["pending", "approval_pending"],
+    ["expired", "approval_expired"],
+    ["cancelled", "approval_cancelled"],
+  ] as const)(
+    "AW-26 an approval that ended as %s never lets the call through and is recorded as %s",
+    async (status, decision) => {
+      const s = setup();
+      const ticket = await s.auditor.decided(CONTEXT, reviewed());
+      await s.auditor.approvalRequested(ticket, { id: APPROVAL_ID });
+      expect(await s.auditor.approvalSettled(ticket, { status, approvalId: APPROVAL_ID })).toBe(
+        false,
+      );
+      // Nothing is written for it before the call ends.
+      expect(await s.events()).toHaveLength(2);
+      await s.auditor.completed(ticket, { end: "not_forwarded", resultBytes: undefined });
+      expect((await s.events())[2]).toMatchObject({
+        eventType: "call_completed",
+        decision,
+        approvalId: APPROVAL_ID,
+        outcome: "not_forwarded",
+        detail: null,
+      });
+    },
+  );
+
+  it("a call withdrawn before anybody was asked is recorded as cancelled, without an approval", async () => {
+    const s = setup();
+    const ticket = await s.auditor.decided(CONTEXT, reviewed());
+    expect(
+      await s.auditor.approvalSettled(ticket, { status: "cancelled", approvalId: undefined }),
+    ).toBe(false);
+    await s.auditor.completed(ticket, { end: "not_forwarded", resultBytes: undefined });
+    expect((await s.events())[1]).toMatchObject({
+      decision: "approval_cancelled",
+      approvalId: null,
+    });
+  });
+
+  it.each([
+    ["approval_limit", "deny"],
+    ["approval_unavailable", "deny"],
+    ["audit_unavailable", "error"],
+  ] as const)(
+    "a call nobody could be asked about (%s) is recorded as %s, with the reason",
+    async (reason, decision) => {
+      const s = setup();
+      const ticket = await s.auditor.decided(CONTEXT, reviewed());
+      expect(
+        await s.auditor.approvalSettled(ticket, {
+          status: "refused",
+          reason,
+          approvalId: undefined,
+        }),
+      ).toBe(false);
+      await s.auditor.completed(ticket, { end: "not_forwarded", resultBytes: undefined });
+      expect((await s.events())[1]).toMatchObject({
+        eventType: "call_completed",
+        decision,
+        ruleId: "reviewed",
+        approvalId: null,
+        outcome: "not_forwarded",
+        detail: { reason },
+      });
+    },
+  );
+
+  it("AW-20 a call that was approved and that the policy denies by then is recorded as denied by the rule that denies it", async () => {
+    const s = setup();
+    const ticket = await s.auditor.decided(CONTEXT, reviewed());
+    await s.auditor.approvalRequested(ticket, { id: APPROVAL_ID });
+    expect(
+      await s.auditor.approvalSettled(ticket, {
+        status: "refused",
+        reason: "policy_denied",
+        approvalId: APPROVAL_ID,
+        ruleId: "no-writes",
+        policyHash: "c".repeat(64),
+      }),
+    ).toBe(false);
+    await s.auditor.completed(ticket, { end: "not_forwarded", resultBytes: undefined });
+    expect((await s.events())[2]).toMatchObject({
+      eventType: "call_completed",
+      decision: "deny",
+      ruleId: "no-writes",
+      policyHash: "c".repeat(64),
+      approvalId: APPROVAL_ID,
+      outcome: "not_forwarded",
+      detail: { reason: "policy_denied" },
+    });
+  });
+
+  it("a call whose waiting cannot be recorded does not go on to ask anybody", async () => {
+    const s = setup({}, () => new StoreError("unavailable"));
+    const ticket = await s.auditor.decided(CONTEXT, reviewed());
+    expect(ticket).toEqual({ proceed: false });
+    expect(await s.auditor.approvalRequested(ticket, { id: APPROVAL_ID })).toBe(false);
+    expect(
+      await s.auditor.approvalSettled(ticket, { status: "granted", approvalId: APPROVAL_ID }),
+    ).toBe(false);
+    await s.auditor.completed(ticket, { end: "not_forwarded", resultBytes: undefined });
+    expect(
+      s.unrecorded.map(([event, problem]) => [event.eventType, event.decision, problem]),
+    ).toEqual([
+      ["call_decision", "approval_pending", "unavailable"],
+      ["call_completed", "error", "unavailable"],
+    ]);
+    expect(s.unrecorded[1]?.[0].detail).toEqual({ reason: "audit_unavailable" });
+  });
+
+  it("a call whose arguments cannot be recorded asks nobody, whatever the configuration", async () => {
+    const s = setup({ onFailure: "allow" });
+    const cycle: Record<string, unknown> = {};
+    cycle["self"] = cycle;
+    const ticket = await s.auditor.decided(CONTEXT, reviewed(cycle));
+    expect(ticket).toEqual({ proceed: false });
+    expect((await s.events())[0]).toMatchObject({
+      decision: "error",
+      detail: { arguments: "unrecordable" },
+    });
+  });
+
+  it("a request for approval that cannot be recorded stops the wait, unless the gateway lets unrecorded calls through", async () => {
+    const failing = (event: AuditEventInput): unknown =>
+      event.eventType === "approval_requested" ? new StoreError("timeout") : undefined;
+    const strict = setup({}, failing);
+    const ticket = await strict.auditor.decided(CONTEXT, reviewed());
+    expect(await strict.auditor.approvalRequested(ticket, { id: APPROVAL_ID })).toBe(false);
+    expect(strict.unrecorded.map(([event, problem]) => [event.eventType, problem])).toEqual([
+      ["approval_requested", "timeout"],
+    ]);
+
+    const lenient = setup({ onFailure: "allow" }, failing);
+    const other = await lenient.auditor.decided(CONTEXT, reviewed());
+    expect(await lenient.auditor.approvalRequested(other, { id: APPROVAL_ID })).toBe(true);
+    expect(lenient.unrecorded).toHaveLength(1);
+  });
+
+  it("a grant that cannot be recorded stops the call, unless the gateway lets unrecorded calls through", async () => {
+    const failing = (event: AuditEventInput): unknown =>
+      event.decision === "approval_granted" ? new StoreError("unavailable") : undefined;
+    const strict = setup({}, failing);
+    const ticket = await strict.auditor.decided(CONTEXT, reviewed());
+    await strict.auditor.approvalRequested(ticket, { id: APPROVAL_ID });
+    expect(
+      await strict.auditor.approvalSettled(ticket, { status: "granted", approvalId: APPROVAL_ID }),
+    ).toBe(false);
+    await strict.auditor.completed(ticket, { end: "not_forwarded", resultBytes: undefined });
+    expect(
+      strict.unrecorded.map(([event, problem]) => [event.eventType, event.decision, problem]),
+    ).toEqual([["call_decision", "approval_granted", "unavailable"]]);
+    // How the call ended says why nothing was forwarded although somebody approved it.
+    expect((await strict.events()).at(-1)).toMatchObject({
+      eventType: "call_completed",
+      decision: "error",
+      approvalId: APPROVAL_ID,
+      outcome: "not_forwarded",
+      detail: { reason: "audit_unavailable" },
+    });
+
+    const lenient = setup({ onFailure: "allow" }, failing);
+    const other = await lenient.auditor.decided(CONTEXT, reviewed());
+    await lenient.auditor.approvalRequested(other, { id: APPROVAL_ID });
+    expect(
+      await lenient.auditor.approvalSettled(other, { status: "granted", approvalId: APPROVAL_ID }),
+    ).toBe(true);
+  });
+
+  it("only the approval that was asked for on behalf of the call can let it through", async () => {
+    const s = setup();
+    const other = "00000000-0000-4000-8000-0000000000b2";
+    // Never asked for.
+    const unasked = await s.auditor.decided(CONTEXT, reviewed());
+    expect(await s.auditor.approvalSettled(unasked, { status: "granted", approvalId: other })).toBe(
+      false,
+    );
+    // Asked for another one.
+    const asked = await s.auditor.decided(CONTEXT, reviewed());
+    await s.auditor.approvalRequested(asked, { id: APPROVAL_ID });
+    expect(await s.auditor.approvalSettled(asked, { status: "granted", approvalId: other })).toBe(
+      false,
+    );
+    // Without an id, or with something that is not one.
+    const nameless = await s.auditor.decided(CONTEXT, reviewed());
+    await s.auditor.approvalRequested(nameless, { id: APPROVAL_ID });
+    expect(
+      await s.auditor.approvalSettled(nameless, { status: "granted", approvalId: undefined }),
+    ).toBe(false);
+    const junk = await s.auditor.decided(CONTEXT, reviewed());
+    await s.auditor.approvalRequested(junk, { id: APPROVAL_ID });
+    expect(
+      await s.auditor.approvalSettled(junk, { status: "granted", approvalId: "'; drop table" }),
+    ).toBe(false);
+    for (const ticket of [unasked, asked, nameless, junk]) {
+      await s.auditor.completed(ticket, { end: "not_forwarded", resultBytes: undefined });
+    }
+    const completions = (await s.events()).filter((event) => event.eventType === "call_completed");
+    expect(completions.map((event) => [event.decision, event.detail])).toEqual(
+      Array.from({ length: 4 }, () => ["error", { reason: "approval_unavailable" }]),
+    );
+    expect((await s.events()).some((event) => event.decision === "approval_granted")).toBe(false);
+  });
+
+  it("an approval is asked for once per call, by its id, and settled once", async () => {
+    const s = setup();
+    const ticket = await s.auditor.decided(CONTEXT, reviewed());
+    expect(await s.auditor.approvalRequested(ticket, { id: "not-an-id" })).toBe(false);
+    expect(await s.auditor.approvalRequested(ticket, { id: APPROVAL_ID })).toBe(true);
+    expect(await s.auditor.approvalRequested(ticket, { id: APPROVAL_ID })).toBe(false);
+    expect(
+      await s.auditor.approvalSettled(ticket, { status: "granted", approvalId: APPROVAL_ID }),
+    ).toBe(true);
+    // Settled: a second grant, or any other word about it, changes nothing.
+    expect(
+      await s.auditor.approvalSettled(ticket, { status: "granted", approvalId: APPROVAL_ID }),
+    ).toBe(false);
+    expect(
+      await s.auditor.approvalSettled(ticket, { status: "denied", approvalId: APPROVAL_ID }),
+    ).toBe(false);
+    expect(await s.auditor.approvalRequested(ticket, { id: APPROVAL_ID })).toBe(false);
+    await s.auditor.completed(ticket, { end: "forwarded_ok", resultBytes: 1 });
+    expect((await s.events()).map((event) => [event.eventType, event.decision])).toEqual([
+      ["call_decision", "approval_pending"],
+      ["approval_requested", "approval_pending"],
+      ["call_decision", "approval_granted"],
+      ["call_completed", "approval_granted"],
+    ]);
+  });
+
+  it("a call that was allowed or denied has no approval to ask for or to settle", async () => {
+    const s = setup();
+    for (const decision of [allowed(), denied()]) {
+      const ticket = await s.auditor.decided(CONTEXT, decision);
+      expect(await s.auditor.approvalRequested(ticket, { id: APPROVAL_ID })).toBe(false);
+      expect(
+        await s.auditor.approvalSettled(ticket, { status: "granted", approvalId: APPROVAL_ID }),
+      ).toBe(false);
+    }
+    expect(await s.auditor.approvalRequested({ proceed: true }, { id: APPROVAL_ID })).toBe(false);
+    expect(
+      await s.auditor.approvalSettled(
+        { proceed: true },
+        { status: "granted", approvalId: APPROVAL_ID },
+      ),
+    ).toBe(false);
+    expect((await s.events()).map((event) => event.eventType)).toEqual([
+      "call_decision",
+      "call_decision",
+    ]);
+  });
+
+  it("never rejects, whatever the store or the approval it is handed does", async () => {
+    const s = setup({
+      store: {
+        appendAudit: () => {
+          throw new Error("broken");
+        },
+      },
+    });
+    const ticket = await s.auditor.decided(CONTEXT, reviewed());
+    expect(ticket).toEqual({ proceed: false });
+    const lenient = setup({ onFailure: "allow" });
+    const waiting = await lenient.auditor.decided(CONTEXT, reviewed());
+    const hostile = {
+      get id(): string {
+        throw new Error("no id");
+      },
+    };
+    expect(await lenient.auditor.approvalRequested(waiting, hostile)).toBe(false);
+    const settlement = {
+      get status(): "granted" {
+        throw new Error("no status");
+      },
+      approvalId: APPROVAL_ID,
+    };
+    expect(await lenient.auditor.approvalSettled(waiting, settlement)).toBe(false);
+  });
+});

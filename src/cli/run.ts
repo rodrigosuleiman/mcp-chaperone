@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { userInfo } from "node:os";
 
+import { createApprovalGate } from "../approval/index.js";
+import type { ApprovalGate } from "../approval/index.js";
 import { createAuditor } from "../audit/index.js";
 import type { Auditor, CallAuditor, UnrecordedProblem } from "../audit/index.js";
 import type { GatewayConfig } from "../config/index.js";
@@ -12,6 +14,7 @@ import { createPolicyHolder, reloadPolicy, watchPolicyFile } from "../policy/ind
 import type { PolicyReload, PolicyWatch, PolicyWatchOptions } from "../policy/index.js";
 import { startProxy } from "../proxy/index.js";
 import { createRedactor } from "../redaction/index.js";
+import type { Redactor } from "../redaction/index.js";
 import type { ProxyEvent, ProxyExit, RunningProxy, StartProxyOptions } from "../proxy/index.js";
 import {
   auditEventColumns,
@@ -97,6 +100,15 @@ function logProxyEvent(log: Logger, event: ProxyEvent): void {
         "tool call decided",
       );
       return;
+    case "approval_requested":
+      log.info({ approval: event.approvalId }, "approval requested: the tool call is held");
+      return;
+    case "approval_settled":
+      log.info(
+        { outcome: event.outcome, approval: event.approvalId },
+        "approval settled for a held tool call",
+      );
+      return;
     case "call_completed":
       log.debug({ outcome: event.outcome, resultBytes: event.resultBytes }, "tool call completed");
       return;
@@ -174,6 +186,20 @@ function osUserOf(deps: RunDeps): string | undefined {
   }
 }
 
+/** What takes secrets out of arguments before they are kept, as the configuration asks. */
+function redactorFor(config: GatewayConfig): Redactor {
+  const redactor = createRedactor({
+    maxArgBytes: config.audit.maxArgBytes,
+    redactKeys: config.audit.redactKeys,
+    redactValues: config.audit.redactValues,
+  });
+  if (!redactor.ok) {
+    // Loading the configuration created the same redactor: it cannot fail here.
+    throw new Error("the redaction options of the configuration cannot be used");
+  }
+  return redactor.redactor;
+}
+
 /**
  * Builds what records the audit trail of this gateway process.
  *
@@ -188,24 +214,16 @@ function auditorFor(
   config: GatewayConfig,
   deps: RunDeps,
   store: Store,
+  redactor: Redactor,
   instance: string,
   policyHash: () => string,
   log: Logger,
   eventLog: Logger,
 ): Auditor {
-  const redactor = createRedactor({
-    maxArgBytes: config.audit.maxArgBytes,
-    redactKeys: config.audit.redactKeys,
-    redactValues: config.audit.redactValues,
-  });
-  if (!redactor.ok) {
-    // Loading the configuration created the same redactor: it cannot fail here.
-    throw new Error("the redaction options of the configuration cannot be used");
-  }
   const { now } = deps;
   return createAuditor({
     store,
-    redactor: redactor.redactor,
+    redactor,
     onFailure: config.audit.onFailure,
     gatewayInstance: instance,
     actor: config.actor.id,
@@ -317,11 +335,41 @@ async function openCheckedStore(
   return store;
 }
 
+/**
+ * Builds what asks a human about the calls that require approval. The
+ * `memory` store keeps no approvals: with it there is nobody to ask, and the
+ * enforcer denies such calls itself.
+ */
+function approvalsFor(
+  config: GatewayConfig,
+  deps: RunDeps,
+  store: Store,
+  redactor: Redactor,
+  instance: string,
+): ApprovalGate | undefined {
+  if (config.store.driver === "memory") {
+    return undefined;
+  }
+  const { now } = deps;
+  return createApprovalGate({
+    store,
+    redactor,
+    actor: config.actor.id,
+    upstream: config.upstream.name,
+    instance,
+    ttlSeconds: config.approval.ttlSeconds,
+    maxPending: config.approval.maxPending,
+    ...(now === undefined ? {} : { now: () => new Date(now()) }),
+    ...(deps.newAuditId === undefined ? {} : { newId: deps.newAuditId }),
+  });
+}
+
 function proxyOptions(
   config: GatewayConfig,
   deps: RunDeps,
   enforce: ToolCallEnforcer,
   audit: CallAuditor,
+  approvals: ApprovalGate | undefined,
   filterToolsList: ToolsListFilter,
   onEvent: (event: ProxyEvent) => void,
 ): StartProxyOptions {
@@ -332,6 +380,7 @@ function proxyOptions(
     maxMessageBytes: config.limits.maxMessageBytes,
     enforce,
     audit,
+    ...(approvals === undefined ? {} : { approvals }),
     filterToolsList,
     // A client that stopped reading gets as long as the upstream gets to end.
     clientGraceMs: upstream.shutdownGraceMs,
@@ -356,8 +405,14 @@ function proxyOptions(
  *   stderr, one JSON object per line.
  * - Every `tools/call` request is checked against the policy file. Only a
  *   call the policy allows reaches the upstream, written back from what was
- *   evaluated; any other is answered by the gateway. A call that requires
- *   approval is denied: this version has nobody to ask.
+ *   evaluated; any other is answered by the gateway.
+ * - A call that requires approval is held while a human is asked: an
+ *   approval is recorded in the database and the gateway waits for the
+ *   decision, for as long as the rule or `approval.wait_seconds` says.
+ *   Approved in that time, the call is forwarded, unless the policy in force
+ *   by then denies it. Otherwise the client is told what became of it. With
+ *   `store.driver: memory` there is nowhere to keep an approval, and such a
+ *   call is denied.
  * - Unless the policy says otherwise, the tools it denies outright are left
  *   out of what the upstream answers to `tools/list`.
  * - Unless `policy.watch` is off, the policy file is read again when it
@@ -406,6 +461,7 @@ export async function runCommand(selection: ConfigSelection, deps: RunDeps): Pro
     maxToolNameLength: config.limits.maxToolNameLength,
     maxMessageBytes: config.limits.maxMessageBytes,
     store: config.store.driver,
+    approvalWaitSeconds: config.approval.waitSeconds,
   });
   const filterToolsList = createToolsListFilter({
     policy: policy.current,
@@ -429,10 +485,13 @@ export async function runCommand(selection: ConfigSelection, deps: RunDeps): Pro
   if (typeof store === "number") {
     return store;
   }
+  const redactor = redactorFor(config);
+  const approvals = approvalsFor(config, deps, store, redactor, instance);
   const audit = auditorFor(
     config,
     deps,
     store,
+    redactor,
     instance,
     () => policy.current().hash,
     loggerFor("audit"),
@@ -517,7 +576,7 @@ export async function runCommand(selection: ConfigSelection, deps: RunDeps): Pro
     }
     try {
       proxy = await (deps.startProxy ?? startProxy)(
-        proxyOptions(config, deps, enforce, audit, filterToolsList, (event) => {
+        proxyOptions(config, deps, enforce, audit, approvals, filterToolsList, (event) => {
           logProxyEvent(proxyLog, event);
         }),
       );
@@ -534,11 +593,11 @@ export async function runCommand(selection: ConfigSelection, deps: RunDeps): Pro
       // The signal arrived while the upstream was starting.
       proxy.stop();
     }
-    log.warn(
-      config.store.driver === "memory"
-        ? "store.driver is memory: the audit trail is written to stderr and kept nowhere else, and tool calls that require approval are denied"
-        : "human approval is not part of this version yet: tool calls that require approval are denied",
-    );
+    if (config.store.driver === "memory") {
+      log.warn(
+        "store.driver is memory: the audit trail is written to stderr and kept nowhere else, and tool calls that require approval are denied",
+      );
+    }
     log.info(
       {
         upstream: config.upstream.name,

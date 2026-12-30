@@ -176,18 +176,35 @@ them before use reads something else, and the policy has no way to know.
 - **A token that was printed but not read stays valid.** `chaperone approver add` takes back a
   token only when writing it fails; it cannot know whether anybody kept what was written.
 
+## Approvals
+
+- **Names are compared exactly.** An approver cannot approve a call made on behalf of an actor
+  with the approver's own name, and only the approvers a rule lists may decide what that rule
+  holds back. Both checks compare the names character for character, with no case folding, no
+  trimming and no Unicode normalization. Approver names are lower-case (`a-z`, `0-9`, `-`), so
+  an actor configured as `Maria` is not the approver `maria`, and that approver will be able to
+  approve the actor's calls. Give `actor.id` the spelling of the approver's name when the two
+  are the same person.
+- **The reviewer sees the redacted arguments, and approves the real ones.** What is kept and
+  shown of a call is what the audit trail keeps: secrets replaced, long values cut. The
+  approval covers the call as it was evaluated, identified by its fingerprint.
+- **`approval.max_pending` is checked before the approval is created, not together with it.**
+  Two gateway processes running for the same actor can each find room and go over the limit
+  by as many calls as arrive at the same moment.
+- **An approval that could not be cancelled stays pending until it expires.** When the client
+  cancels a waiting call, or goes away, while the database cannot be reached, the gateway has
+  no way to cancel the approval. Somebody can still approve it within `approval.ttl_seconds`.
+  Nothing is forwarded on it: the call it was asked for is over.
+- **A database outage during a wait is noticed when the wait ends.** The gateway keeps waiting
+  and looking; it answers the call when its wait is over, with a denial if the approval cannot
+  be read by then.
+- **Expiry is recorded when somebody sees it.** An approval is expired from the moment its
+  time is up, and every reading goes by the clock. The `expired` status is written when a
+  gateway that waited for it sees it; until then the table still says `pending`.
+
 ## Not built yet
 
-Human approval (a call that requires it is denied), the web interface, and everything about a
-transport other than stdio.
-
-The rules an approval will follow (`src/approval`) and the store that keeps approvals are in
-the code, and the gateway uses neither yet. Approvers can be registered and disabled
-(`chaperone approver`), and nothing asks one for a decision yet.
-One of them is worth knowing in advance: **names are compared exactly.** An approver cannot
-approve a call made on behalf of an actor with the approver's own name, and only the approvers
-a rule lists may decide what that rule holds back. Both checks compare the names character for
-character, with no case folding, no trimming and no Unicode normalization. Approver names are
-lower-case (`a-z`, `0-9`, `-`), so an actor configured as `Maria` is not the approver `maria`,
-and that approver will be able to approve the actor's calls. Give `actor.id` the spelling of the
-approver's name when the two are the same person.
+Deciding an approval (the commands and the web interface an approver uses), using an approval
+that was given after the call's wait ran out, notifications about new approvals, and
+everything about a transport other than stdio. Until an approval can be decided, a call that
+requires one is held for its wait and then answered as pending.

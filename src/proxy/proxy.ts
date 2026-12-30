@@ -1,6 +1,15 @@
 import type { Readable, Writable } from "node:stream";
 
+import {
+  APPROVAL_LIMIT_TEXT,
+  APPROVAL_STORE_UNAVAILABLE_TEXT,
+  approvalClosedText,
+  approvalDeniedText,
+  approvalPendingText,
+} from "../approval/index.js";
+import type { ApprovalAnswer, ApprovalGate } from "../approval/index.js";
 import type {
+  ApprovalSettlement,
   CallAuditor,
   CallContext,
   CallDecision,
@@ -32,8 +41,9 @@ import {
   isLookalikeKey,
   isRequestId,
   matchToolsCall,
+  requestIdKey,
 } from "../jsonrpc/index.js";
-import type { Classification, JsonObject, RequestId } from "../jsonrpc/index.js";
+import type { Classification, JsonObject, RequestId, RequestIdKey } from "../jsonrpc/index.js";
 import { startUpstream, UpstreamClosedError } from "../upstream/index.js";
 import type { UpstreamExit, UpstreamOptions } from "../upstream/index.js";
 import {
@@ -64,6 +74,20 @@ const LF = 0x0a;
 
 /** Default for {@link ProxyOptions.clientGraceMs}, in milliseconds. */
 export const DEFAULT_CLIENT_GRACE_MS = 3000;
+
+/** Method of the notification that reports progress on a request, in every protocol revision. */
+export const PROGRESS_METHOD = "notifications/progress";
+/** Default for {@link ProxyOptions.approvalProgressIntervalMs}, in milliseconds. */
+export const DEFAULT_APPROVAL_PROGRESS_INTERVAL_MS = 10_000;
+/** What a progress notification says while a call waits for a human. */
+export const APPROVAL_PROGRESS_MESSAGE = "Waiting for human approval.";
+/**
+ * Longest progress token, in UTF-16 code units, the gateway repeats in a
+ * notification. A request with a longer one gets no progress.
+ */
+export const MAX_PROGRESS_TOKEN_LENGTH = 1024;
+/** Longest delay a timer takes, in milliseconds. */
+const MAX_TIMER_MS = 2_147_483_647;
 
 /** Why a line was discarded without an answer. */
 export type DropReason =
@@ -136,12 +160,26 @@ export type ProxyEvent =
    */
   | {
       readonly type: "call_decided";
-      readonly decision: "allow" | "deny";
+      /** `require_approval`: the call is held until a human decides, or the wait is over. */
+      readonly decision: "allow" | "deny" | "require_approval";
       readonly ruleId: string;
-      /** Why the call was denied. `undefined` when it was allowed. */
+      /** Why the call was denied. `undefined` when it was not. */
       readonly cause: DenialCause | undefined;
       /** `undefined` when the policy could not be obtained. */
       readonly policyHash: string | undefined;
+    }
+  /** An approval was created for a call that requires one. The id is the gateway's own. */
+  | { readonly type: "approval_requested"; readonly approvalId: string }
+  /**
+   * Asking a human about a call ended. Only `granted` lets the call go on,
+   * and only when the policy in force by then does not deny it
+   * (`policy_denied`) and the grant could be recorded. `withdrawn`: the
+   * client cancelled the call, or the gateway is ending.
+   */
+  | {
+      readonly type: "approval_settled";
+      readonly outcome: ApprovalAnswer["outcome"] | "policy_denied" | "withdrawn";
+      readonly approvalId: string | undefined;
     }
   /** A decided `tools/call` ended. `resultBytes`: size of the upstream's answer, when there was one. */
   | {
@@ -233,7 +271,18 @@ export interface ProxyOptions {
    * still decided by the enforcer when it is called.
    */
   readonly filterToolsList?: ToolsListFilter;
-  /** Most requests that may be waiting for the upstream. Further ones are refused. */
+  /**
+   * Asks a human about each call the enforcer says requires approval.
+   * Without it nobody can be asked, and such a call is denied.
+   */
+  readonly approvals?: ApprovalGate;
+  /**
+   * How often a call that waits for approval reports progress to a client
+   * that sent a progress token, in milliseconds. Defaults to
+   * {@link DEFAULT_APPROVAL_PROGRESS_INTERVAL_MS}.
+   */
+  readonly approvalProgressIntervalMs?: number;
+  /** Most requests that may be waiting for the upstream or for approval. Further ones are refused. */
   readonly maxPendingRequests?: number;
   /** Longest string id, in UTF-16 code units, a request may have. Longer ones are refused. */
   readonly maxRequestIdLength?: number;
@@ -272,6 +321,37 @@ export interface ProxyExit {
 }
 
 type ClientRequest = Extract<Classification, { kind: "request" }>;
+type ApprovalVerdict = Extract<Enforcement, { outcome: "approval" }>;
+
+/** A `tools/call` request that is held while a human is asked about it. */
+interface ApprovalWait {
+  /** Ends the wait. */
+  readonly controller: AbortController;
+  /**
+   * Set once the call is not to be answered with a tool result any more:
+   * the client cancelled it, or the gateway is ending.
+   */
+  withdrawn: "client" | "ending" | undefined;
+  /** Whether asking could not be put on record. */
+  unrecorded: boolean;
+  /** Settles once the call has been forwarded or answered and put on record. Never rejects. */
+  done: Promise<void>;
+}
+
+const ANSWER_OUTCOMES: readonly string[] = [
+  "granted",
+  "denied",
+  "pending",
+  "closed",
+  "cancelled",
+  "limit",
+  "unavailable",
+];
+
+const UNAVAILABLE: ApprovalAnswer = Object.freeze({
+  outcome: "unavailable",
+  approvalId: undefined,
+});
 
 function ignore(): void {
   // Stream errors are handled through the events that follow them.
@@ -325,6 +405,26 @@ function readsAsToolsCall(message: JsonObject): boolean {
   });
 }
 
+/**
+ * The progress token of a request, when it has one the gateway repeats: a
+ * string within the limit or an integer, as the protocol defines it.
+ */
+function progressTokenOf(message: JsonObject): string | number | undefined {
+  const params = message["params"];
+  if (!isObject(params) || !Object.hasOwn(params, "_meta")) {
+    return undefined;
+  }
+  const meta = params["_meta"];
+  if (!isObject(meta) || !Object.hasOwn(meta, "progressToken")) {
+    return undefined;
+  }
+  const token = meta["progressToken"];
+  if (typeof token === "string") {
+    return token.length <= MAX_PROGRESS_TOKEN_LENGTH ? token : undefined;
+  }
+  return typeof token === "number" && Number.isSafeInteger(token) ? token : undefined;
+}
+
 /** Stands in for the ticket of a decision that the auditor failed to hand out. Nothing proceeds with it. */
 const NO_TICKET: CallTicket = Object.freeze({ proceed: false });
 
@@ -353,6 +453,25 @@ function cancelledRequestId(message: JsonObject): RequestId | undefined {
  *   in the shape of the request's protocol era. Nothing reaches the upstream.
  * - `malformed`: the client is answered with `-32602`. Nothing reaches the
  *   upstream.
+ * - `approval`: the request is held, with its id taken, while the approval
+ *   gate given in the options asks a human. Only an approval that was
+ *   granted sends the line to the upstream, and only when the enforcer,
+ *   asked again at that moment, does not deny the call under the policy in
+ *   force by then. A denial, a wait that ran out, an approval that ended
+ *   without a decision, a limit and anything that fails all answer the
+ *   client with a tool result that reports an error. Without a gate the call
+ *   is denied.
+ *
+ * A call that waits for approval holds nothing else back: messages keep
+ * being read and relayed in both directions, and any number of calls may
+ * wait at once, up to the limit of pending requests. While it waits, a
+ * client that sent a progress token with the request gets a progress
+ * notification at a fixed interval, and none once the call is answered or
+ * cancelled. A cancellation of a waiting call ends the wait and cancels the
+ * approval: nothing is sent to the upstream, which never saw the call, and
+ * the client gets no answer. When the proxy ends, every waiting call is
+ * withdrawn the same way and answered like a call the upstream left
+ * unanswered.
  *
  * Whatever the enforcer says, the decision is handed to the auditor given in
  * the options before anything else happens, and the proxy waits for it. A
@@ -425,6 +544,13 @@ export class StdioProxy {
   readonly #enforce: ToolCallEnforcer;
   readonly #audit: CallAuditor;
   readonly #filterToolsList: ToolsListFilter | undefined;
+  readonly #approvals: ApprovalGate | undefined;
+  readonly #progressIntervalMs: number;
+  /**
+   * The calls that are waiting for a human, by request id. Each one is also
+   * a held entry of the pending requests, which bounds how many there are.
+   */
+  readonly #waits = new Map<RequestIdKey, ApprovalWait>();
   readonly #maxMessageBytes: number;
   readonly #observer: ((event: ProxyEvent) => void) | undefined;
   readonly #clientGraceMs: number;
@@ -471,6 +597,20 @@ export class StdioProxy {
       throw new TypeError("filterToolsList must be a function");
     }
     this.#filterToolsList = options.filterToolsList;
+    if (options.approvals !== undefined && typeof options.approvals.ask !== "function") {
+      throw new TypeError("approvals must be an approval gate");
+    }
+    this.#approvals = options.approvals;
+    const progressIntervalMs =
+      options.approvalProgressIntervalMs ?? DEFAULT_APPROVAL_PROGRESS_INTERVAL_MS;
+    if (
+      !Number.isSafeInteger(progressIntervalMs) ||
+      progressIntervalMs < 1 ||
+      progressIntervalMs > MAX_TIMER_MS
+    ) {
+      throw new RangeError("approvalProgressIntervalMs must be a positive integer");
+    }
+    this.#progressIntervalMs = progressIntervalMs;
     this.#maxMessageBytes = options.maxMessageBytes;
     const clientGraceMs = options.clientGraceMs ?? DEFAULT_CLIENT_GRACE_MS;
     if (!Number.isSafeInteger(clientGraceMs) || clientGraceMs < 0) {
@@ -493,9 +633,14 @@ export class StdioProxy {
     this.#output.on("close", this.#onOutputGone);
   }
 
-  /** Requests forwarded to the upstream and not answered yet. */
+  /** Requests forwarded to the upstream and not answered yet, and calls waiting for approval. */
   get pendingRequests(): number {
     return this.#pending.size;
+  }
+
+  /** Calls that are waiting for a human to decide. */
+  get waitingForApproval(): number {
+    return this.#waits.size;
   }
 
   /**
@@ -887,6 +1032,13 @@ export class StdioProxy {
         }
         if (classification.method === CANCELLED_METHOD) {
           const cancelled = cancelledRequestId(classification.message);
+          const wait =
+            cancelled === undefined ? undefined : this.#waits.get(requestIdKey(cancelled));
+          if (wait !== undefined) {
+            // The upstream never saw the call: there is nothing for it to cancel.
+            this.#withdraw(wait, "client");
+            return;
+          }
           // A cancelled request is not answered; a late response to it is dropped.
           const request = cancelled === undefined ? undefined : this.#pending.settle(cancelled);
           await this.#forward(raw, undefined);
@@ -1085,6 +1237,40 @@ export class StdioProxy {
       await this.#forward(verdict.line, id);
       return;
     }
+    if (verdict.outcome === "approval") {
+      // Asking is put on record first, like every decision.
+      const ticket = await this.#record(context, {
+        decision: "require_approval",
+        ruleId: verdict.ruleId,
+        policyHash: verdict.policyHash,
+        tool: verdict.call.tool,
+        evaluated: true,
+        arguments: verdict.call.arguments,
+        reason: undefined,
+      });
+      if (!ticket.proceed) {
+        this.#pending.settle(id);
+        this.#report({
+          type: "call_decided",
+          decision: "deny",
+          ruleId: verdict.ruleId,
+          cause: "audit_unavailable",
+          policyHash: verdict.policyHash,
+        });
+        await this.#answerDenied(id, era, AUDIT_UNAVAILABLE_TEXT, ticket);
+        return;
+      }
+      this.#report({
+        type: "call_decided",
+        decision: "require_approval",
+        ruleId: verdict.ruleId,
+        cause: undefined,
+        policyHash: verdict.policyHash,
+      });
+      // Not waited for: the call keeps its id, and everything else goes on.
+      this.#holdForApproval(request, era, verdict, ticket);
+      return;
+    }
     this.#pending.settle(id);
     const { cause } = verdict;
     const ticket = await this.#record(context, {
@@ -1115,6 +1301,288 @@ export class StdioProxy {
     await this.#conclude(ticket, "not_forwarded", undefined);
   }
 
+  // --- approval ----------------------------------------------------------------
+
+  /** Ends the wait of a call that will not be answered with a tool result. The first reason stays. */
+  #withdraw(wait: ApprovalWait, reason: "client" | "ending"): void {
+    wait.withdrawn ??= reason;
+    wait.controller.abort();
+  }
+
+  /** Withdraws every call that waits for approval: the proxy is ending. */
+  #withdrawWaits(): void {
+    for (const wait of this.#waits.values()) {
+      this.#withdraw(wait, "ending");
+    }
+  }
+
+  /**
+   * Starts asking a human about a call and returns at once. The request
+   * stays tracked and held: its id is taken, and nothing the upstream says
+   * can answer it.
+   */
+  #holdForApproval(
+    request: ClientRequest,
+    era: Era,
+    verdict: ApprovalVerdict,
+    ticket: CallTicket,
+  ): void {
+    const wait: ApprovalWait = {
+      controller: new AbortController(),
+      withdrawn: undefined,
+      unrecorded: false,
+      done: Promise.resolve(),
+    };
+    this.#waits.set(requestIdKey(request.id), wait);
+    if (this.#reason !== undefined) {
+      // The proxy began to end while the decision was being recorded.
+      this.#withdraw(wait, "ending");
+    }
+    wait.done = this.#awaitApproval(request, era, verdict, ticket, wait).catch((error: unknown) => {
+      // Nothing was forwarded on behalf of a wait that could not be handled.
+      this.#fail(error);
+    });
+  }
+
+  /** Asks, then does to the call what the answer says, and puts it on record. */
+  async #awaitApproval(
+    request: ClientRequest,
+    era: Era,
+    verdict: ApprovalVerdict,
+    ticket: CallTicket,
+    wait: ApprovalWait,
+  ): Promise<void> {
+    const { id } = request;
+    const stopProgress = this.#reportProgress(request.message, wait);
+    let answer: ApprovalAnswer;
+    try {
+      answer = await this.#ask(verdict, ticket, wait);
+    } finally {
+      stopProgress();
+    }
+    const { approvalId } = answer;
+    if (answer.outcome === "granted" && wait.withdrawn === undefined) {
+      await this.#approved(request, era, ticket, wait, answer.approvalId);
+      return;
+    }
+    if (wait.withdrawn !== undefined || answer.outcome === "cancelled") {
+      await this.#withdrawn(id, ticket, wait, approvalId, {
+        // A grant that was used stays on record as one, although nothing was forwarded.
+        status: answer.outcome === "granted" ? "granted" : "cancelled",
+        approvalId,
+      });
+      return;
+    }
+    this.#report({ type: "approval_settled", outcome: answer.outcome, approvalId });
+    let settlement: ApprovalSettlement;
+    let text: string;
+    if (answer.outcome === "denied") {
+      settlement = { status: "denied", approvalId };
+      text = approvalDeniedText(answer.approvalId);
+    } else if (answer.outcome === "pending") {
+      settlement = { status: "pending", approvalId };
+      text = approvalPendingText(answer.approvalId);
+    } else if (answer.outcome === "closed") {
+      settlement = { status: "expired", approvalId };
+      text = approvalClosedText(answer.approvalId);
+    } else if (answer.outcome === "limit") {
+      settlement = { status: "refused", reason: "approval_limit", approvalId };
+      text = APPROVAL_LIMIT_TEXT;
+    } else if (wait.unrecorded) {
+      settlement = { status: "refused", reason: "audit_unavailable", approvalId };
+      text = AUDIT_UNAVAILABLE_TEXT;
+    } else {
+      // Unavailable, and everything else a gate could say that is not a grant.
+      settlement = { status: "refused", reason: "approval_unavailable", approvalId };
+      text = APPROVAL_STORE_UNAVAILABLE_TEXT;
+    }
+    await this.#answerSettled(request, era, ticket, settlement, text);
+  }
+
+  /** Asks the gate. Whatever it does other than answering properly leaves the call unapproved. */
+  async #ask(
+    verdict: ApprovalVerdict,
+    ticket: CallTicket,
+    wait: ApprovalWait,
+  ): Promise<ApprovalAnswer> {
+    try {
+      const answer = (await this.#approvals?.ask(
+        {
+          tool: verdict.call.tool,
+          arguments: verdict.call.arguments,
+          ruleId: verdict.ruleId,
+          policyHash: verdict.policyHash,
+          reason: verdict.approval.reason,
+          waitSeconds: verdict.approval.waitSeconds,
+          approvers: verdict.approval.approvers,
+        },
+        {
+          signal: wait.controller.signal,
+          onRequested: async (approval) => {
+            this.#report({ type: "approval_requested", approvalId: approval.id });
+            const recorded =
+              ((await this.#audit.approvalRequested(ticket, approval)) as unknown) === true;
+            wait.unrecorded = !recorded;
+            return recorded;
+          },
+        },
+      )) as { outcome?: unknown; approvalId?: unknown } | null | undefined;
+      const outcome = answer?.outcome;
+      const approvalId = answer?.approvalId;
+      if (
+        typeof outcome === "string" &&
+        ANSWER_OUTCOMES.includes(outcome) &&
+        (typeof approvalId === "string" ||
+          (approvalId === undefined &&
+            (outcome === "cancelled" || outcome === "limit" || outcome === "unavailable")))
+      ) {
+        // Copied: what was checked is what is used, whatever the gate handed over.
+        return Object.freeze({ outcome, approvalId }) as ApprovalAnswer;
+      }
+    } catch {
+      // Unapproved below, like an answer that makes no sense.
+    }
+    return UNAVAILABLE;
+  }
+
+  /** Tells the auditor what became of an approval. Whatever it does other than saying yes stops the call. */
+  async #settle(ticket: CallTicket, settlement: ApprovalSettlement): Promise<boolean> {
+    try {
+      return ((await this.#audit.approvalSettled(ticket, settlement)) as unknown) === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * A human approved the call and the grant was used. The call is forwarded
+   * when the policy in force now does not deny it and the grant is on record.
+   */
+  async #approved(
+    request: ClientRequest,
+    era: Era,
+    ticket: CallTicket,
+    wait: ApprovalWait,
+    approvalId: string,
+  ): Promise<void> {
+    const { id } = request;
+    // The policy may have changed since the call was first decided: it is asked again.
+    const now = this.#decide(request.message);
+    if (now.outcome !== "forward" && now.outcome !== "approval") {
+      this.#report({ type: "approval_settled", outcome: "policy_denied", approvalId });
+      await this.#answerSettled(
+        request,
+        era,
+        ticket,
+        {
+          status: "refused",
+          reason: "policy_denied",
+          approvalId,
+          ruleId: now.ruleId,
+          policyHash: typeof now.policyHash === "string" ? now.policyHash : undefined,
+        },
+        now.outcome === "deny" ? now.text : ERROR_DENIAL_TEXT,
+      );
+      return;
+    }
+    // Nothing is sent anywhere before the grant is on record.
+    const proceed = await this.#settle(ticket, { status: "granted", approvalId });
+    // Nothing is awaited from here to the release: a cancellation is either seen here or relayed.
+    if (wait.withdrawn !== undefined) {
+      await this.#withdrawn(id, ticket, wait, approvalId, undefined);
+      return;
+    }
+    this.#waits.delete(requestIdKey(id));
+    if (!proceed) {
+      this.#pending.settle(id);
+      this.#report({ type: "approval_settled", outcome: "unavailable", approvalId });
+      await this.#answerDenied(id, era, AUDIT_UNAVAILABLE_TEXT, ticket);
+      return;
+    }
+    this.#report({ type: "approval_settled", outcome: "granted", approvalId });
+    this.#pending.release(id, ticket);
+    await this.#forward(now.line, id);
+  }
+
+  /**
+   * Answers a call whose approval did not let it through, and puts on record
+   * how it ended. Only for a call that was not withdrawn: whoever calls this
+   * has just looked, and nothing was awaited since.
+   */
+  async #answerSettled(
+    request: ClientRequest,
+    era: Era,
+    ticket: CallTicket,
+    settlement: ApprovalSettlement,
+    text: string,
+  ): Promise<void> {
+    const { id } = request;
+    // From here on the id is free, and a cancellation of it has nothing left to end.
+    this.#waits.delete(requestIdKey(id));
+    this.#pending.settle(id);
+    await this.#settle(ticket, settlement);
+    await this.#answerDenied(id, era, text, ticket);
+  }
+
+  /**
+   * Ends a call that was withdrawn while it waited. The client that
+   * cancelled it gets no answer; when the proxy is ending, it gets the
+   * error of a call the upstream left unanswered.
+   */
+  async #withdrawn(
+    id: RequestId,
+    ticket: CallTicket,
+    wait: ApprovalWait,
+    approvalId: string | undefined,
+    /** What to tell the auditor about the approval; `undefined` when it was told already. */
+    settlement: ApprovalSettlement | undefined,
+  ): Promise<void> {
+    this.#waits.delete(requestIdKey(id));
+    this.#pending.settle(id);
+    this.#report({ type: "approval_settled", outcome: "withdrawn", approvalId });
+    if (settlement !== undefined) {
+      await this.#settle(ticket, settlement);
+    }
+    this.#report({ type: "call_completed", outcome: "not_forwarded", resultBytes: undefined });
+    if (wait.withdrawn === "ending") {
+      await this.#reply(id, UPSTREAM_EXITED);
+    }
+    await this.#conclude(ticket, "not_forwarded", undefined);
+  }
+
+  /**
+   * Reports progress on a waiting call to a client that asked for it, at a
+   * fixed interval. Returns what stops it. A notification is skipped while
+   * the one before it has not been taken, so nothing queues up for a client
+   * that does not read.
+   */
+  #reportProgress(message: JsonObject, wait: ApprovalWait): () => void {
+    const progressToken = progressTokenOf(message);
+    if (progressToken === undefined) {
+      return ignore;
+    }
+    let progress = 0;
+    let writing = false;
+    const timer = setInterval(() => {
+      if (writing || wait.withdrawn !== undefined || this.#clientGone) {
+        return;
+      }
+      writing = true;
+      progress += 1;
+      const notification = {
+        jsonrpc: "2.0",
+        method: PROGRESS_METHOD,
+        params: { progressToken, progress, message: APPROVAL_PROGRESS_MESSAGE },
+      };
+      void this.#writeToClient(() => this.#writer.write(notification)).then(() => {
+        writing = false;
+      });
+    }, this.#progressIntervalMs);
+    return () => {
+      clearInterval(timer);
+    };
+  }
+
   /** Asks the enforcer. Whatever it does other than answering properly denies the call. */
   #decide(message: JsonObject): Enforcement {
     try {
@@ -1127,6 +1595,17 @@ export class StdioProxy {
           // A call nobody can name cannot be put on record.
           isObject(verdict.call) &&
           typeof verdict.call.tool === "string") ||
+        (verdict?.outcome === "approval" &&
+          // Without somebody to ask, a call that requires approval is not carried.
+          this.#approvals !== undefined &&
+          verdict.line instanceof Uint8Array &&
+          verdict.line.length <= this.#maxMessageBytes &&
+          isObject(verdict.call) &&
+          typeof verdict.call.tool === "string" &&
+          isObject(verdict.approval) &&
+          typeof verdict.approval.waitSeconds === "number" &&
+          typeof verdict.ruleId === "string" &&
+          typeof verdict.policyHash === "string") ||
         (verdict?.outcome === "deny" && typeof verdict.text === "string") ||
         verdict?.outcome === "malformed"
       ) {
@@ -1196,6 +1675,8 @@ export class StdioProxy {
     this.#reason ??= reason;
     this.#detachInput();
     this.#beginEnding();
+    // Nobody is left to forward an approved call for.
+    this.#withdrawWaits();
     void this.#upstream?.stop();
   }
 
@@ -1217,6 +1698,9 @@ export class StdioProxy {
     this.#beginEnding();
     // Lets the message being handled, if any, finish: it may still be tracked or answered.
     await this.#work;
+    // Calls still waiting for a human are withdrawn, answered and put on record first.
+    this.#withdrawWaits();
+    await Promise.all([...this.#waits.values()].map((wait) => wait.done));
     const calls = this.#pending.drain().filter((request) => request.kind === "tools_call");
     if (calls.length > 0) {
       this.#report({ type: "calls_failed", count: calls.length });
