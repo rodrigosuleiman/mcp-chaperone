@@ -1,6 +1,14 @@
 import { Command, CommanderError, Option } from "commander";
 
+import { APPROVAL_STATUSES } from "../approval/index.js";
+import type { ApprovalStatus } from "../approval/index.js";
 import { VERSION } from "../version.js";
+import {
+  approvalsDecideCommand,
+  approvalsListCommand,
+  approvalsShowCommand,
+  APPROVER_TOKEN_ENV,
+} from "./approvals.js";
 import { approverAddCommand, approverDisableCommand, approverListCommand } from "./approver.js";
 import type { ApproverDeps } from "./approver.js";
 import {
@@ -60,6 +68,19 @@ interface AuditExportCommandOptions extends CommandOptions {
 
 interface AuditVerifyCommandOptions extends CommandOptions {
   readonly expectHead?: string;
+}
+
+interface ApprovalsListCommandOptions extends CommandOptions {
+  readonly status?: ApprovalStatus;
+  readonly json?: boolean;
+}
+
+interface ApprovalsShowCommandOptions extends CommandOptions {
+  readonly json?: boolean;
+}
+
+interface ApprovalsDecideCommandOptions extends CommandOptions {
+  readonly note?: string;
 }
 
 interface PolicyTestCommandOptions extends CommandOptions {
@@ -354,6 +375,73 @@ export async function main(
     .action((name: string, options: CommandOptions) => {
       outcome.code = approverDisableCommand(options.config, name, deps);
     });
+
+  const approvals = program
+    .command("approvals")
+    .description("list the calls that wait for or got a human decision, look at one, and decide")
+    .helpCommand(false);
+
+  approvals
+    .command("list")
+    .description(
+      "print the most recently created approvals, newest first, one per line, with the " +
+        "status each has now",
+    )
+    .addOption(
+      new Option("--status <status>", "only the approvals that have this status now").choices(
+        APPROVAL_STATUSES,
+      ),
+    )
+    .option("--json", "print each approval as one JSON object per line, with every field")
+    .option(CONFIG_OPTION, CONFIG_HELP)
+    .action((options: ApprovalsListCommandOptions) => {
+      outcome.code = approvalsListCommand(
+        { config: options.config, status: options.status, json: options.json === true },
+        deps,
+      );
+    });
+
+  approvals
+    .command("show")
+    .description(
+      "print one approval: who asked, for which tool, under which rule, and the arguments " +
+        "as they are kept, with secrets redacted",
+    )
+    .argument("<id>", "id of the approval")
+    .option("--json", "print the approval as one JSON object, with every field")
+    .option(CONFIG_OPTION, CONFIG_HELP)
+    .action((id: string, options: ApprovalsShowCommandOptions) => {
+      outcome.code = approvalsShowCommand(
+        id,
+        { config: options.config, json: options.json === true },
+        deps,
+      );
+    });
+
+  for (const action of ["approve", "deny"] as const) {
+    approvals
+      .command(action)
+      .description(
+        (action === "approve"
+          ? "approve a pending approval: the call it covers is forwarded once"
+          : "deny a pending approval: the call it covers is answered as denied") +
+          `; the approver's token is read from the ${APPROVER_TOKEN_ENV} environment ` +
+          "variable and is never taken from the command line",
+      )
+      .argument("<id>", "id of the approval")
+      .option("--note <text>", "a note kept with the decision, at most 1,000 characters")
+      .option(CONFIG_OPTION, CONFIG_HELP)
+      .action((id: string, options: ApprovalsDecideCommandOptions) => {
+        // A closed pipe must not end this command with 0: it answers for whether it decided.
+        stopWatching();
+        outcome.code = approvalsDecideCommand(
+          action,
+          id,
+          { config: options.config, note: options.note },
+          deps,
+        );
+      });
+  }
 
   try {
     program.parse(own, { from: "user" });

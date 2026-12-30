@@ -178,7 +178,7 @@ function logPolicyReload(log: Logger, reload: PolicyReload): void {
 }
 
 /** The name of the operating system user, or `undefined` where the system has none to give. */
-function osUserOf(deps: RunDeps): string | undefined {
+export function osUserOf(deps: Pick<RunDeps, "osUser">): string | undefined {
   try {
     return (deps.osUser ?? (() => userInfo().username))();
   } catch {

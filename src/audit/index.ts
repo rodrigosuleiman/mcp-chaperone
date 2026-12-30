@@ -18,4 +18,6 @@ export type {
   UnrecordedProblem,
 } from "./auditor.js";
 export { verifyChain } from "./chain.js";
+export { approvalDecisionEvent } from "./decision.js";
+export type { ApprovalDecisionRecord, DecisionSource } from "./decision.js";
 export type { ChainHead, ChainProblem, ChainVerification, VerifyChainOptions } from "./chain.js";

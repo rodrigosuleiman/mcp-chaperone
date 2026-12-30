@@ -14,10 +14,11 @@ actions, and a tamper-evident audit trail. Sits between any MCP client and serve
 > and picks up changes to the policy file while it runs, the commands that check a policy
 > and say what it decides about a call (`chaperone policy lint`, `chaperone policy test`), and
 > the commands that [read, export and verify the audit trail](#reading-and-verifying-the-trail)
-> (`chaperone audit`). **Approvals are half built: a call that requires approval is
-> [held while the gateway asks and waits](#calls-that-require-approval), and nothing can give
-> the answer yet.** The people who will decide can already be [registered](#approvers)
-> (`chaperone approver`). The gateway is being built in small, reviewed pull requests.
+> (`chaperone audit`). A call that requires approval is
+> [held while the gateway asks and waits](#calls-that-require-approval), and a
+> [registered approver](#approvers) [decides it from the command line](#deciding-an-approval)
+> (`chaperone approvals`). The web page for approvers and the notifications are not built yet.
+> The gateway is being built in small, reviewed pull requests.
 
 ## What it will do
 
@@ -274,8 +275,9 @@ schema this version works with: on any other they exit with 78 and say to run
 ## Approvers
 
 An approver is a person who may decide the calls a policy holds back for approval. The gateway
-already [asks and waits](#calls-that-require-approval); the commands an approver decides with
-are not built yet, and the registry is ready for when they are.
+[asks and waits](#calls-that-require-approval), and an approver
+[answers with `chaperone approvals`](#deciding-an-approval), using the token these commands
+hand out.
 
 ```sh
 chaperone approver add maria      # registers her and prints her token, once
@@ -494,10 +496,100 @@ after it has been approved` is for. What is forwarded is the repeated call as it
   gateway cancels an approval it asked for when the last of its calls that wait for it is
   cancelled. It leaves alone an approval that another gateway process asked for.
 
-**Not built yet.** Nothing can decide an approval yet: the commands an approver approves and
-denies with, and the web page, come next. No notification is sent when an approval is asked
-for. Until these exist, a `require_approval` rule holds a call for its wait and then says it
-is pending.
+**Not built yet.** The web page an approver can decide on, and the notification that an
+approval was asked for. Until they exist, approvers look for pending approvals with
+`chaperone approvals list --status pending`.
+
+## Deciding an approval
+
+```sh
+chaperone approvals list --status pending   # what waits for a decision, newest first
+chaperone approvals show <id>               # one approval, with the arguments as they are kept
+read -rs CHAPERONE_APPROVER_TOKEN && export CHAPERONE_APPROVER_TOKEN   # paste the token
+chaperone approvals approve <id> --note "ticket 42"
+chaperone approvals deny <id> --note "not on a Friday"
+```
+
+```text
+approval: 00000000-0000-4000-8000-000000000001
+status: pending
+created: 2027-01-15T07:59:00.001Z
+expires: 2027-01-15T08:14:00.001Z
+actor: alice
+upstream: demo
+tool: query
+rule: writes-need-approval
+reason: "Data modification requires sign-off."
+may decide: maria, joao
+fingerprint: ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+policy: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+arguments (secrets redacted):
+  {
+    "options": {
+      "password": "[REDACTED]"
+    },
+    "sql": "delete from t"
+  }
+```
+
+The four commands work on the database named by `store.url`, the one the gateways record
+into. They run anywhere that database can be reached from; they do not talk to a gateway.
+
+- **`approvals approve` and `approvals deny` take the approver's token from the environment
+  variable `CHAPERONE_APPROVER_TOKEN`, and from nowhere else.** There is no option and no
+  argument for it, because the list of processes would show it: a token on the command line
+  is a usage error (exit code 64), with or without one in the environment. Without the
+  variable the commands exit with 64 and say that `CHAPERONE_APPROVER_TOKEN is not set`. A
+  value that is `not the token of an approver who may decide` is refused with exit code 1, in
+  the same words whether it is not a token at all, a token nobody was given, or the token of
+  an approver who was disabled. Nothing is trimmed: a space or a line break around the token
+  makes it another value. The token is never printed, logged or recorded.
+- **A decision is recorded once.** It is one conditional statement on an approval that is
+  still pending at that moment: of two decisions about one approval, the first stands and the
+  second is told that the approval `can no longer be decided`, with the status it has
+  (`approved`, `denied`, `expired`, `cancelled` or `consumed`). So is a decision that comes
+  after the approval expired.
+- **Who may decide.** When the rule lists `approvers`, only they may approve or deny. An
+  approver whose name is the `actor.id` the call was made for may deny it and may not approve
+  it, unless `approval.forbid_self_approval` is `false` in the configuration the command
+  reads. Names are compared character for character. A decision that is not allowed changes
+  nothing and exits with 1.
+- **What an approval does.** The call it covers is forwarded once: at once if it is still
+  [waiting](#calls-that-require-approval), otherwise when the client
+  [repeats the same call](#the-same-call-again) within `approval.grant_ttl_seconds` (300 by
+  default) of the decision. The command reads that time from its own configuration file, so
+  give approvers the configuration the gateways use. A denial answers a waiting call with
+  `A human reviewer denied this action`; a call repeated after a denial asks again.
+- **`--note`** keeps up to 1,000 characters with the decision. It is shown by
+  `approvals show` and recorded in the audit trail.
+- **Every decision is an `approval_decision` event** in the [audit trail](#the-audit-trail):
+  the approval's id, who decided (`decided_by`), `approval_granted` or `approval_denied`, the
+  note, the actor, the tool, the redacted arguments and the fingerprint of the call, and the
+  operating system user who ran the command. The exit code is 0 only when the decision and
+  its event were both recorded. The decision is recorded first; if the event then cannot be
+  written, the decision stands (a gateway may have acted on it already), the command exits
+  with 1, says so, and prints the event on stderr so that it can be kept somewhere else. The
+  approval itself still says who decided, when and with which note.
+- **`approvals list`** prints the 1,000 most recently created approvals, newest first, one
+  line each: id, status, when it was created, actor, server, tool and rule, then when it
+  expires (pending), who decided, and until when the grant lasts (approved). `--status` keeps
+  one of `pending`, `approved`, `denied`, `expired`, `cancelled`, `consumed`. `--json` prints
+  one JSON object per line with every column of the table.
+- **`approvals show`** prints one approval, one field per line, and the arguments last, as
+  they are kept: [redacted](#the-audit-trail), and cut when they were long. `--json` prints
+  it as one JSON object. An id nobody has exits with 1.
+- **The status shown is the status now.** An approval past its expiry, and an approved one
+  whose grant ran out, are shown and filtered as `expired` even while the table still says
+  `pending` or `approved`.
+- **Nothing a model wrote can dress up as something else.** A tool name, a reason or an
+  argument that is not plain letters and digits is printed in double quotes with JSON
+  escapes, control characters and direction marks included; in `approvals list` it is cut
+  after 64 characters, in `approvals show` it is whole. Every line of the arguments is
+  indented, so none of them reads as a field of the approval. Read the arguments as data: an
+  argument that says "already approved" says nothing.
+- Like the `audit` commands, these exit with 78 on a schema that is not the one this version
+  works with and with the memory store, with 1 when the database cannot be used, and never
+  print the connection URL. `list` and `show` change nothing.
 
 ## What the client sees of `tools/list`
 

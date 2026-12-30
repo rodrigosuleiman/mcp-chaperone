@@ -216,8 +216,32 @@ them before use reads something else, and the policy has no way to know.
   time is up, and every reading goes by the clock. The `expired` status is written when a
   gateway that waited for it sees it; until then the table still says `pending`.
 
+## Deciding approvals
+
+- **A decision and its audit event are two steps.** `chaperone approvals approve` and `deny`
+  record the decision in the approval first and write the `approval_decision` event next. If
+  the event cannot be written (the database went away in between), the decision stands,
+  because a gateway may already have forwarded the call on it; the command exits with 1 and
+  prints the event on stderr. The approval still records who decided, when and with which
+  note, and the gateway's own events about the call carry the approval's id.
+- **The `approval_decision` event may come after the events of the call it let through.** The
+  approver's command and the gateway are two processes: a gateway that was waiting learns of
+  the decision as soon as it is recorded, and may write its `call_decision` before the
+  command has written its event. The time of the decision is in the event (`detail.decided_at`)
+  and in the approval.
+- **The command line decides with the configuration it is given.** How long an approval lets
+  a call through (`approval.grant_ttl_seconds`) and whether approvers may approve their own
+  calls (`approval.forbid_self_approval`) are read from the configuration file of whoever
+  runs `chaperone approvals`, not from the gateway that asked. Somebody with the database's
+  credentials, an approver's token and a configuration file of their own sets both.
+- **The token is in the environment of the approver's shell.** It is never taken from the
+  command line, but a process that can read that environment can read the token.
+- **The operating system user in an `approval_decision` event** is whoever ran the command, as
+  the system reports it. It is not checked against anything.
+- **Nobody is told that an approval is waiting.** Approvers look with
+  `chaperone approvals list --status pending`.
+
 ## Not built yet
 
-Deciding an approval (the commands and the web interface an approver uses), notifications
-about new approvals, and everything about a transport other than stdio. Until an approval can be decided, a call that
-requires one is held for its wait and then answered as pending.
+The web interface an approver can decide on, notifications about new approvals, and
+everything about a transport other than stdio.

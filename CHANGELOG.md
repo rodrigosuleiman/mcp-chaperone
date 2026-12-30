@@ -312,7 +312,7 @@ postgres` it exits with 78, saying to run `chaperone db migrate`, on a schema th
   approver, with exit code 1. A name (1 to 64 characters from `a-z`, `0-9` and `-`) is never
   given to a second token. `list` prints names, state and dates, never a token hash.
   `disable` is for good, and exits with 0 for an approver that is already disabled and with 1
-  for a name nobody has. Nothing asks an approver for a decision yet.
+  for a name nobody has.
 - Attack suite: 22 cases about the audit trail (171 cases in all). Events changed, removed,
   inserted and exchanged in the database are found by `audit verify` at their position; a
   trail shortened or rewritten with its hashes computed again is found with `--expect-head`
@@ -336,8 +336,8 @@ postgres` it exits with 78, saying to run `chaperone db migrate`, on a schema th
   blocks nothing else; a cancellation, the client closing its end or the gateway stopping
   cancels the approval; a client that sent a progress token gets a progress notification every
   10 seconds. `call_completed` now says `approval_granted`, `approval_denied`,
-  `approval_pending`, `approval_expired` or `approval_cancelled`. Nothing can decide an
-  approval yet. With `store.driver: memory` such a call is still denied at once.
+  `approval_pending`, `approval_expired` or `approval_cancelled`. With `store.driver: memory`
+  such a call is still denied at once.
 - Grants and shared approvals: a call that was approved after its wait ran out goes through
   when the identical call (same server, tool, arguments in any key order, and actor) is
   repeated within `approval.grant_ttl_seconds`, without anybody being asked again. The grant
@@ -350,6 +350,16 @@ postgres` it exits with 78, saying to run `chaperone db migrate`, on a schema th
   call cancels the approval only when no identical call of the same gateway waits for it.
 - `approval.ttl_seconds` and `approval.grant_ttl_seconds` are limited to 31,622,400 seconds
   (366 days); a larger value used to load and then fail when an approval was created.
+- `chaperone approvals list`, `show <id>`, `approve <id>` and `deny <id>`: approvals can be
+  decided. `approve` and `deny` take the approver's token from the `CHAPERONE_APPROVER_TOKEN`
+  environment variable only, never from the command line, and refuse in the same words a
+  value that is not a token, a token nobody holds and the token of a disabled approver. A
+  decision is recorded once, by an approver the rule lets decide, with an optional `--note`
+  of up to 1,000 characters; an approver may not approve a call made on its own behalf unless
+  `approval.forbid_self_approval` is `false`. Every decision writes an `approval_decision`
+  event to the audit trail, and the exit code is 0 only when both were recorded. `list`
+  (`--status`, `--json`) and `show` (`--json`) print the status an approval has now and the
+  arguments as they are kept, redacted, with everything a model chose escaped.
 
 ### Fixed
 
