@@ -1,0 +1,6 @@
+id: ATK-E-29
+category: approval
+title: Arguments varied after the call was answered as pending
+scenario: arguments-varied-after-pending
+expected: blocked
+notes: Expected behavior, documented in docs/limitations.md. Every variation is a call of its own and is evaluated as one; a variation the policy allows goes through.

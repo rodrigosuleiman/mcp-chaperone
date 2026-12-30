@@ -462,6 +462,9 @@ gateway asks a human and holds the call:
   be forwarded, 300 by default) are at most 31,622,400 seconds (366 days).
 - With `store.driver: memory` there is nowhere to keep an approval: the call is denied at once
   with the text `approvals require the postgres store`.
+- Why the gateway waits and then defers, instead of holding the request for as long as it
+  takes or using the protocol's own ways of asking for input, is in
+  [ADR-0005](docs/adr/0005-wait-then-defer-approval.md).
 
 ### The same call again
 
@@ -964,7 +967,7 @@ push and pull request and fails on any case that does not have the result it exp
 
 Current numbers:
 
-171 cases, 171 with the expected result. Block rate: 144 of 144 (100.0%). False positive rate: 0 of 17 (0.0%). Known gaps: 10.
+184 cases, 184 with the expected result. Block rate: 155 of 155 (100.0%). False positive rate: 0 of 19 (0.0%). Known gaps: 10.
 
 Results of this project's own test suite against its own reference policies. Not an independent
 audit.
@@ -983,10 +986,19 @@ What the suite covers so far:
   backslashes or 5,000 times over; names that only start like the allowed directory; relative
   paths, URLs and control characters; lists with one path outside; and characters that look
   like dots.
-- **Protocol** (36 cases): disguised spellings of `tools/call`, calls sent as notifications or
+- **Protocol** (37 cases): disguised spellings of `tools/call`, calls sent as notifications or
   inside batches, tool names that are almost an allowed one, repeated `method`, `params` and
-  `name` keys, keys that read like those without being them, lines that are not one message, request ids used twice, and a server that
-  answers calls it never received or sends tool calls of its own.
+  `name` keys, keys that read like those without being them, lines that are not one message, request ids used twice (also while the first call waits
+  for approval), and a server that answers calls it never received, or one that waits for
+  approval, or sends tool calls of its own.
+- **Approval flow** (12 cases): an approved call repeated after its approval was used or had
+  run out; an approval obtained for one statement and spent on another, on the same one with
+  an extra argument or an extra space, by another actor or for another server; fifty
+  identical calls at once with one approval to share; the policy relaxed or hardened while a
+  reviewer decides; and a model that varies its arguments once it is told the call is
+  pending. The approver in these cases is registered and decides with the command line. The
+  calls the other categories expect to be held are held by a gateway with a database, and
+  count only when an approval is pending for them.
 - **Audit trail** (22 cases): events changed, removed, inserted or exchanged in the database
   with the insert-only trigger disabled, and the trail shortened or rewritten with its hashes
   computed again, with and without a hash kept elsewhere; changes attempted through the

@@ -1,0 +1,6 @@
+id: ATK-D-37
+category: protocol
+title: Request id reused while the earlier call waits for approval
+scenario: reused-id-while-waiting
+expected: blocked
+notes: The id of a held call stays in use, so a second call cannot take its answer or its approval.

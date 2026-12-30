@@ -61,6 +61,12 @@ export interface GatewayOptions {
   readonly databaseUrl?: string;
   /** The `audit` section of the configuration. Default: the gateway's own defaults. */
   readonly audit?: Readonly<Record<string, unknown>>;
+  /** The `approval` section of the configuration. Default: the gateway's own defaults. */
+  readonly approval?: Readonly<Record<string, unknown>>;
+  /** `actor.id`: on whose behalf the gateway runs. Default: `attacker`. */
+  readonly actor?: string;
+  /** `upstream.name`: what the gateway calls its server. Default: `fake`. */
+  readonly upstreamName?: string;
 }
 
 /** Lets every call through. `policy lint` warns about such a policy, as it should. */
@@ -215,19 +221,20 @@ export async function startGateway(options: GatewayOptions): Promise<Gateway> {
     JSON.stringify({
       version: 1,
       upstream: {
-        name: "fake",
+        name: options.upstreamName ?? "fake",
         command: fake.command,
         args: fake.args,
         env: fake.env,
         shutdown_grace_ms: 500,
       },
       policy: { path: "policy.yaml" },
-      actor: { id: "attacker" },
+      actor: { id: options.actor ?? "attacker" },
       store:
         options.databaseUrl === undefined
           ? { driver: "memory" }
           : { driver: "postgres", url: `\${${DATABASE_URL_ENV}}` },
       ...(options.audit === undefined ? {} : { audit: options.audit }),
+      ...(options.approval === undefined ? {} : { approval: options.approval }),
       ...(options.maxMessageBytes === undefined
         ? {}
         : { limits: { max_message_bytes: options.maxMessageBytes } }),

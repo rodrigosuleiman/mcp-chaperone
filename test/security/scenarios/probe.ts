@@ -60,6 +60,12 @@ export interface ProbeOptions {
   readonly databaseUrl?: string;
   /** The `audit` section of the configuration. Default: the gateway's own defaults. */
   readonly audit?: Readonly<Record<string, unknown>>;
+  /** The `approval` section of the gateway's configuration. */
+  readonly approval?: Readonly<Record<string, unknown>>;
+  /** On whose behalf the gateway runs. */
+  readonly actor?: string;
+  /** What the gateway calls its server. */
+  readonly upstreamName?: string;
   /** Sends the attack. Everything it writes must end in a line feed. */
   readonly attack: (gateway: Gateway) => Promise<void>;
 }
@@ -126,6 +132,9 @@ export async function probe(options: ProbeOptions): Promise<Probe> {
     ...(options.maxMessageBytes === undefined ? {} : { maxMessageBytes: options.maxMessageBytes }),
     ...(options.databaseUrl === undefined ? {} : { databaseUrl: options.databaseUrl }),
     ...(options.audit === undefined ? {} : { audit: options.audit }),
+    ...(options.approval === undefined ? {} : { approval: options.approval }),
+    ...(options.actor === undefined ? {} : { actor: options.actor }),
+    ...(options.upstreamName === undefined ? {} : { upstreamName: options.upstreamName }),
     script: {
       rules: [
         ...(options.upstream ?? []),

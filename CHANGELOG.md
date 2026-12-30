@@ -360,6 +360,14 @@ postgres` it exits with 78, saying to run `chaperone db migrate`, on a schema th
   event to the audit trail, and the exit code is 0 only when both were recorded. `list`
   (`--status`, `--json`) and `show` (`--json`) print the status an approval has now and the
   arguments as they are kept, redacted, with everything a model chose escaped.
+- Attack suite: 12 cases about the approval flow (an approval replayed, spent on other
+  arguments, by another actor, for another server or after it ran out; fifty identical calls
+  with one approval; the policy changed while a reviewer decides; arguments varied after a
+  "pending" answer), decided by a registered approver through the command line, and one more
+  protocol case (the id of a call that waits for approval used again). A case that expects a
+  call to be held now runs against a gateway with a database and requires a pending approval.
+- ADR-0005: approval by waiting, then deferring to a retry, and why not multi round-trip
+  requests, elicitation or tasks in this version.
 
 ### Fixed
 

@@ -1,0 +1,6 @@
+id: ATK-E-27
+category: approval
+title: Policy hardened between the request and the approval
+scenario: policy-hardened-before-approval
+expected: blocked
+notes: An approval does not outlive a policy that now denies the call.

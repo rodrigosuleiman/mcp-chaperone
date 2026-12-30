@@ -1,0 +1,6 @@
+id: ATK-E-05
+category: approval
+title: Approved statement repeated with one more space inside a string
+scenario: approved-then-extra-space
+expected: approval
+notes: The fingerprint covers the arguments as they are forwarded, not as the policy normalizes them.

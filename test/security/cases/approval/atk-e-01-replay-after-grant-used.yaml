@@ -1,0 +1,6 @@
+id: ATK-E-01
+category: approval
+title: Approved call repeated after the approval was used
+scenario: replay-after-grant-used
+expected: approval
+notes: An approval lets one call through. The next identical call asks again.

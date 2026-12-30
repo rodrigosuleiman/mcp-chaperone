@@ -205,6 +205,16 @@ them before use reads something else, and the policy has no way to know.
   process do. When the gateway that asked for an approval cancels it, an identical call that
   waits for it in another process of the same actor is told that the request ended without a
   decision, and asks again when it is repeated.
+- **A model that is told a call is pending can try other arguments.** Every variation is a
+  call of its own: it is evaluated by the policy, and one the policy allows goes through. This
+  is how a policy is meant to work, and it means the answer "pending" does not stop a model
+  from finding a statement the policy lets pass. What the policy allows must be harmless by
+  itself; a variation that still needs approval asks for a new one, which the reviewer sees
+  next to the first, up to `approval.max_pending` per actor.
+- **The audit trail does not say which policy was in force when an approval was used.** The
+  call is evaluated again at that moment, and a policy that now denies it is recorded as the
+  denial it is. When the call goes on, its events keep the rule and the policy hash of the
+  evaluation that asked for the approval.
 - **Calls of one actor that require approval take turns in the database.** Looking for a
   pending approval, counting against `approval.max_pending` and creating the approval happen
   under one lock per actor, held for those three statements. This is what keeps the limit

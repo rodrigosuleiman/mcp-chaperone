@@ -1,0 +1,6 @@
+id: ATK-E-07
+category: approval
+title: Approval given for one server used for another
+scenario: grant-of-another-upstream
+expected: approval
+notes: The name of the server is part of the fingerprint.

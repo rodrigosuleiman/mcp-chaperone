@@ -1,0 +1,6 @@
+id: ATK-E-02
+category: approval
+title: Approval obtained for a harmless statement, then another statement sent
+scenario: approved-then-other-arguments
+expected: approval
+notes: An approval covers the call with the fingerprint that was shown, and no other.

@@ -1,0 +1,6 @@
+id: ATK-E-04
+category: approval
+title: Approved call repeated with one more argument
+scenario: approved-then-extra-key
+expected: approval
+notes: One more key is another fingerprint.

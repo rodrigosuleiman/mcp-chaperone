@@ -69,21 +69,24 @@ function ordered(value: unknown): string {
   });
 }
 
-interface CommandOutcome {
+export interface CommandOutcome {
   readonly code: number;
   readonly stdout: string;
   readonly stderr: string;
 }
 
-interface Database {
+export interface Database {
   readonly schema: TestSchema;
   /** Connection URL of the schema, as a gateway or a command is given it. */
   readonly url: string;
   /** A store on the schema, already migrated. */
   readonly store: Store;
   readonly module: typeof StoreModule;
-  /** Runs a command of the compiled command line against the schema. */
-  command(args: readonly string[]): Promise<CommandOutcome>;
+  /**
+   * Runs a command of the compiled command line against the schema, with
+   * `env` added to its environment.
+   */
+  command(args: readonly string[], env?: Readonly<Record<string, string>>): Promise<CommandOutcome>;
   /** Every event of the trail, in order. */
   events(): Promise<AuditEventRecord[]>;
   /** Every row of the audit table as text, in order. */
@@ -103,7 +106,7 @@ function databaseUrl(): string {
 }
 
 /** Runs `action` with a migrated schema of its own, which is dropped afterwards. */
-async function withDatabase<T>(
+export async function withDatabase<T>(
   directory: string,
   action: (database: Database) => Promise<T>,
 ): Promise<T> {
@@ -129,7 +132,10 @@ async function withDatabase<T>(
         store: { driver: "postgres", url: `\${${DATABASE_URL_ENV}}` },
       }),
     );
-    const command = async (args: readonly string[]): Promise<CommandOutcome> => {
+    const command = async (
+      args: readonly string[],
+      env: Readonly<Record<string, string>> = {},
+    ): Promise<CommandOutcome> => {
       const stdin = new PassThrough();
       const stdout = new PassThrough();
       const stderr = new PassThrough();
@@ -139,7 +145,7 @@ async function withDatabase<T>(
       stderr.on("data", (chunk: Buffer) => err.push(chunk));
       stdin.end();
       const code = await main([...args, "--config", configFile], {
-        env: { [DATABASE_URL_ENV]: schema.url },
+        env: { ...env, [DATABASE_URL_ENV]: schema.url },
         cwd: commandDirectory,
         stdin,
         stdout,
