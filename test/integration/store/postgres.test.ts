@@ -1,4 +1,5 @@
 /** What only the PostgreSQL driver has: migrations, time limits, the pool, and what the database itself refuses. */
+import { randomUUID } from "node:crypto";
 import { createServer, connect as connectTcp } from "node:net";
 import type { AddressInfo, Server, Socket } from "node:net";
 
@@ -946,41 +947,56 @@ describe.skipIf(DATABASE === undefined)("postgres store", () => {
     }, 30_000);
 
     it("announces every change of an approval with its id, and nothing else", async () => {
+      // The channel belongs to the whole database, and other test files, running at the same
+      // time in schemas of their own, announce the ids every file numbers from 1. The
+      // approvals of this test have ids nobody else has, so that what is heard is its own.
+      const ids = new Map<number, string>();
+      const id = (n: number): string => {
+        const known = ids.get(n) ?? randomUUID();
+        ids.set(n, known);
+        return known;
+      };
+      const sentinel = randomUUID();
       const heard: string[] = [];
       schema.admin.on("notification", ({ channel, payload }) => {
-        // Other test files announce on the same channel, in schemas of their own.
-        if (channel === APPROVALS_CHANNEL && payload?.startsWith("00000000-0000-4000-8000-")) {
+        if (
+          channel === APPROVALS_CHANNEL &&
+          payload !== undefined &&
+          (payload === sentinel || [...ids.values()].includes(payload))
+        ) {
           heard.push(payload);
         }
       });
       await schema.admin.query(`LISTEN ${APPROVALS_CHANNEL}`);
       const settled = async (): Promise<string[]> => {
         // Notifications arrive in order: once this one is here, every earlier one is.
-        await schema.admin.query("SELECT pg_notify($1, $2)", [APPROVALS_CHANNEL, uuid(0xeee)]);
-        await until(() => Promise.resolve(heard.includes(uuid(0xeee))));
-        return heard.splice(0).filter((id) => id !== uuid(0xeee));
+        await schema.admin.query("SELECT pg_notify($1, $2)", [APPROVALS_CHANNEL, sentinel]);
+        await until(() => Promise.resolve(heard.includes(sentinel)));
+        // Nothing of this test's own may come after the sentinel either.
+        expect(heard.at(-1)).toBe(sentinel);
+        return heard.splice(0).slice(0, -1);
       };
 
       for (const n of [1, 2, 3, 4, 5]) {
-        await store.createApproval(approval(n, { ttlSeconds: n === 5 ? 60 : 600 }));
+        await store.createApproval(approval(n, { id: id(n), ttlSeconds: n === 5 ? 60 : 600 }));
       }
       // Creating announces nothing, and neither does a step that changes nothing.
-      await store.consumeGrant(uuid(1), uuid(0xabc), at(5));
-      await store.decideApproval(uuid(1), approve("alice"), at(5));
-      await store.cancelApproval(uuid(9), at(5));
+      await store.consumeGrant(id(1), uuid(0xabc), at(5));
+      await store.decideApproval(id(1), approve("alice"), at(5));
+      await store.cancelApproval(id(9), at(5));
       await store.expireDue(at(5));
       expect(await settled()).toEqual([]);
 
-      await store.decideApproval(uuid(1), approve(), at(10));
-      await store.decideApproval(uuid(2), { action: "deny", approver: "bob" }, at(10));
-      await store.cancelApproval(uuid(3), at(10));
-      await store.consumeGrant(uuid(1), uuid(0xabc), at(11));
-      expect(await settled()).toEqual([uuid(1), uuid(2), uuid(3), uuid(1)]);
+      await store.decideApproval(id(1), approve(), at(10));
+      await store.decideApproval(id(2), { action: "deny", approver: "bob" }, at(10));
+      await store.cancelApproval(id(3), at(10));
+      await store.consumeGrant(id(1), uuid(0xabc), at(11));
+      expect(await settled()).toEqual([id(1), id(2), id(3), id(1)]);
 
       // 5 expires at 60; 4 is approved and its grant runs out at 310.
-      await store.decideApproval(uuid(4), approve(), at(10));
+      await store.decideApproval(id(4), approve(), at(10));
       expect(await store.expireDue(at(400))).toBe(2);
-      expect((await settled()).sort()).toEqual([uuid(4), uuid(4), uuid(5)]);
+      expect((await settled()).sort()).toEqual([id(4), id(4), id(5)].sort());
       await schema.admin.query(`UNLISTEN ${APPROVALS_CHANNEL}`);
     });
 

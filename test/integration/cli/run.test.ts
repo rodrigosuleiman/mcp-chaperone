@@ -351,7 +351,9 @@ describe("chaperone run: relaying", () => {
         level: expect.stringMatching(/^(trace|debug|info|warn|error)$/) as string,
         time: expect.any(Number) as number,
         instance: expect.stringMatching(/^[0-9a-f-]{36}$/) as string,
-        component: expect.stringMatching(/^(run|proxy)$/) as string,
+        // The components `run` logs under. The watcher of the policy file is one of them: on
+        // some systems it reports the file the test has just written, and says so at this level.
+        component: expect.stringMatching(/^(run|proxy|policy|audit)$/) as string,
         msg: expect.any(String) as string,
       });
     }
