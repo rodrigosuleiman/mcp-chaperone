@@ -134,9 +134,17 @@ describe("chaperone ui in this process, over a store in memory", () => {
       ...process.deps,
       ...(sweepIntervalMs === undefined ? {} : { sweepIntervalMs }),
     });
+    // A command that ends before it listens fails the test at once instead of leaving it waiting.
+    let ended: number | undefined;
+    void done.then((code) => {
+      ended = code;
+    });
     let base = "";
     await until(() => {
       base = ADDRESS.exec(process.stdout())?.[1] ?? "";
+      if (base === "" && ended !== undefined) {
+        throw new Error(`chaperone ui ended with ${String(ended)}: ${process.stderr()}`);
+      }
       return Promise.resolve(base !== "");
     });
     const result = { process, store: memory, done, base, closes: () => closes };
@@ -249,8 +257,8 @@ describe("chaperone ui in this process, over a store in memory", () => {
   });
 
   it("does not warn about an address of this machine, with or without the flag", async () => {
-    const { process, base } = await start(["--host", "127.0.0.2", "--i-understand-no-tls"]);
-    expect(base).toMatch(/^http:\/\/127\.0\.0\.2:[0-9]+$/);
+    const { process, base } = await start(["--host", "127.0.0.1", "--i-understand-no-tls"]);
+    expect(base).toMatch(/^http:\/\/127\.0\.0\.1:[0-9]+$/);
     expect(process.stderr()).not.toContain("WARNING");
   });
 
