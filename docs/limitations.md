@@ -249,9 +249,31 @@ them before use reads something else, and the policy has no way to know.
 - **The operating system user in an `approval_decision` event** is whoever ran the command, as
   the system reports it. It is not checked against anything.
 - **Nobody is told that an approval is waiting.** Approvers look with
-  `chaperone approvals list --status pending`.
+  `chaperone approvals list --status pending` or on the web interface.
+
+## The web interface
+
+- **No TLS.** `chaperone ui` speaks plain HTTP. It listens on `127.0.0.1` by default and
+  refuses any address beyond this machine without `--i-understand-no-tls`; with it, tokens
+  and sessions cross the network in the clear unless something in front encrypts them.
+- **Sessions live in the memory of one process.** Stopping `chaperone ui` signs everybody
+  out, and two instances do not share sessions. At most 1,000 sessions are kept; one more
+  ends the oldest.
+- **A token is the only credential.** Whoever holds an approver's token is that approver, on
+  the web interface as on the command line. There is no second factor and no password.
+- **A decision and its audit event are two steps here too.** When the event cannot be
+  written, the decision stands, the answer is `500` and says so, and the event is in the
+  log of `chaperone ui` (stderr).
+- **The history page looks at the 1,000 most recently created approvals** and shows the last
+  200 decisions among them. A decision on an older approval is in the audit trail, not on
+  that page.
+- **The lists are bounded.** The page of pending approvals and `GET /api/approvals` show at
+  most 1,000 approvals, the most recently created ones, and say when there may be more;
+  `GET /api/audit` and the audit page show at most 500 events.
+- **Not built yet:** a token in a request header for state-changing requests, the
+  `Content-Security-Policy` and related headers, a limit on sign-in attempts, and checks of
+  the `Host` and `Origin` headers.
 
 ## Not built yet
 
-The web interface an approver can decide on, notifications about new approvals, and
-everything about a transport other than stdio.
+Notifications about new approvals, and everything about a transport other than stdio.

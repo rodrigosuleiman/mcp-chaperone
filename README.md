@@ -17,7 +17,9 @@ actions, and a tamper-evident audit trail. Sits between any MCP client and serve
 > (`chaperone audit`). A call that requires approval is
 > [held while the gateway asks and waits](#calls-that-require-approval), and a
 > [registered approver](#approvers) [decides it from the command line](#deciding-an-approval)
-> (`chaperone approvals`). The web page for approvers and the notifications are not built yet.
+> (`chaperone approvals`) or on [a web page](#the-web-interface) (`chaperone ui`). The web
+> interface is not finished: part of its protection against other web pages is still to come,
+> and so are the notifications.
 > The gateway is being built in small, reviewed pull requests.
 
 ## What it will do
@@ -499,9 +501,9 @@ after it has been approved` is for. What is forwarded is the repeated call as it
   gateway cancels an approval it asked for when the last of its calls that wait for it is
   cancelled. It leaves alone an approval that another gateway process asked for.
 
-**Not built yet.** The web page an approver can decide on, and the notification that an
-approval was asked for. Until they exist, approvers look for pending approvals with
-`chaperone approvals list --status pending`.
+**Not built yet.** The notification that an approval was asked for. Until it exists,
+approvers look for pending approvals with `chaperone approvals list --status pending` or on
+the first page of [the web interface](#the-web-interface), which reloads itself.
 
 ## Deciding an approval
 
@@ -593,6 +595,84 @@ into. They run anywhere that database can be reached from; they do not talk to a
 - Like the `audit` commands, these exit with 78 on a schema that is not the one this version
   works with and with the memory store, with 1 when the database cannot be used, and never
   print the connection URL. `list` and `show` change nothing.
+
+## The web interface
+
+```sh
+chaperone ui                                # http://127.0.0.1:8787/
+chaperone ui --port 9000
+```
+
+`chaperone ui` serves the pages approvers decide on, until it is stopped (`SIGTERM`, `SIGINT`
+or `SIGHUP`; exit code 0). It is a process of its own, started by whoever administers the
+gateway, and the only command that listens on a port. It reads the same configuration file as
+`chaperone run` and uses the same database; a gateway that holds a call learns of a decision
+through the database, exactly as it does when the decision is made with `chaperone approvals`.
+
+An approver signs in with the token `chaperone approver add` printed and gets:
+
+| Page             | Shows                                                                                                   |
+| ---------------- | ------------------------------------------------------------------------------------------------------- |
+| `/`              | The calls that wait for a decision, oldest first. Reloads itself every 5 seconds.                       |
+| `/approvals/:id` | One approval: actor, upstream, tool, rule, reason, time left and the arguments, with buttons to decide. |
+| `/history`       | The last 200 decisions.                                                                                 |
+| `/audit`         | The most recent events of the audit trail, filtered by tool, actor and decision. Read only.             |
+
+The pages are rendered on the server and are built on a JSON API, which a program with a
+session can use as well:
+
+| Request                                            | Does                                                               |
+| -------------------------------------------------- | ------------------------------------------------------------------ |
+| `GET /healthz`                                     | `200` while the database answers, `503` when it does not. Open.    |
+| `POST /api/login` with `{"token": "..."}`          | Begins a session and sets its cookie.                              |
+| `POST /api/logout`                                 | Ends the session.                                                  |
+| `GET /api/approvals?status=`                       | The most recently created approvals, with the status each has now. |
+| `GET /api/approvals/:id`                           | One approval.                                                      |
+| `POST /api/approvals/:id/approve` with `{"note"?}` | Approves it.                                                       |
+| `POST /api/approvals/:id/deny` with `{"note"?}`    | Denies it.                                                         |
+| `GET /api/audit?tool=&actor=&decision=&limit=`     | The most recent audit events that match, newest first.             |
+
+Errors are `401` without a session, `403` for an approver the rule does not name and for an
+approver approving a call made in its own name, `404` for an id nobody has, `409` for an
+approval that is no longer pending (the answer carries its status), `413` for a body above
+16 KB and `422` for a request that is not one the address takes. Every such answer is fixed
+text: none repeats the address, a header or the body of the request, and none carries a stack.
+
+What holds today:
+
+- **It listens on `127.0.0.1` unless told otherwise.** Connections are not encrypted, so on
+  any address that is not this machine's own (`--host 0.0.0.0`, for instance) it refuses to
+  start without `--i-understand-no-tls`, and prints a warning with it. Put something that
+  terminates TLS in front of it before you do that.
+- **A decision made here is the decision `chaperone approvals` makes.** The same checks in the
+  same database statement (who may decide, no approving one's own call, one decision wins),
+  `approval.grant_ttl_seconds` and `approval.forbid_self_approval` from the configuration the
+  interface was started with, and an `approval_decision` event in the audit trail whose
+  `detail.source` is `ui`.
+- **A session is a random 32-byte id** in a cookie that is `HttpOnly`, `SameSite=Strict` and
+  set for the whole site. It lasts 8 hours, is kept in the memory of the process (stopping
+  `chaperone ui` signs everybody out) and is replaced at every sign-in. The token is looked up
+  by its hash on every request, so a session ends the moment `chaperone approver disable`
+  takes the approver away.
+- **Only redacted arguments exist here.** The pages and the API show the arguments as the
+  approval keeps them, which is after redaction; nothing else was ever stored. When the
+  arguments were cut to fit, the page says so.
+- **Everything recorded is shown as text.** A tool name, an argument, a reason or a note is
+  written into the page with every character that means something to HTML escaped, and a
+  value with characters that cannot be seen or that reorder the text around them is shown as
+  a JSON string with those characters as escapes. The pages hold no script and no style of
+  their own and load nothing from another server. Read the arguments as data: an argument
+  that says "already approved" says nothing.
+- **Approvals that ran out are recorded as expired** when the interface starts and every 30
+  seconds after that. Nothing depends on it: every reader works the status out from the times.
+- **It never migrates the database.** With a schema at another version it exits with 78, like
+  `chaperone run`; it also exits with 78 with the memory store, and with 1 when it cannot
+  listen on the address and port.
+
+**Not built yet.** A token that every state-changing request must carry in a header besides
+the cookie, the `Content-Security-Policy` and related response headers, a limit on sign-in
+attempts, and checks of the `Host` and `Origin` headers. Until they are in, keep the
+interface on `127.0.0.1` and do not expose it through a proxy.
 
 ## What the client sees of `tools/list`
 

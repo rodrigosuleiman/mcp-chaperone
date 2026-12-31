@@ -368,6 +368,26 @@ postgres` it exits with 78, saying to run `chaperone db migrate`, on a schema th
   call to be held now runs against a gateway with a database and requires a pending approval.
 - ADR-0005: approval by waiting, then deferring to a retry, and why not multi round-trip
   requests, elicitation or tasks in this version.
+- `chaperone ui [--host <address>] [--port <port>]`: a web interface for approvers, served by
+  a process of its own, the only one that listens on a port. An approver signs in with a token
+  and gets a session (a random 32-byte id in an `HttpOnly`, `SameSite=Strict` cookie, valid
+  for 8 hours, kept in memory, replaced at every sign-in, and over the moment the approver is
+  disabled). Pages rendered on the server list the calls that wait for a decision (oldest
+  first, reloading every 5 seconds), show one approval with its redacted arguments and
+  buttons to approve or deny with a note, the last 200 decisions, and the audit trail
+  filtered by tool, actor and decision. A JSON API does the same: `GET /healthz`,
+  `POST /api/login`, `POST /api/logout`, `GET /api/approvals`, `GET /api/approvals/:id`,
+  `POST /api/approvals/:id/approve`, `POST /api/approvals/:id/deny` and `GET /api/audit`,
+  with `401`, `403`, `404`, `405`, `409`, `413` and `422` as fixed answers that never repeat
+  anything of the request. A decision made there is checked and recorded exactly like one
+  made with `chaperone approvals`, wakes a gateway that is holding the call, and writes an
+  `approval_decision` event whose source is `ui`. Every recorded value is escaped on the way
+  into a page, and values with characters that cannot be seen are shown as JSON strings. The
+  pages hold no inline script or style and load nothing from elsewhere. Approvals that ran
+  out are recorded as expired at start and every 30 seconds. The interface listens on
+  `127.0.0.1` by default and refuses any address beyond this machine without
+  `--i-understand-no-tls`. Like `run`, it never migrates the database and exits with 78 on a
+  schema at another version.
 
 ### Fixed
 
