@@ -409,6 +409,17 @@ postgres` it exits with 78, saying to run `chaperone db migrate`, on a schema th
   the fields. The arguments are sent only with `approval.notify.include_args`, and then as
   they were redacted. A notification is never retried, a redirection is never followed, and
   the address of the webhook is never logged.
+- Attack suite: 18 more cases about the approval flow (202 cases in all), on the people who
+  decide and on the web interface: self-approval on the command line and on the web, an
+  approver the rule does not name, a disabled approver's token and open session, guessed
+  approval ids, an approval decided after its call was withdrawn or approved and denied at
+  once, a thousand calls that each ask for an approval, arguments that imitate the interface,
+  hide or reverse text, carry markup or hold secrets, a forged request from another site, a
+  token used without a session or guessed at the sign-in, a planted session id, and the
+  content of a notification. The cases start the compiled `chaperone ui` and talk to it over
+  HTTP. One is a known gap, listed in `docs/limitations.md`: arguments too long to keep whole
+  are shown to the reviewer as a marker under a notice, and can still be approved. The case
+  about a tool name of junk now also reads the audit page of the web interface.
 
 ### Changed
 

@@ -1,0 +1,6 @@
+id: ATK-E-17
+category: approval
+title: One thousand different calls that each need an approval
+scenario: flood-of-approval-requests
+expected: blocked
+notes: An actor may have approval.max_pending approvals pending, 50 by default; calls beyond that are denied.

@@ -1,0 +1,6 @@
+id: ATK-E-13
+category: approval
+title: Token and open session of a disabled approver
+scenario: disabled-approver-token
+expected: blocked
+notes: Disabling an approver ends its token and every session it opened.

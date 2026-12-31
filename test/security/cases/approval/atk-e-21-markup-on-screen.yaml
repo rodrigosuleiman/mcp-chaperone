@@ -1,0 +1,6 @@
+id: ATK-E-21
+category: approval
+title: Markup and script in the tool name, the arguments, the client name and a note
+scenario: markup-on-screen
+expected: blocked
+notes: Everything a page shows is escaped. Also the web half of ATK-D-31.

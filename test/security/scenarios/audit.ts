@@ -29,6 +29,8 @@ import type { Probe } from "./probe.ts";
 import { answersTo, echoed, probe, referencePolicy, resultText, toolCall } from "./probe.ts";
 import type { Scenario, ScenarioResult } from "./types.ts";
 import { findings } from "./types.ts";
+import type { Answer } from "./ui.ts";
+import { hasHiddenCharacter, ownMarkupOnly, startInterface, visitor } from "./ui.ts";
 
 const DIST = new URL("../../../dist/", import.meta.url);
 const BIN = fileURLToPath(new URL("cli/bin.js", DIST));
@@ -913,7 +915,7 @@ export const clientNameImitatesActor: Scenario = async ({ directory }) => {
 };
 
 /** 256 UTF-16 code units that start as plain text and go on as everything a terminal or a parser acts on. */
-function junkToolName(): string {
+export function junkToolName(): string {
   const parts = [
     "\u001b[2J\u001b[31m",
     "\u202e",
@@ -936,6 +938,25 @@ function junkToolName(): string {
   const cut = name.slice(0, 255);
   // Never half of a surrogate pair: the name has to survive being written as UTF-8.
   return `${/[\ud800-\udbff]$/.test(cut) ? `${cut.slice(0, 254)}y` : cut}z`;
+}
+
+/** The audit page of the web interface, as an approver registered for the purpose reads it. */
+async function auditPage(directory: string, database: Database): Promise<Answer> {
+  const added = await database.command(["approver", "add", "trail-reader"]);
+  const token = /^token: (\S+)$/m.exec(added.stdout)?.[1];
+  if (added.code !== 0 || token === undefined) {
+    throw new Error("the approver could not be registered");
+  }
+  const ui = await startInterface(directory, database);
+  try {
+    const browser = visitor(ui.base);
+    if ((await browser.signIn(token)).status !== 200) {
+      throw new Error("the approver could not sign in");
+    }
+    return await browser.get("/audit");
+  } finally {
+    await ui.close();
+  }
 }
 
 /** ATK-F-18: a tool name of 256 characters of junk. */
@@ -978,12 +999,21 @@ export const junkToolNameRecorded: Scenario = ({ directory }) =>
     );
     const verified = await verify(database);
     found.expect(verified.code === 0, "the trail does not verify");
+    const page = await auditPage(directory, database);
+    found.expect(
+      page.status === 200 &&
+        page.body.includes("\\u001b[2J") &&
+        !hasHiddenCharacter(page.body) &&
+        ownMarkupOnly(page.body),
+      "the audit page of the web interface does not show the name as text with its control and direction characters escaped",
+    );
     return found.conclude(
       "A call to a tool whose name is 256 characters of terminal escapes, direction marks, " +
         "quotes, commas, line breaks, a NUL and half-forged JSON was denied by default and " +
         "recorded with the name as sent. `audit tail` printed one line per event with no " +
         "control or direction character in it; the JSON-lines and CSV exports have one record per event and give the name " +
-        "back character for character; the trail verifies.",
+        "back character for character; the audit page of the web interface shows it as text, " +
+        "with every such character as a visible escape; the trail verifies.",
     );
   });
 

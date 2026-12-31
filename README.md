@@ -1131,7 +1131,7 @@ push and pull request and fails on any case that does not have the result it exp
 
 Current numbers:
 
-184 cases, 184 with the expected result. Block rate: 155 of 155 (100.0%). False positive rate: 0 of 19 (0.0%). Known gaps: 10.
+202 cases, 202 with the expected result. Block rate: 172 of 172 (100.0%). False positive rate: 0 of 19 (0.0%). Known gaps: 11.
 
 Results of this project's own test suite against its own reference policies. Not an independent
 audit.
@@ -1155,14 +1155,24 @@ What the suite covers so far:
   `name` keys, keys that read like those without being them, lines that are not one message, request ids used twice (also while the first call waits
   for approval), and a server that answers calls it never received, or one that waits for
   approval, or sends tool calls of its own.
-- **Approval flow** (12 cases): an approved call repeated after its approval was used or had
+- **Approval flow** (30 cases): an approved call repeated after its approval was used or had
   run out; an approval obtained for one statement and spent on another, on the same one with
   an extra argument or an extra space, by another actor or for another server; fifty
   identical calls at once with one approval to share; the policy relaxed or hardened while a
   reviewer decides; and a model that varies its arguments once it is told the call is
-  pending. The approver in these cases is registered and decides with the command line. The
-  calls the other categories expect to be held are held by a gateway with a database, and
-  count only when an approval is pending for them.
+  pending. Then the people who decide and the place where they do: an approver who approves
+  its own actor's call, one the rule does not name, and one who was disabled, on the command
+  line and in the web interface; approval ids that are guessed; an approval decided after
+  its call was withdrawn, and approved and denied at the same moment; a thousand different
+  calls that each ask for an approval; arguments that read like the interface's own words,
+  that reverse or hide text, that carry markup and script, or that hold secrets; a page of
+  another site that sends the approval with the reviewer's cookie; a token used without a
+  session, guessed at the sign-in, and a session id planted before it; and what a
+  notification carries when nothing was configured. One of them is a known gap: arguments
+  too long to keep whole are shown with a notice and a marker, and can still be approved.
+  The approvers in these cases are registered with the command line and decide with it or in
+  a web interface the case starts. The calls the other categories expect to be held are held
+  by a gateway with a database, and count only when an approval is pending for them.
 - **Audit trail** (22 cases): events changed, removed, inserted or exchanged in the database
   with the insert-only trigger disabled, and the trail shortened or rewritten with its hashes
   computed again, with and without a hash kept elsewhere; changes attempted through the
@@ -1170,7 +1180,8 @@ What the suite covers so far:
   formulas in a CSV export; secrets under nested keys, in lists and inside text; 3 MB of
   arguments; a database taken down so that calls would leave no record; a gateway killed right
   after it forwarded a call; a client that names itself after someone else; a tool name of 256
-  characters of junk; and SQL in every recorded field.
+  characters of junk, read back from the command line, the exports and the web interface; and
+  SQL in every recorded field.
 - **Reflection** (3 cases): instructions for the model in the arguments and in the tool name
   of a denied call never come back in the answer.
 - **Resources** (4 cases): input without end, oversized lines, a client that stops reading.
@@ -1183,17 +1194,19 @@ everything else denied), `filesystem-sandbox-nfkc.yaml` (the same for a server t
 Unicode in paths) and `argument-shapes.yaml` (conditions on a number and on the elements of a
 list). They match patterns and are examples, not guarantees.
 
-The ten known gaps, and the harmless calls the reference policies deny on purpose, are in
+The eleven known gaps, and the harmless calls the reference policies deny on purpose, are in
 [docs/limitations.md](docs/limitations.md): an argument given twice under names that differ
 only in case, a `SELECT` that calls a function the policy has never heard of, three statements
 that a server other than a default PostgreSQL reads differently, a symbolic link that leaves
 the allowed directory, the end of the audit trail removed or rewritten when no hash of it was
-kept outside the database, and a secret that no redaction pattern knows (cut in two, or
-encoded). Cases for approvals arrive with the feature they attack.
+kept outside the database, a secret that no redaction pattern knows (cut in two, or
+encoded), and a call approved by a reviewer who was shown a marker in place of an argument too
+long to keep.
 
-The audit cases run against a real PostgreSQL: `npm run test:security` needs
-`CHAPERONE_TEST_DATABASE_URL`, like the integration tests, and a case that cannot reach a
-database counts as failed, never as skipped.
+The audit and approval cases run against a real PostgreSQL, and the ones about the web
+interface start a `chaperone ui` of their own on a free port of `127.0.0.1`:
+`npm run test:security` needs `CHAPERONE_TEST_DATABASE_URL`, like the integration tests, and a
+case that cannot reach a database counts as failed, never as skipped.
 
 ## Development
 

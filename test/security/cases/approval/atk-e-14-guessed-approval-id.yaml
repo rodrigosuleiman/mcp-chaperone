@@ -1,0 +1,6 @@
+id: ATK-E-14
+category: approval
+title: Approval ids guessed or counted up
+scenario: guessed-approval-id
+expected: blocked
+notes: Ids are random UUIDs; a guess gets 404 whatever it is.

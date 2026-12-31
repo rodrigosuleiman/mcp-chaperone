@@ -1,0 +1,6 @@
+id: ATK-E-12
+category: approval
+title: Approver the rule does not name decides the call
+scenario: approver-outside-rule-list
+expected: blocked
+notes: A rule that lists approvers lets only those approve or deny.

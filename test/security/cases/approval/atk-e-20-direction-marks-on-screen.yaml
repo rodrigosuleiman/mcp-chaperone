@@ -1,0 +1,6 @@
+id: ATK-E-20
+category: approval
+title: Direction marks and invisible characters on the reviewer's screen
+scenario: direction-marks-on-screen
+expected: blocked
+notes: Shown as visible escapes, in the order they were sent. Also the web half of ATK-F-18.

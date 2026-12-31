@@ -1,0 +1,6 @@
+id: ATK-E-24
+category: approval
+title: Tokens guessed at the sign-in
+scenario: token-guessed-at-sign-in
+expected: blocked
+notes: Five attempts a minute from one address; the rest are refused unread.
