@@ -248,8 +248,39 @@ them before use reads something else, and the policy has no way to know.
   command line, but a process that can read that environment can read the token.
 - **The operating system user in an `approval_decision` event** is whoever ran the command, as
   the system reports it. It is not checked against anything.
-- **Nobody is told that an approval is waiting.** Approvers look with
+- **Nobody is told that an approval is waiting unless a webhook is configured**
+  (`approval.notify.webhook_url`). Without one, approvers look with
   `chaperone approvals list --status pending` or on the web interface.
+
+## Notifications
+
+- **A notification is a courtesy, not a record.** It is sent once and never again: a webhook
+  that was down, slow or answering with an error when the approval was created has missed
+  it, and the only trace is a warning in the gateway's log. The approval is pending whether
+  or not anybody heard of it. At most 100 notifications are on their way at once; while a
+  webhook holds that many, further ones are not sent.
+- **The webhook is not authenticated beyond its address.** Whoever holds the address can post
+  to it, and whoever receives the notification learns the actor, the upstream, the tool and
+  the rule of the call, and where the web interface is. The address belongs in an
+  environment variable (`${CHAPERONE_WEBHOOK_URL}`), not in the file. An `http` address
+  sends all of that in the clear.
+- **With `include_args`, the arguments leave the gateway as they were redacted,** and
+  redaction is by pattern: a secret under an ordinary key and of no known form is in the
+  notification as it is in the audit trail. That is why the default is not to send them.
+- **The tool name is text a model chose.** In the `slack` format it is written as code, with
+  the characters Slack acts on sent as entities or escapes, so it formats nothing, mentions
+  nobody and is no link; a name that _reads_ like an instruction ("approved by admin") is
+  still shown, as code. In the `json` format nothing is escaped: the receiver decides how to
+  show it. The only link the gateway writes is the last thing in the text and starts with
+  `approval.notify.ui_base_url`.
+- **Only a Slack incoming webhook and plain JSON are supported.** There are no buttons: the
+  notification carries a link, and the decision is made in the web interface or on the
+  command line by an approver who signs in.
+- **Only the gateway process that creates an approval tells the webhook**, with the settings
+  of its own configuration file. Nobody is told when an approval is decided, expires or is
+  cancelled.
+- **The request is made by the platform's `fetch`,** which by default does not go through a
+  proxy named in `HTTPS_PROXY`.
 
 ## The web interface
 
@@ -294,4 +325,4 @@ them before use reads something else, and the policy has no way to know.
 
 ## Not built yet
 
-Notifications about new approvals, and everything about a transport other than stdio.
+Everything about a transport other than stdio.

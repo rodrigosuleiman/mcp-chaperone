@@ -17,8 +17,8 @@ actions, and a tamper-evident audit trail. Sits between any MCP client and serve
 > (`chaperone audit`). A call that requires approval is
 > [held while the gateway asks and waits](#calls-that-require-approval), and a
 > [registered approver](#approvers) [decides it from the command line](#deciding-an-approval)
-> (`chaperone approvals`) or on [a web page](#the-web-interface) (`chaperone ui`). The
-> notification that an approval was asked for is still to come.
+> (`chaperone approvals`) or on [a web page](#the-web-interface) (`chaperone ui`), and a
+> webhook [can be told](#telling-approvers) that an approval was asked for.
 > The gateway is being built in small, reviewed pull requests.
 
 ## What it will do
@@ -500,9 +500,65 @@ after it has been approved` is for. What is forwarded is the repeated call as it
   gateway cancels an approval it asked for when the last of its calls that wait for it is
   cancelled. It leaves alone an approval that another gateway process asked for.
 
-**Not built yet.** The notification that an approval was asked for. Until it exists,
-approvers look for pending approvals with `chaperone approvals list --status pending` or on
-the first page of [the web interface](#the-web-interface), which reloads itself.
+### Telling approvers
+
+Without anything else, approvers look for pending approvals with
+`chaperone approvals list --status pending` or on the first page of
+[the web interface](#the-web-interface), which reloads itself. With a webhook in the
+configuration, the gateway also tells it about every approval it creates:
+
+```yaml
+approval:
+  notify:
+    webhook_url: ${CHAPERONE_WEBHOOK_URL} # where to post; without it nobody is told
+    format: slack # the default; or json
+    ui_base_url: http://127.0.0.1:8787 # the default: where approvers open the web interface
+    include_args: false # the default: the arguments of the call are not sent
+    timeout_ms: 3000 # the default: how long the webhook has to answer
+```
+
+- **One `POST` per approval, when it is created.** A call that joins an approval that was
+  pending already, or that uses a grant, tells nobody again. The approval and its
+  `approval_requested` event are on record before the request is made.
+- **Nothing waits for the webhook.** The call is held, answered or forwarded exactly as it
+  would be without one. A webhook that is slow, answers with an error, refuses the
+  connection or is gone is a warning in the log (`approval notification not delivered`, with
+  the id of the approval and `timeout`, `status`, `network` or `busy` as the reason), and
+  the approval is pending all the same. There is no second try.
+- **`format: slack`** posts `{"text": "..."}`, for a Slack incoming webhook:
+
+  ```text
+  Approval needed: `<tool>` on `<upstream>` requested by `<actor>` (rule `<rule id>`). <ui_base_url>/approvals/<id>
+  ```
+
+  The name of the tool is chosen by the model, so every value is written as code, where
+  nothing formats the text: `&`, `<` and `>` are sent as entities (a name like `<!channel>`
+  mentions nobody and `<https://...|text>` is not a link), a backtick is sent as `\u0060`
+  and a backslash as `\\`, and line breaks, characters that cannot be seen or that change
+  the direction of text and every space but a single plain one are sent as `\uXXXX`
+  escapes. A value longer than 256 characters is cut, and the text says by how much.
+
+- **`format: json`** posts the fields for a program to read: `id`, `actor`, `upstream`,
+  `tool`, `rule_id`, `reason` (`null` when the rule gives none), `expires_at` (ISO 8601, UTC)
+  and `url`. They are the values as they are kept, with nothing escaped: whoever shows them
+  to people has to treat the tool name as text a model wrote.
+- **The arguments are not sent** unless `include_args` is `true`, and then only as they were
+  redacted to be kept, never as the client sent them: `args` and `args_truncated` in the
+  `json` format, a code block after the line of text in the `slack` format (at most 3,000
+  characters of it, with a line that says how much was left out).
+- **The link** is `ui_base_url`, without the slashes it ends in, then `/approvals/` and the
+  id of the approval: the page of that approval in the web interface. The same setting is
+  the name [the web interface answers to](#the-web-interface).
+- **The addresses are checked when the configuration is loaded.** `webhook_url` must be an
+  `http` or `https` address, and `ui_base_url` one without a query or a fragment; anything
+  else is a configuration error (exit code 78). The address of the webhook usually holds a
+  credential: it is never logged, and neither is what the webhook or the network answered.
+- **A redirection is not followed**, so the notification goes to the configured address or
+  nowhere, and the answer of the webhook is not read beyond its status (`200` to `299` is
+  delivered). At most 100 notifications are on their way at once; one more is not sent.
+- **When the gateway stops**, notifications still on their way get up to three seconds, or
+  their own time limit if that is shorter.
+- With `store.driver: memory` no approval is ever created, and nobody is told anything.
 
 ## Deciding an approval
 

@@ -399,6 +399,22 @@ postgres` it exits with 78, saying to run `chaperone db migrate`, on a schema th
   `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and
   `Cache-Control: no-store`. An address may try to sign in five times a minute; the sixth
   attempt is answered `429` with `Retry-After`.
+- Notification of approvers. With `approval.notify.webhook_url` set, the gateway posts to
+  that webhook once for every approval it creates, after the approval and its
+  `approval_requested` event are on record and without the call waiting for it: a webhook
+  that is slow, fails or is gone is a warning in the log and changes nothing else. The
+  `slack` format sends one line of text with the tool, the upstream, the actor, the rule and
+  the link to the approval's page (`approval.notify.ui_base_url` plus `/approvals/<id>`),
+  each value written as code with everything Slack acts on escaped; the `json` format sends
+  the fields. The arguments are sent only with `approval.notify.include_args`, and then as
+  they were redacted. A notification is never retried, a redirection is never followed, and
+  the address of the webhook is never logged.
+
+### Changed
+
+- `approval.notify.webhook_url` and `approval.notify.ui_base_url` are checked when the
+  configuration is loaded: both must be `http` or `https` addresses, the second without a
+  query or a fragment. Before, any text that was not empty was accepted.
 
 ### Fixed
 

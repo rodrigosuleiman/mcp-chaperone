@@ -142,6 +142,14 @@ export interface ApprovalGateOptions {
   readonly now?: () => Date;
   /** Ids for approvals: UUIDs in lower case. Default: random ones. */
   readonly newId?: () => string;
+  /**
+   * Told about each approval this gate created, once `onRequested` has said
+   * yes to it and before anything waits for it: the place to let approvers
+   * know. Not told about a grant that is used or an approval that was
+   * pending already. It must return at once; nothing waits for what it
+   * starts, and what it throws is ignored.
+   */
+  readonly onCreated?: (approval: Approval) => void;
 }
 
 function requirePositiveInteger(value: number, name: string): void {
@@ -182,7 +190,8 @@ const ASK_AGAIN = Symbol("ask again");
  * 4. Otherwise the approval is created as `pending`, with the fingerprint of
  *    the call and its arguments as they were redacted. The arguments
  *    themselves are never kept. `onRequested` is told; when it says no, the
- *    approval is cancelled.
+ *    approval is cancelled. When it says yes, `onCreated` is told, and the
+ *    gate goes on without waiting for it.
  * 5. The gate waits for a decision until `waitSeconds` have passed since the
  *    call asked, and never past the time the approval expires. With a wait
  *    of zero it does not wait.
@@ -343,6 +352,11 @@ export function createApprovalGate(options: ApprovalGateOptions): ApprovalGate {
           // Nothing says it was asked for: it goes, whoever else found it meanwhile.
           await cancel(approvalId);
           return frozen({ outcome: "unavailable", approvalId });
+        }
+        try {
+          options.onCreated?.(approval);
+        } catch {
+          // Telling approvers is a courtesy: the approval is there whether or not they hear of it.
         }
       }
       if (withdrawn(signal)) {

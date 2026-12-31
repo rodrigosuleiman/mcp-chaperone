@@ -10,6 +10,8 @@ import { createEnforcer, createToolsListFilter } from "../enforcement/index.js";
 import type { ToolCallEnforcer, ToolsListFilter } from "../enforcement/index.js";
 import { createLogger } from "../logging/index.js";
 import type { Logger } from "../logging/index.js";
+import { createNotifier } from "../notify/index.js";
+import type { NotificationOutcome, Notifier, WebhookFetch } from "../notify/index.js";
 import { createPolicyHolder, reloadPolicy, watchPolicyFile } from "../policy/index.js";
 import type { PolicyReload, PolicyWatch, PolicyWatchOptions } from "../policy/index.js";
 import { startProxy } from "../proxy/index.js";
@@ -52,7 +54,16 @@ export interface RunDeps extends CliDeps {
   readonly newAuditId?: () => string;
   /** Replaces the lookup of the operating system user the gateway runs as. For tests. */
   readonly osUser?: () => string;
+  /** Replaces the `fetch` that posts approval notifications. For tests. */
+  readonly fetch?: WebhookFetch;
 }
+
+/**
+ * Longest time the gateway waits, when it stops, for notifications that are
+ * still on their way, in milliseconds. A shorter `approval.notify.timeout_ms`
+ * ends them sooner.
+ */
+export const NOTIFY_SHUTDOWN_GRACE_MS = 3000;
 
 function ignore(): void {
   // In `run`, a closed stdout or stderr is handled by the proxy, not by ending the process.
@@ -335,6 +346,44 @@ async function openCheckedStore(
   return store;
 }
 
+function logNotification(log: Logger, outcome: NotificationOutcome): void {
+  if (outcome.outcome === "sent") {
+    log.debug(
+      { approval: outcome.approvalId, status: outcome.status },
+      "approval notification sent",
+    );
+    return;
+  }
+  // Never the address of the webhook, which is a credential, nor what it answered.
+  log.warn(
+    { approval: outcome.approvalId, reason: outcome.reason, status: outcome.status },
+    "approval notification not delivered: the approval is pending all the same",
+  );
+}
+
+/**
+ * Builds what tells a webhook about each approval this gateway creates, or
+ * nothing when no webhook is configured. With the `memory` store no approval
+ * is ever created, so it is never told anything.
+ */
+function notifierFor(config: GatewayConfig, deps: RunDeps, log: Logger): Notifier | undefined {
+  const settings = config.approval.notify;
+  if (settings?.webhookUrl === undefined) {
+    return undefined;
+  }
+  return createNotifier({
+    webhookUrl: settings.webhookUrl,
+    format: settings.format,
+    uiBaseUrl: settings.uiBaseUrl,
+    includeArgs: settings.includeArgs,
+    timeoutMs: settings.timeoutMs,
+    onOutcome: (outcome) => {
+      logNotification(log, outcome);
+    },
+    ...(deps.fetch === undefined ? {} : { fetch: deps.fetch }),
+  });
+}
+
 /**
  * Builds what asks a human about the calls that require approval. The
  * `memory` store keeps no approvals: with it there is nobody to ask, and the
@@ -346,6 +395,7 @@ function approvalsFor(
   store: Store,
   redactor: Redactor,
   instance: string,
+  notifier: Notifier | undefined,
 ): ApprovalGate | undefined {
   if (config.store.driver === "memory") {
     return undefined;
@@ -361,6 +411,13 @@ function approvalsFor(
     maxPending: config.approval.maxPending,
     ...(now === undefined ? {} : { now: () => new Date(now()) }),
     ...(deps.newAuditId === undefined ? {} : { newId: deps.newAuditId }),
+    ...(notifier === undefined
+      ? {}
+      : {
+          onCreated: (approval) => {
+            notifier.notify(approval);
+          },
+        }),
   });
 }
 
@@ -413,6 +470,13 @@ function proxyOptions(
  *   by then denies it. Otherwise the client is told what became of it. With
  *   `store.driver: memory` there is nowhere to keep an approval, and such a
  *   call is denied.
+ * - With `approval.notify.webhook_url` set, every approval the gateway
+ *   creates is announced to that webhook, once, without the call waiting
+ *   for it: a webhook that is slow, refuses or is gone delays nothing and
+ *   is logged as a warning. The arguments of the call are not in the
+ *   notification unless `approval.notify.include_args` is set, and then
+ *   only as they were redacted. When the gateway stops, notifications still
+ *   on their way get up to three seconds.
  * - Unless the policy says otherwise, the tools it denies outright are left
  *   out of what the upstream answers to `tools/list`.
  * - Unless `policy.watch` is off, the policy file is read again when it
@@ -486,7 +550,8 @@ export async function runCommand(selection: ConfigSelection, deps: RunDeps): Pro
     return store;
   }
   const redactor = redactorFor(config);
-  const approvals = approvalsFor(config, deps, store, redactor, instance);
+  const notifier = notifierFor(config, deps, loggerFor("notify"));
+  const approvals = approvalsFor(config, deps, store, redactor, instance, notifier);
   const audit = auditorFor(
     config,
     deps,
@@ -617,6 +682,8 @@ export async function runCommand(selection: ConfigSelection, deps: RunDeps): Pro
       cleanup();
     }
     await audit.gatewayStopped({ reason: ending.reason, exit_code: ending.exitCode });
+    // A call that was told its approval is pending may be the last thing before the client leaves.
+    await notifier?.close(NOTIFY_SHUTDOWN_GRACE_MS);
     await store.close();
   }
 }

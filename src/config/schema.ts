@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+import { isWebAddress } from "../notify/message.js";
+
 /** Longest delay Node.js timers accept, in milliseconds. */
 const MAX_TIMER_MS = 2_147_483_647;
 /**
@@ -85,10 +87,27 @@ const store = z
     }
   });
 
+/** An absolute `http` or `https` address. With `plain`, one a path can be added to. */
+function webAddress(plain: boolean): z.ZodType<string> {
+  return z.string().check((context) => {
+    const { value } = context;
+    if (value !== "" && isWebAddress(value, plain)) {
+      return;
+    }
+    let message = "must not be empty";
+    if (value !== "") {
+      message = plain
+        ? "must be an http or https address without a query or a fragment"
+        : "must be an http or https address";
+    }
+    context.issues.push({ code: "custom", message, input: value });
+  });
+}
+
 const notify = z.strictObject({
-  webhook_url: z.string().min(1, { error: "must not be empty" }).optional(),
+  webhook_url: webAddress(false).optional(),
   format: oneOf(["slack", "json"]).default("slack"),
-  ui_base_url: z.string().min(1, { error: "must not be empty" }).default("http://127.0.0.1:8787"),
+  ui_base_url: webAddress(true).default("http://127.0.0.1:8787"),
   include_args: z.boolean().default(false),
   timeout_ms: positiveInteger(MAX_TIMER_MS).default(3000),
 });

@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 import { afterAll, describe, expect, it, vi } from "vitest";
 
+import type { ApprovalAnswer, ApprovalGate } from "../../../src/approval/index.js";
 import { NO_CONFIG_TEXT } from "../../../src/cli/deps.js";
 import type { RunDeps } from "../../../src/cli/run.js";
 import { runCommand } from "../../../src/cli/run.js";
@@ -424,6 +425,305 @@ describe("run: approvals", () => {
     });
     proxy.end();
     await running;
+  });
+});
+
+describe("run: approval notifications", () => {
+  const POSTGRES = CONFIG_TEXT.replace(
+    "driver: memory",
+    "driver: postgres\n  url: postgres://localhost/x",
+  );
+  const WEBHOOK = "https://hooks.example.test/services/T000/B000/not-a-real-credential";
+  const ASK = {
+    tool: "write_file",
+    arguments: { path: "/tmp/x", token: "s3cr3t" },
+    ruleId: "reviewed",
+    policyHash: "a".repeat(64),
+    reason: undefined,
+    waitSeconds: 0,
+    approvers: undefined,
+  };
+  const nobody = { signal: new AbortController().signal, onRequested: () => Promise.resolve(true) };
+
+  type Fetch = NonNullable<RunDeps["fetch"]>;
+  interface Posted {
+    readonly url: string;
+    readonly body: unknown;
+    readonly text: string;
+    readonly init: Parameters<Fetch>[1];
+  }
+
+  interface Gateway {
+    readonly store: Store;
+    readonly posted: Posted[];
+    readonly process: ReturnType<typeof fakeProcess>;
+    readonly gate: ApprovalGate | undefined;
+    ask(args?: Record<string, unknown>): Promise<ApprovalAnswer>;
+    end(): Promise<number>;
+    /** The log records about notifications. */
+    notices(): Record<string, unknown>[];
+  }
+
+  /** A gateway with the memory store standing in for the database, and a webhook that records. */
+  async function gateway(
+    approval: string,
+    answer: (posted: Posted) => ReturnType<Fetch> = () => Promise.resolve({ status: 200 }),
+    config = POSTGRES,
+  ): Promise<Gateway> {
+    const store = createMemoryStore();
+    const proxy = fakeProxy();
+    const posted: Posted[] = [];
+    const process = fakeProcess({
+      startProxy: proxy.start,
+      openStore: () => store,
+      fetch: (url, init) => {
+        const request = { url, init, text: init.body, body: JSON.parse(init.body) as unknown };
+        posted.push(request);
+        return answer(request);
+      },
+    });
+    const running = runCommand(
+      { config: files.config(`${config}approval:\n${approval}`, POLICY), ...NO_COMMAND },
+      process.deps,
+    );
+    await settle();
+    const gate = proxy.started[0]?.approvals;
+    return {
+      store,
+      posted,
+      process,
+      gate,
+      ask: async (args: Record<string, unknown> = ASK.arguments) => {
+        if (gate === undefined) {
+          throw new Error("the proxy was given nobody to ask");
+        }
+        return gate.ask({ ...ASK, arguments: args }, nobody);
+      },
+      end: async () => {
+        proxy.end();
+        return running;
+      },
+      notices: () => process.logs().filter((record) => record["component"] === "notify"),
+    };
+  }
+
+  it("AW-29 posts to the configured webhook when an approval is created, in the slack format by default", async () => {
+    const g = await gateway(`  notify:\n    webhook_url: ${WEBHOOK}\n`);
+    const answer = await g.ask();
+    expect(answer.outcome).toBe("pending");
+    expect(g.posted).toHaveLength(1);
+    expect(g.posted[0]?.url).toBe(WEBHOOK);
+    expect(g.posted[0]?.body).toEqual({
+      text:
+        "Approval needed: `write_file` on `demo` requested by `alice` (rule `reviewed`). " +
+        `http://127.0.0.1:8787/approvals/${String(answer.approvalId)}`,
+    });
+    expect(await g.end()).toBe(0);
+    // Delivered: nothing to warn about, and the address of the webhook is in no record.
+    expect(g.notices()).toEqual([]);
+    expect(g.process.stderr()).not.toContain("hooks.example.test");
+  });
+
+  it("uses the format, the address of the interface and the time limit of the configuration", async () => {
+    const g = await gateway(
+      `  ttl_seconds: 120\n  notify:\n    webhook_url: ${WEBHOOK}\n    format: json\n` +
+        "    ui_base_url: https://ops.example.test/chaperone/\n    timeout_ms: 1\n",
+      // Never answers: only the time limit ends it.
+      (posted) =>
+        new Promise((_resolve, reject) => {
+          posted.init.signal.addEventListener("abort", () => {
+            reject(new Error("aborted"));
+          });
+        }),
+    );
+    const answer = await g.ask();
+    expect(g.posted[0]?.body).toEqual({
+      id: answer.approvalId,
+      actor: "alice",
+      upstream: "demo",
+      tool: "write_file",
+      rule_id: "reviewed",
+      reason: null,
+      expires_at: new Date(new Date(NOW).getTime() + 120_000).toISOString(),
+      url: `https://ops.example.test/chaperone/approvals/${String(answer.approvalId)}`,
+    });
+    await vi.waitFor(() => {
+      expect(g.notices()).toMatchObject([
+        {
+          level: "warn",
+          approval: answer.approvalId,
+          reason: "timeout",
+          msg: "approval notification not delivered: the approval is pending all the same",
+        },
+      ]);
+    });
+    await g.end();
+  });
+
+  it("NT-03 NT-04 sends the arguments only when the configuration says so, and then redacted", async () => {
+    const without = await gateway(`  notify:\n    webhook_url: ${WEBHOOK}\n    format: json\n`);
+    await without.ask();
+    expect(without.posted[0]?.body).not.toHaveProperty("args");
+    expect(without.posted[0]?.text).not.toContain("/tmp/x");
+    await without.end();
+
+    const included = await gateway(
+      `  notify:\n    webhook_url: ${WEBHOOK}\n    format: json\n    include_args: true\n`,
+    );
+    await included.ask();
+    expect(included.posted[0]?.body).toMatchObject({
+      args: { path: "/tmp/x", token: "[REDACTED]" },
+      args_truncated: false,
+    });
+    expect(included.posted[0]?.text).not.toContain("s3cr3t");
+    await included.end();
+  });
+
+  it("AW-31 posts once for identical calls, and again for another call", async () => {
+    const g = await gateway(`  notify:\n    webhook_url: ${WEBHOOK}\n`);
+    const first = await g.ask();
+    expect(await g.ask()).toEqual(first);
+    expect(g.posted).toHaveLength(1);
+    await g.ask({ path: "/tmp/y" });
+    expect(g.posted).toHaveLength(2);
+    await g.end();
+  });
+
+  it.each([
+    ["answers 500", () => Promise.resolve({ status: 500 }), { reason: "status", status: 500 }],
+    [
+      "refuses the connection",
+      () => Promise.reject(new TypeError(`fetch failed: ${WEBHOOK}`)),
+      { reason: "network" },
+    ],
+    [
+      "throws",
+      () => {
+        throw new Error(`no route to ${WEBHOOK}`);
+      },
+      { reason: "network" },
+    ],
+  ] as const)(
+    "AW-30 a webhook that %s is a warning: the call is answered as pending and the gateway runs on",
+    async (_name, answer, logged) => {
+      const g = await gateway(`  notify:\n    webhook_url: ${WEBHOOK}\n`, answer);
+      const asked = await g.ask();
+      expect(asked.outcome).toBe("pending");
+      expect(await g.store.getApproval(asked.approvalId ?? "")).toMatchObject({
+        status: "pending",
+      });
+      await vi.waitFor(() => {
+        expect(g.notices()).toMatchObject([
+          { level: "warn", approval: asked.approvalId, ...logged },
+        ]);
+      });
+      expect(g.posted).toHaveLength(1);
+      expect(await g.end()).toBe(0);
+      expect(g.process.exits).toEqual([]);
+      expect(g.process.stderr()).not.toContain("hooks.example.test");
+    },
+  );
+
+  it("AW-30 a webhook that never answers holds back neither the call nor the next one", async () => {
+    const g = await gateway(
+      `  notify:\n    webhook_url: ${WEBHOOK}\n    timeout_ms: 5\n`,
+      (posted) =>
+        new Promise((_resolve, reject) => {
+          posted.init.signal.addEventListener("abort", () => {
+            reject(new Error("aborted"));
+          });
+        }),
+    );
+    // Both are answered while neither notification has been.
+    expect((await g.ask()).outcome).toBe("pending");
+    expect((await g.ask({ path: "/tmp/y" })).outcome).toBe("pending");
+    expect(g.posted).toHaveLength(2);
+    // Stopping waits for them no longer than their own time limit.
+    expect(await g.end()).toBe(0);
+    expect(g.notices().map((record) => record["reason"])).toEqual(["timeout", "timeout"]);
+  });
+
+  it("logs a delivered notification at the debug level only", async () => {
+    const g = await gateway(
+      `  notify:\n    webhook_url: ${WEBHOOK}\n`,
+      () => Promise.resolve({ status: 204 }),
+      `${POSTGRES}logging:\n  level: debug\n`,
+    );
+    const asked = await g.ask();
+    await g.end();
+    expect(g.notices()).toMatchObject([
+      {
+        level: "debug",
+        approval: asked.approvalId,
+        status: 204,
+        msg: "approval notification sent",
+      },
+    ]);
+  });
+
+  it("sends nothing after the gateway has stopped", async () => {
+    const g = await gateway(`  notify:\n    webhook_url: ${WEBHOOK}\n`);
+    await g.end();
+    // The store is closed by then; whatever the gate answers, nobody is told.
+    await g.ask();
+    expect(g.posted).toEqual([]);
+  });
+
+  it.each([
+    ["no notification section", "  wait_seconds: 5\n"],
+    ["a section without a webhook", "  notify:\n    format: json\n"],
+  ])("posts nothing with %s", async (_name, approval) => {
+    const g = await gateway(approval, () => {
+      throw new Error("nothing should be posted");
+    });
+    expect((await g.ask()).outcome).toBe("pending");
+    await g.end();
+    expect(g.posted).toEqual([]);
+    expect(g.notices()).toEqual([]);
+  });
+
+  it("posts nothing with the memory store, which keeps no approvals", async () => {
+    const g = await gateway(
+      `  notify:\n    webhook_url: ${WEBHOOK}\n`,
+      () => {
+        throw new Error("nothing should be posted");
+      },
+      CONFIG_TEXT,
+    );
+    expect(g.gate).toBeUndefined();
+    await g.end();
+    expect(g.posted).toEqual([]);
+  });
+
+  it("uses the fetch of the platform unless it is given another", async () => {
+    const real = globalThis.fetch;
+    const urls: string[] = [];
+    globalThis.fetch = ((url: string) => {
+      urls.push(url);
+      return Promise.resolve(new Response(null, { status: 204 }));
+    }) as typeof fetch;
+    try {
+      const store = createMemoryStore();
+      const proxy = fakeProxy();
+      const process = fakeProcess({ startProxy: proxy.start, openStore: () => store });
+      const running = runCommand(
+        {
+          config: files.config(
+            `${POSTGRES}approval:\n  notify:\n    webhook_url: ${WEBHOOK}\n`,
+            POLICY,
+          ),
+          ...NO_COMMAND,
+        },
+        process.deps,
+      );
+      await settle();
+      await proxy.started[0]?.approvals?.ask(ASK, nobody);
+      proxy.end();
+      await running;
+      expect(urls).toEqual([WEBHOOK]);
+    } finally {
+      globalThis.fetch = real;
+    }
   });
 });
 

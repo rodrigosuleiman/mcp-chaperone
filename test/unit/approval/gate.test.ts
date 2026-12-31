@@ -1073,3 +1073,146 @@ describe("createApprovalGate, failing closed", () => {
     expect(await s.ask()).toEqual({ outcome: "unavailable", approvalId: undefined });
   });
 });
+
+describe("createApprovalGate, telling approvers", () => {
+  function told(options: Partial<ApprovalGateOptions> = {}): { s: Setup; created: Approval[] } {
+    const created: Approval[] = [];
+    const s = setup({
+      onCreated: (approval) => {
+        created.push(approval);
+      },
+      ...options,
+    });
+    return { s, created };
+  }
+
+  it("AW-29 tells about an approval it created, once, after the request was put on record", async () => {
+    const order: string[] = [];
+    const created: Approval[] = [];
+    const s = setup({
+      onCreated: (approval) => {
+        order.push("created");
+        created.push(approval);
+      },
+    });
+    const answer = await s.ask(
+      { waitSeconds: 0 },
+      {
+        onRequested: async () => {
+          order.push("requested");
+          await Promise.resolve();
+          order.push("recorded");
+          return true;
+        },
+      },
+    );
+    expect(answer.outcome).toBe("pending");
+    expect(order).toEqual(["requested", "recorded", "created"]);
+    expect(created).toHaveLength(1);
+    expect(created[0]).toBe(s.requested[0]);
+    // What it is told about is the approval as it is kept: the arguments are the redacted ones.
+    expect(created[0]).toMatchObject({
+      id: answer.approvalId,
+      status: "pending",
+      tool: "write_file",
+      argsRedacted: { path: "/tmp/report.txt", password: "[REDACTED]" },
+    });
+  });
+
+  it("AW-29 tells before anything waits for the decision", async () => {
+    const { s, created } = told();
+    const asking = s.ask();
+    const approval = await s.created();
+    await until(() => s.waits.length === 1, "the wait to start");
+    expect(created).toEqual([approval]);
+    await s.approve(approval.id);
+    expect((await asking).outcome).toBe("granted");
+    expect(created).toHaveLength(1);
+  });
+
+  it("AW-30 goes on whatever telling does: one that throws changes nothing", async () => {
+    const s = setup({
+      onCreated: () => {
+        throw new Error("the webhook is gone");
+      },
+    });
+    const asking = s.ask();
+    const approval = await s.created();
+    await until(() => s.waits.length === 1, "the wait to start");
+    await s.approve(approval.id);
+    expect(await asking).toEqual({ outcome: "granted", approvalId: approval.id });
+  });
+
+  it("AW-30 does not wait for what telling starts", async () => {
+    let started = 0;
+    const s = setup({
+      onCreated: () => {
+        started += 1;
+        // Never settles: a gate that waited for it would never answer.
+        return new Promise(() => undefined) as unknown as undefined;
+      },
+    });
+    expect((await s.ask({ waitSeconds: 0 })).outcome).toBe("pending");
+    expect(started).toBe(1);
+  });
+
+  it("AW-31 does not tell about an approval that was pending already", async () => {
+    const { s, created } = told();
+    const first = await s.ask({ waitSeconds: 0 });
+    const second = await s.ask({ waitSeconds: 0 });
+    expect(second).toEqual(first);
+    expect(created.map((approval) => approval.id)).toEqual([first.approvalId]);
+  });
+
+  it("AW-31 two identical calls at once are told about once", async () => {
+    const { s, created } = told();
+    const answers = await Promise.all([s.ask({ waitSeconds: 0 }), s.ask({ waitSeconds: 0 })]);
+    expect(answers[0]).toEqual(answers[1]);
+    expect(created).toHaveLength(1);
+  });
+
+  it("AW-31 does not tell about a grant that is used", async () => {
+    const { s, created } = told();
+    const first = await s.ask({ waitSeconds: 0 });
+    await s.approve(first.approvalId ?? "");
+    expect(await s.ask({ waitSeconds: 0 })).toEqual({
+      outcome: "granted",
+      approvalId: first.approvalId,
+    });
+    expect(created).toHaveLength(1);
+  });
+
+  it("tells again about the approval a call has to ask for a second time", async () => {
+    const { s, created } = told();
+    const first = await s.ask({ waitSeconds: 0 });
+    await s.approve(first.approvalId ?? "");
+    expect((await s.ask({ waitSeconds: 0 })).outcome).toBe("granted");
+    const third = await s.ask({ waitSeconds: 0 });
+    expect(third.outcome).toBe("pending");
+    expect(created.map((approval) => approval.id)).toEqual([first.approvalId, third.approvalId]);
+  });
+
+  it.each([
+    ["says no", () => Promise.resolve(false)],
+    ["rejects", () => Promise.reject(new Error("the trail is gone"))],
+  ])(
+    "does not tell about an approval whose request could not be put on record (%s)",
+    async (_name, onRequested) => {
+      const { s, created } = told();
+      expect((await s.ask({}, { onRequested })).outcome).toBe("unavailable");
+      expect(created).toEqual([]);
+    },
+  );
+
+  it("does not tell when the actor is at its limit or the call is already withdrawn", async () => {
+    const { s, created } = told({ maxPending: 1 });
+    await s.ask({ waitSeconds: 0 });
+    expect((await s.ask({ arguments: { other: true }, waitSeconds: 0 })).outcome).toBe("limit");
+    const controller = new AbortController();
+    controller.abort();
+    expect(
+      (await s.ask({ arguments: { third: true } }, { signal: controller.signal })).outcome,
+    ).toBe("cancelled");
+    expect(created).toHaveLength(1);
+  });
+});
