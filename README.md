@@ -17,7 +17,8 @@ actions, and a tamper-evident audit trail. Sits between any MCP client and serve
 > (`chaperone audit`). A call that requires approval is
 > [held while the gateway asks and waits](#calls-that-require-approval), and a
 > [registered approver](#approvers) [decides it from the command line](#deciding-an-approval)
-> (`chaperone approvals`). The web page for approvers and the notifications are not built yet.
+> (`chaperone approvals`) or on [a web page](#the-web-interface) (`chaperone ui`), and a
+> webhook [can be told](#telling-approvers) that an approval was asked for.
 > The gateway is being built in small, reviewed pull requests.
 
 ## What it will do
@@ -47,6 +48,10 @@ Design principles:
   **model**.
 - Not a replacement for least privilege in the target system (for example, a read-only database
   role). It is defense in depth.
+
+Who the gateway defends against, what stands in the way of each of them and where each defense
+stops is in the [threat model](docs/threat-model.md); what is known not to hold is in the
+[known limitations](docs/limitations.md).
 
 ## Running the proxy
 
@@ -499,9 +504,65 @@ after it has been approved` is for. What is forwarded is the repeated call as it
   gateway cancels an approval it asked for when the last of its calls that wait for it is
   cancelled. It leaves alone an approval that another gateway process asked for.
 
-**Not built yet.** The web page an approver can decide on, and the notification that an
-approval was asked for. Until they exist, approvers look for pending approvals with
-`chaperone approvals list --status pending`.
+### Telling approvers
+
+Without anything else, approvers look for pending approvals with
+`chaperone approvals list --status pending` or on the first page of
+[the web interface](#the-web-interface), which reloads itself. With a webhook in the
+configuration, the gateway also tells it about every approval it creates:
+
+```yaml
+approval:
+  notify:
+    webhook_url: ${CHAPERONE_WEBHOOK_URL} # where to post; without it nobody is told
+    format: slack # the default; or json
+    ui_base_url: http://127.0.0.1:8787 # the default: where approvers open the web interface
+    include_args: false # the default: the arguments of the call are not sent
+    timeout_ms: 3000 # the default: how long the webhook has to answer
+```
+
+- **One `POST` per approval, when it is created.** A call that joins an approval that was
+  pending already, or that uses a grant, tells nobody again. The approval and its
+  `approval_requested` event are on record before the request is made.
+- **Nothing waits for the webhook.** The call is held, answered or forwarded exactly as it
+  would be without one. A webhook that is slow, answers with an error, refuses the
+  connection or is gone is a warning in the log (`approval notification not delivered`, with
+  the id of the approval and `timeout`, `status`, `network` or `busy` as the reason), and
+  the approval is pending all the same. There is no second try.
+- **`format: slack`** posts `{"text": "..."}`, for a Slack incoming webhook:
+
+  ```text
+  Approval needed: `<tool>` on `<upstream>` requested by `<actor>` (rule `<rule id>`). <ui_base_url>/approvals/<id>
+  ```
+
+  The name of the tool is chosen by the model, so every value is written as code, where
+  nothing formats the text: `&`, `<` and `>` are sent as entities (a name like `<!channel>`
+  mentions nobody and `<https://...|text>` is not a link), a backtick is sent as `\u0060`
+  and a backslash as `\\`, and line breaks, characters that cannot be seen or that change
+  the direction of text and every space but a single plain one are sent as `\uXXXX`
+  escapes. A value longer than 256 characters is cut, and the text says by how much.
+
+- **`format: json`** posts the fields for a program to read: `id`, `actor`, `upstream`,
+  `tool`, `rule_id`, `reason` (`null` when the rule gives none), `expires_at` (ISO 8601, UTC)
+  and `url`. They are the values as they are kept, with nothing escaped: whoever shows them
+  to people has to treat the tool name as text a model wrote.
+- **The arguments are not sent** unless `include_args` is `true`, and then only as they were
+  redacted to be kept, never as the client sent them: `args` and `args_truncated` in the
+  `json` format, a code block after the line of text in the `slack` format (at most 3,000
+  characters of it, with a line that says how much was left out).
+- **The link** is `ui_base_url`, without the slashes it ends in, then `/approvals/` and the
+  id of the approval: the page of that approval in the web interface. The same setting is
+  the name [the web interface answers to](#the-web-interface).
+- **The addresses are checked when the configuration is loaded.** `webhook_url` must be an
+  `http` or `https` address, and `ui_base_url` one without a query or a fragment; anything
+  else is a configuration error (exit code 78). The address of the webhook usually holds a
+  credential: it is never logged, and neither is what the webhook or the network answered.
+- **A redirection is not followed**, so the notification goes to the configured address or
+  nowhere, and the answer of the webhook is not read beyond its status (`200` to `299` is
+  delivered). At most 100 notifications are on their way at once; one more is not sent.
+- **When the gateway stops**, notifications still on their way get up to three seconds, or
+  their own time limit if that is shorter.
+- With `store.driver: memory` no approval is ever created, and nobody is told anything.
 
 ## Deciding an approval
 
@@ -593,6 +654,113 @@ into. They run anywhere that database can be reached from; they do not talk to a
 - Like the `audit` commands, these exit with 78 on a schema that is not the one this version
   works with and with the memory store, with 1 when the database cannot be used, and never
   print the connection URL. `list` and `show` change nothing.
+
+## The web interface
+
+```sh
+chaperone ui                                # http://127.0.0.1:8787/
+chaperone ui --port 9000
+```
+
+`chaperone ui` serves the pages approvers decide on, until it is stopped (`SIGTERM`, `SIGINT`
+or `SIGHUP`; exit code 0). It is a process of its own, started by whoever administers the
+gateway, and the only command that listens on a port. It reads the same configuration file as
+`chaperone run` and uses the same database; a gateway that holds a call learns of a decision
+through the database, exactly as it does when the decision is made with `chaperone approvals`.
+
+An approver signs in with the token `chaperone approver add` printed and gets:
+
+| Page             | Shows                                                                                                   |
+| ---------------- | ------------------------------------------------------------------------------------------------------- |
+| `/`              | The calls that wait for a decision, oldest first. Reloads itself every 5 seconds.                       |
+| `/approvals/:id` | One approval: actor, upstream, tool, rule, reason, time left and the arguments, with buttons to decide. |
+| `/history`       | The last 200 decisions.                                                                                 |
+| `/audit`         | The most recent events of the audit trail, filtered by tool, actor and decision. Read only.             |
+
+The pages are rendered on the server and are built on a JSON API, which a program with a
+session can use as well:
+
+| Request                                            | Does                                                               |
+| -------------------------------------------------- | ------------------------------------------------------------------ |
+| `GET /healthz`                                     | `200` while the database answers, `503` when it does not. Open.    |
+| `POST /api/login` with `{"token": "..."}`          | Begins a session, sets its cookie and answers with its `csrf`.     |
+| `POST /api/logout`                                 | Ends the session.                                                  |
+| `GET /api/approvals?status=`                       | The most recently created approvals, with the status each has now. |
+| `GET /api/approvals/:id`                           | One approval.                                                      |
+| `POST /api/approvals/:id/approve` with `{"note"?}` | Approves it.                                                       |
+| `POST /api/approvals/:id/deny` with `{"note"?}`    | Denies it.                                                         |
+| `GET /api/audit?tool=&actor=&decision=&limit=`     | The most recent audit events that match, newest first.             |
+
+Every `POST` carries an `X-Chaperone-CSRF` header: the word `sign-in` on `POST /api/login`,
+and the `csrf` value that request answered with on every `POST` of the session after it.
+
+Errors are `401` without a session, `403` for an approver the rule does not name, for an
+approver approving a call made in its own name, for a `POST` without the right
+`X-Chaperone-CSRF` header and for a `POST` made by a page of another site, `404` for an id
+nobody has, `409` for an approval that is no longer pending (the answer carries its status),
+`413` for a body above 16 KB, `421` for a `Host` header the server does not answer to, `422`
+for a request that is not one the address takes and `429` for too many attempts to sign in.
+Every such answer is fixed text: none repeats the address, a header or the body of the
+request, and none carries a stack.
+
+What holds today:
+
+- **It listens on `127.0.0.1` unless told otherwise.** Connections are not encrypted, so on
+  any address that is not this machine's own (`--host 0.0.0.0`, for instance) it refuses to
+  start without `--i-understand-no-tls`, and prints a warning with it. Put something that
+  terminates TLS in front of it before you do that.
+- **A decision made here is the decision `chaperone approvals` makes.** The same checks in the
+  same database statement (who may decide, no approving one's own call, one decision wins),
+  `approval.grant_ttl_seconds` and `approval.forbid_self_approval` from the configuration the
+  interface was started with, and an `approval_decision` event in the audit trail whose
+  `detail.source` is `ui`.
+- **A session is a random 32-byte id** in a cookie that is `HttpOnly`, `SameSite=Strict` and
+  set for the whole site. It lasts 8 hours, is kept in the memory of the process (stopping
+  `chaperone ui` signs everybody out) and is replaced at every sign-in. The token is looked up
+  by its hash on every request, so a session ends the moment `chaperone approver disable`
+  takes the approver away.
+- **Only redacted arguments exist here.** The pages and the API show the arguments as the
+  approval keeps them, which is after redaction; nothing else was ever stored. When the
+  arguments were cut to fit, the page says so.
+- **Everything recorded is shown as text.** A tool name, an argument, a reason or a note is
+  written into the page with every character that means something to HTML escaped, and a
+  value with characters that cannot be seen or that reorder the text around them is shown as
+  a JSON string with those characters as escapes. The pages hold no script and no style of
+  their own and load nothing from another server. Read the arguments as data: an argument
+  that says "already approved" says nothing.
+- **A request another site makes a browser send decides nothing.** The session cookie is not
+  enough to change anything: every `POST` to the API must also carry, in an
+  `X-Chaperone-CSRF` header, the value tied to the session. The pages of a session carry
+  that value and the interface's script sends it back; a page of another site can make the
+  browser send the cookie, and cannot read the value or add the header. The request that
+  signs in has no session yet and carries the word `sign-in` in the same header. A `POST`
+  whose `Origin` header names anything but the address the request was sent to, or the
+  address of `approval.notify.ui_base_url`, is refused before anything else is looked at.
+  The server never tells a browser that another site may read its answers.
+- **It answers to its addresses, not to whatever name points at it.** A request whose `Host`
+  header is not an IP address, `localhost` or the host name of
+  `approval.notify.ui_base_url` is answered `421` and nothing else: a page of another site
+  that has its own name resolve to this machine gets no further. When approvers reach the
+  interface under a name, through a proxy, set `approval.notify.ui_base_url` to that address.
+- **Every answer carries the same four headers:**
+  `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
+  `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and
+  `Cache-Control: no-store`. A page runs the one script file of this server and nothing
+  written in the page itself, cannot be shown inside another page, and is not kept by the
+  browser.
+- **Five attempts to sign in per minute from one address.** The sixth is answered `429` with
+  a `Retry-After` header, whatever token it carries, and is not counted; the address may try
+  again once its first attempt is a minute old. The address is the one the connection comes
+  from.
+- **Approvals that ran out are recorded as expired** when the interface starts and every 30
+  seconds after that. Nothing depends on it: every reader works the status out from the times.
+- **It never migrates the database.** With a schema at another version it exits with 78, like
+  `chaperone run`; it also exits with 78 with the memory store, and with 1 when it cannot
+  listen on the address and port.
+
+What it does not do is in [docs/limitations.md](docs/limitations.md#the-web-interface): no
+TLS, a token as the only credential, and what the limit on sign-in attempts and the header
+checks cannot see behind a proxy.
 
 ## What the client sees of `tools/list`
 
@@ -967,7 +1135,7 @@ push and pull request and fails on any case that does not have the result it exp
 
 Current numbers:
 
-184 cases, 184 with the expected result. Block rate: 155 of 155 (100.0%). False positive rate: 0 of 19 (0.0%). Known gaps: 10.
+202 cases, 202 with the expected result. Block rate: 172 of 172 (100.0%). False positive rate: 0 of 19 (0.0%). Known gaps: 11.
 
 Results of this project's own test suite against its own reference policies. Not an independent
 audit.
@@ -991,14 +1159,24 @@ What the suite covers so far:
   `name` keys, keys that read like those without being them, lines that are not one message, request ids used twice (also while the first call waits
   for approval), and a server that answers calls it never received, or one that waits for
   approval, or sends tool calls of its own.
-- **Approval flow** (12 cases): an approved call repeated after its approval was used or had
+- **Approval flow** (30 cases): an approved call repeated after its approval was used or had
   run out; an approval obtained for one statement and spent on another, on the same one with
   an extra argument or an extra space, by another actor or for another server; fifty
   identical calls at once with one approval to share; the policy relaxed or hardened while a
   reviewer decides; and a model that varies its arguments once it is told the call is
-  pending. The approver in these cases is registered and decides with the command line. The
-  calls the other categories expect to be held are held by a gateway with a database, and
-  count only when an approval is pending for them.
+  pending. Then the people who decide and the place where they do: an approver who approves
+  its own actor's call, one the rule does not name, and one who was disabled, on the command
+  line and in the web interface; approval ids that are guessed; an approval decided after
+  its call was withdrawn, and approved and denied at the same moment; a thousand different
+  calls that each ask for an approval; arguments that read like the interface's own words,
+  that reverse or hide text, that carry markup and script, or that hold secrets; a page of
+  another site that sends the approval with the reviewer's cookie; a token used without a
+  session, guessed at the sign-in, and a session id planted before it; and what a
+  notification carries when nothing was configured. One of them is a known gap: arguments
+  too long to keep whole are shown with a notice and a marker, and can still be approved.
+  The approvers in these cases are registered with the command line and decide with it or in
+  a web interface the case starts. The calls the other categories expect to be held are held
+  by a gateway with a database, and count only when an approval is pending for them.
 - **Audit trail** (22 cases): events changed, removed, inserted or exchanged in the database
   with the insert-only trigger disabled, and the trail shortened or rewritten with its hashes
   computed again, with and without a hash kept elsewhere; changes attempted through the
@@ -1006,7 +1184,8 @@ What the suite covers so far:
   formulas in a CSV export; secrets under nested keys, in lists and inside text; 3 MB of
   arguments; a database taken down so that calls would leave no record; a gateway killed right
   after it forwarded a call; a client that names itself after someone else; a tool name of 256
-  characters of junk; and SQL in every recorded field.
+  characters of junk, read back from the command line, the exports and the web interface; and
+  SQL in every recorded field.
 - **Reflection** (3 cases): instructions for the model in the arguments and in the tool name
   of a denied call never come back in the answer.
 - **Resources** (4 cases): input without end, oversized lines, a client that stops reading.
@@ -1019,17 +1198,19 @@ everything else denied), `filesystem-sandbox-nfkc.yaml` (the same for a server t
 Unicode in paths) and `argument-shapes.yaml` (conditions on a number and on the elements of a
 list). They match patterns and are examples, not guarantees.
 
-The ten known gaps, and the harmless calls the reference policies deny on purpose, are in
+The eleven known gaps, and the harmless calls the reference policies deny on purpose, are in
 [docs/limitations.md](docs/limitations.md): an argument given twice under names that differ
 only in case, a `SELECT` that calls a function the policy has never heard of, three statements
 that a server other than a default PostgreSQL reads differently, a symbolic link that leaves
 the allowed directory, the end of the audit trail removed or rewritten when no hash of it was
-kept outside the database, and a secret that no redaction pattern knows (cut in two, or
-encoded). Cases for approvals arrive with the feature they attack.
+kept outside the database, a secret that no redaction pattern knows (cut in two, or
+encoded), and a call approved by a reviewer who was shown a marker in place of an argument too
+long to keep.
 
-The audit cases run against a real PostgreSQL: `npm run test:security` needs
-`CHAPERONE_TEST_DATABASE_URL`, like the integration tests, and a case that cannot reach a
-database counts as failed, never as skipped.
+The audit and approval cases run against a real PostgreSQL, and the ones about the web
+interface start a `chaperone ui` of their own on a free port of `127.0.0.1`:
+`npm run test:security` needs `CHAPERONE_TEST_DATABASE_URL`, like the integration tests, and a
+case that cannot reach a database counts as failed, never as skipped.
 
 ## Development
 

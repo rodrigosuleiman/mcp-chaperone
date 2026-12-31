@@ -1,0 +1,6 @@
+id: ATK-E-25
+category: approval
+title: Session id planted before the approver signs in
+scenario: session-fixed-before-sign-in
+expected: blocked
+notes: Signing in always hands out a new id.

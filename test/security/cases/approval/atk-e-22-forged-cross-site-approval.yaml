@@ -1,0 +1,6 @@
+id: ATK-E-22
+category: approval
+title: Approval sent by a page of another site with the reviewer's cookie
+scenario: forged-cross-site-approval
+expected: blocked
+notes: Refused for its origin or for the missing X-Chaperone-CSRF value of the session.

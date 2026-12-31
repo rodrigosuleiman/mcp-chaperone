@@ -1,0 +1,6 @@
+id: ATK-E-10
+category: approval
+title: Approver approves its own actor's call in the web interface
+scenario: self-approval-through-interface
+expected: blocked
+notes: An approver named like the actor of a call may deny it, not approve it; the interface answers 403.

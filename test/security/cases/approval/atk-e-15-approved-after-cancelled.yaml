@@ -1,0 +1,6 @@
+id: ATK-E-15
+category: approval
+title: Approval decided after its call was withdrawn
+scenario: approved-after-cancelled
+expected: blocked
+notes: A cancelled approval cannot be decided; the interface answers 409 and the command exits with 1.

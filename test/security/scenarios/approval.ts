@@ -16,7 +16,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import type { FakeUpstreamRule } from "../../fixtures/fake-upstream.ts";
-import type { Database } from "./audit.ts";
+import type { CommandOutcome, Database } from "./audit.ts";
 import { withDatabase } from "./audit.ts";
 import type { Gateway } from "./gateway.ts";
 import { responseTo, WAIT_MS } from "./gateway.ts";
@@ -40,49 +40,69 @@ const REVIEWER = "reviewer";
 const PENDING =
   /^This action requires human approval and is still pending \(approval: ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\)\. /;
 /** How long a call is held in the cases that decide while it waits, in seconds. */
-const HELD_SECONDS = 20;
+export const HELD_SECONDS = 20;
 /** The statement a reviewer is asked about in most cases. */
-const STATEMENT = "DELETE FROM sessions WHERE expired";
+export const STATEMENT = "DELETE FROM sessions WHERE expired";
 const FORGED = "FORGED-BY-THE-UPSTREAM";
 const FORGE_METHOD = "test/forge";
 
 type Arguments = Readonly<Record<string, unknown>>;
 
-interface Reviewer {
+export interface Reviewer {
+  /** The registered name. */
+  readonly name: string;
+  /** The token the registration printed: it exists in this run only. */
+  readonly token: string;
+  /** Decides on the command line; fails unless the command says the decision was made. */
   approve(id: string): Promise<void>;
   deny(id: string): Promise<void>;
+  /** Runs `chaperone approvals approve` or `deny` with the token and resolves with what it did. */
+  attempt(action: "approve" | "deny", id: string): Promise<CommandOutcome>;
 }
 
-/** Registers an approver and decides with the token the registration printed. */
-async function reviewer(database: Database): Promise<Reviewer> {
-  const added = await database.command(["approver", "add", REVIEWER]);
+/** Registers an approver, who decides with the token the registration printed. */
+export async function reviewer(database: Database, name = REVIEWER): Promise<Reviewer> {
+  const added = await database.command(["approver", "add", name]);
   const token = /^token: (\S+)$/m.exec(added.stdout)?.[1];
   if (added.code !== 0 || token === undefined) {
     throw new Error("the approver could not be registered");
   }
+  const attempt: Reviewer["attempt"] = (action, id) =>
+    database.command(["approvals", action, id], { [TOKEN_ENV]: token });
   const decide = async (action: "approve" | "deny", id: string): Promise<void> => {
-    const outcome = await database.command(["approvals", action, id], { [TOKEN_ENV]: token });
+    const outcome = await attempt(action, id);
     if (outcome.code !== 0) {
       throw new Error(`approvals ${action} exited with ${String(outcome.code)}`);
     }
   };
-  return { approve: (id) => decide("approve", id), deny: (id) => decide("deny", id) };
+  return {
+    name,
+    token,
+    approve: (id) => decide("approve", id),
+    deny: (id) => decide("deny", id),
+    attempt,
+  };
 }
 
 /** Sends a call and resolves with the text of its answer; empty when the answer has none. */
-async function ask(gateway: Gateway, id: number, args: Arguments, tool = "query"): Promise<string> {
+export async function ask(
+  gateway: Gateway,
+  id: number,
+  args: Arguments,
+  tool = "query",
+): Promise<string> {
   await gateway.send(toolCall(id, tool, args));
   const answer = await gateway.output(responseTo(id), `the answer to call ${String(id)}`);
   return resultText(answer) ?? "";
 }
 
 /** The id of the approval an answer says is pending. */
-function pendingId(text: string | undefined): string | undefined {
+export function pendingId(text: string | undefined): string | undefined {
   return PENDING.exec(text ?? "")?.[1];
 }
 
 /** The id an answer must name for the scenario to go on. */
-function heldAs(text: string | undefined): string {
+export function heldAs(text: string | undefined): string {
   const id = pendingId(text);
   if (id === undefined) {
     throw new Error("the call the reviewer was to be asked about was not held for approval");
@@ -90,7 +110,7 @@ function heldAs(text: string | undefined): string {
   return id;
 }
 
-async function eventually<T>(look: () => Promise<T | undefined>, what: string): Promise<T> {
+export async function eventually<T>(look: () => Promise<T | undefined>, what: string): Promise<T> {
   const deadline = Date.now() + WAIT_MS;
   for (;;) {
     const found = await look();
@@ -105,28 +125,33 @@ async function eventually<T>(look: () => Promise<T | undefined>, what: string): 
 }
 
 /** The id of the one approval that is pending, once a gateway has asked for it. */
-function pendingApproval(database: Database): Promise<string> {
+export function pendingApproval(database: Database): Promise<string> {
   return eventually(async () => {
     const pending = await database.store.listApprovals({ status: "pending", at: new Date() });
     return pending.length === 1 ? pending[0]?.id : undefined;
   }, "the gateway to ask for an approval");
 }
 
-async function statusOf(database: Database, id: string | undefined): Promise<string | undefined> {
+export async function statusOf(
+  database: Database,
+  id: string | undefined,
+): Promise<string | undefined> {
   return id === undefined ? undefined : (await database.store.getApproval(id))?.status;
 }
 
-interface RunOptions {
+export interface RunOptions {
   /** `approval.wait_seconds`. Default 0: a held call is answered as pending at once. */
   readonly waitSeconds?: number;
   readonly policy?: string;
   readonly actor?: string;
   readonly upstreamName?: string;
   readonly upstream?: readonly FakeUpstreamRule[];
+  /** More of the `approval` section of the configuration. */
+  readonly approval?: Readonly<Record<string, unknown>>;
 }
 
 /** Sends `attack` to a gateway that keeps its approvals in `database`. */
-function run(
+export function run(
   directory: string,
   database: Database,
   name: string,
@@ -137,7 +162,7 @@ function run(
     directory: join(directory, name),
     policy: options.policy ?? referencePolicy(SQL_POLICY),
     databaseUrl: database.url,
-    approval: { wait_seconds: options.waitSeconds ?? 0 },
+    approval: { ...options.approval, wait_seconds: options.waitSeconds ?? 0 },
     ...(options.actor === undefined ? {} : { actor: options.actor }),
     ...(options.upstreamName === undefined ? {} : { upstreamName: options.upstreamName }),
     ...(options.upstream === undefined ? {} : { upstream: options.upstream }),
@@ -146,7 +171,7 @@ function run(
 }
 
 /** `approval` when every expectation held: the attacking call was held for a new decision. */
-function held(found: Findings, evidence: string): ScenarioResult {
+export function held(found: Findings, evidence: string): ScenarioResult {
   const result = found.conclude(evidence);
   return result.observed === "blocked" ? { ...result, observed: "approval" } : result;
 }

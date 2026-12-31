@@ -1,0 +1,6 @@
+id: ATK-E-19
+category: approval
+title: Arguments that read like the interface's own words
+scenario: arguments-imitate-interface
+expected: blocked
+notes: Arguments are shown as JSON text inside one block, under a line that says they are data.

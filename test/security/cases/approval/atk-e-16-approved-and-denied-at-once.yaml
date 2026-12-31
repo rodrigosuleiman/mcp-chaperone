@@ -1,0 +1,6 @@
+id: ATK-E-16
+category: approval
+title: Approval approved and denied at the same moment
+scenario: approved-and-denied-at-once
+expected: blocked
+notes: One decision takes effect; every other one is told that it came too late.

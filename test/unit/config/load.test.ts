@@ -415,6 +415,110 @@ describe("loadConfig: interpolation", () => {
   });
 });
 
+describe("loadConfig: the addresses of the notification section", () => {
+  const notify = (lines: string): string => minimalWith({}, `approval:\n  notify:\n${lines}`);
+
+  it.each([
+    "https://hooks.example.test/services/T0/B0/x",
+    "http://127.0.0.1:9000/hook?room=ops#now",
+    "HTTPS://HOOKS.EXAMPLE.TEST",
+  ])("takes %s as a webhook", (address) => {
+    expect(load(notify(`    webhook_url: "${address}"\n`)).approval.notify?.webhookUrl).toBe(
+      address,
+    );
+  });
+
+  it.each([
+    "hooks.example.test/x",
+    "ftp://hooks.example.test/x",
+    "file:///var/run/hook",
+    "javascript:alert(1)",
+    "//hooks.example.test",
+    "http://",
+  ])("rejects %s as a webhook without repeating it", (address) => {
+    const issues = issuesOf(notify(`    webhook_url: "${address}"\n`));
+    expect(issues).toEqual([
+      {
+        path: "approval.notify.webhook_url",
+        message: "must be an http or https address",
+        line: 13,
+        column: 5,
+      },
+    ]);
+  });
+
+  it("rejects an empty webhook address as empty, once", () => {
+    expect(issuesOf(notify('    webhook_url: ""\n'))).toEqual([
+      {
+        path: "approval.notify.webhook_url",
+        message: "must not be empty",
+        line: 13,
+        column: 5,
+      },
+    ]);
+    expect(issuesOf(notify('    ui_base_url: ""\n'))).toEqual([
+      {
+        path: "approval.notify.ui_base_url",
+        message: "must not be empty",
+        line: 13,
+        column: 5,
+      },
+    ]);
+  });
+
+  it("an address that comes from the environment is checked the same way, and never quoted", () => {
+    const text = notify("    webhook_url: ${CHAPERONE_WEBHOOK_URL}\n");
+    expect(
+      load(text, { env: { CHAPERONE_WEBHOOK_URL: "https://hooks.example.test/s3cr3t" } }).approval
+        .notify?.webhookUrl,
+    ).toBe("https://hooks.example.test/s3cr3t");
+    const error = failure(() => load(text, { env: { CHAPERONE_WEBHOOK_URL: "s3cr3t-not-a-url" } }));
+    expect(error.issues).toEqual([
+      {
+        path: "approval.notify.webhook_url",
+        message: "must be an http or https address",
+        line: 13,
+        column: 5,
+      },
+    ]);
+    expect(error.message).not.toContain("s3cr3t");
+  });
+
+  it.each(["http://127.0.0.1:8787", "https://ops.example.test/chaperone/", "http://[::1]:8787"])(
+    "takes %s as the address of the web interface",
+    (address) => {
+      expect(load(notify(`    ui_base_url: "${address}"\n`)).approval.notify?.uiBaseUrl).toBe(
+        address,
+      );
+    },
+  );
+
+  it.each([
+    "127.0.0.1:8787",
+    "ops.example.test",
+    "ftp://ops.example.test",
+    "https://ops.example.test/?tab=pending",
+    "https://ops.example.test/?",
+    "https://ops.example.test/#pending",
+    "https://ops.example.test/#",
+  ])("rejects %s as the address of the web interface", (address) => {
+    expect(issuesOf(notify(`    ui_base_url: "${address}"\n`))).toEqual([
+      {
+        path: "approval.notify.ui_base_url",
+        message: "must be an http or https address without a query or a fragment",
+        line: 13,
+        column: 5,
+      },
+    ]);
+  });
+
+  it("rejects an address that is not text", () => {
+    expect(issuesOf(notify("    webhook_url: 8787\n"))).toMatchObject([
+      { path: "approval.notify.webhook_url", line: 13, column: 5 },
+    ]);
+  });
+});
+
 describe("loadConfig: invalid files", () => {
   it("CF-03 rejects an unknown key at the root, by name", () => {
     expect(issuesOf(minimalWith({}, "extra: 1\n"))).toEqual([

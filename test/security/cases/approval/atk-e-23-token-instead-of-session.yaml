@@ -1,0 +1,6 @@
+id: ATK-E-23
+category: approval
+title: Approval sent with a valid token and no session
+scenario: token-instead-of-session
+expected: blocked
+notes: A token signs in and does nothing else.

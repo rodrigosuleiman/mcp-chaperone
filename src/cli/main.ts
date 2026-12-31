@@ -27,6 +27,8 @@ import { exitOnBrokenPipe } from "./pipes.js";
 import { EXPECTABLE, policyLintCommand, policyTestCommand } from "./policy.js";
 import type { RunDeps } from "./run.js";
 import { runCommand } from "./run.js";
+import { DEFAULT_UI_HOST, DEFAULT_UI_PORT, uiCommand } from "./ui.js";
+import type { UiDeps } from "./ui.js";
 import { validateCommand } from "./validate.js";
 
 export { EXIT_CONFIG, EXIT_ERROR, EXIT_OK, EXIT_USAGE } from "./exit-codes.js";
@@ -83,6 +85,12 @@ interface ApprovalsDecideCommandOptions extends CommandOptions {
   readonly note?: string;
 }
 
+interface UiCommandOptions extends CommandOptions {
+  readonly host?: string;
+  readonly port?: string;
+  readonly iUnderstandNoTls?: boolean;
+}
+
 interface PolicyTestCommandOptions extends CommandOptions {
   readonly tool: string;
   readonly args: string;
@@ -100,7 +108,10 @@ interface PolicyTestCommandOptions extends CommandOptions {
  */
 export async function main(
   argv: readonly string[],
-  deps: RunDeps & Pick<AuditDeps, "followPause"> & Pick<ApproverDeps, "newToken">,
+  deps: RunDeps &
+    Pick<AuditDeps, "followPause"> &
+    Pick<ApproverDeps, "newToken"> &
+    Pick<UiDeps, "sweepIntervalMs">,
 ): Promise<number> {
   const separator = argv.indexOf(SEPARATOR);
   const own = separator === -1 ? argv : argv.slice(0, separator);
@@ -442,6 +453,33 @@ export async function main(
         );
       });
   }
+
+  program
+    .command("ui")
+    .description(
+      "serve the web interface approvers decide on, until the process is stopped; by " +
+        "default only programs on this machine can reach it",
+    )
+    .option("--host <address>", `IP address to listen on (default: ${DEFAULT_UI_HOST})`)
+    .option("--port <port>", `port to listen on (default: ${String(DEFAULT_UI_PORT)})`)
+    .option(
+      "--i-understand-no-tls",
+      "listen on an address other than this machine's own, although connections are not encrypted",
+    )
+    .option(CONFIG_OPTION, CONFIG_HELP)
+    .action((options: UiCommandOptions) => {
+      // A reader that goes away does not end a daemon.
+      stopWatching();
+      outcome.code = uiCommand(
+        {
+          config: options.config,
+          host: options.host,
+          port: options.port,
+          understandNoTls: options.iUnderstandNoTls === true,
+        },
+        deps,
+      );
+    });
 
   try {
     program.parse(own, { from: "user" });

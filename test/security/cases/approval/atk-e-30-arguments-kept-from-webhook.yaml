@@ -1,0 +1,6 @@
+id: ATK-E-30
+category: approval
+title: Arguments in the notification about a new approval
+scenario: arguments-kept-from-webhook
+expected: blocked
+notes: Not sent unless approval.notify.include_args is set, and redacted then.

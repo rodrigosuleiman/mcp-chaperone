@@ -1,0 +1,6 @@
+id: ATK-E-18
+category: approval
+title: Long arguments that push the dangerous part off the reviewer's screen
+scenario: dangerous-part-cut-from-view
+expected: known_gap
+notes: Arguments longer than audit.max_arg_bytes are not kept whole, so the reviewer sees a notice and a marker, not the text. The interface warns and does not refuse the approval. Listed in docs/limitations.md.

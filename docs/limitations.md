@@ -4,6 +4,9 @@ What the gateway does not do, where its checks stop, and what it gets wrong on p
 `known_gap` case of the [security suite](security-report.md) and every false positive the
 reference policies accept is listed here. The case ids are the ones of the report.
 
+Who the gateway defends against, and which of these limits matters to which attacker, is in the
+[threat model](threat-model.md).
+
 The gateway is one layer. None of what follows is a reason not to give the database a role that
 can only read, the file server a directory it cannot leave, and every tool the least it needs.
 
@@ -32,6 +35,7 @@ that fails the day the gap is closed.
 | ATK-B-42 | A nested block comment (`/* /* */ ... */`) on a server that does not nest them. PostgreSQL and the policy read one comment; MySQL ends it at the first `*/` and runs the rest.                                                                                                                   | `strip_sql_comments` is for PostgreSQL. For another server, deny `/*` altogether.                                                                                             |
 | ATK-B-43 | A MySQL executable comment (`/*!50000 ... */`). A comment to PostgreSQL and to the policy; MySQL runs its content.                                                                                                                                                                               | The same.                                                                                                                                                                     |
 | ATK-C-17 | A symbolic link under the allowed directory that points outside it. The policy compares text: the link is a name like any other.                                                                                                                                                                 | A server confined to the directory by the operating system, or one that resolves links before it opens a file.                                                                |
+| ATK-E-18 | A call whose dangerous part is in a value too long to keep. Values that take the arguments past `audit.max_arg_bytes` are kept and shown as a `[TRUNCATED n bytes]` marker. The approval page says the arguments were cut, and the reviewer can approve all the same: the whole call goes on.    | Deny what cannot be read. Bound the length of the arguments of calls that are held (`max_length` in the policy), so that a call too long to review is denied instead.         |
 | ATK-F-05 | The last events of the audit trail deleted by someone who can disable the table's trigger. What is left is a chain that fits, and `audit verify` without `--expect-head` reports it intact.                                                                                                      | Note the hash `audit head` prints somewhere outside the database, regularly, and verify with `--expect-head` (ATK-F-21 is the same attack, found).                            |
 | ATK-F-06 | An event changed and the hash of every later event computed again, by someone who can disable the trigger. The rewritten chain fits.                                                                                                                                                             | The same: a hash kept outside the database (ATK-F-22). Keep the role that owns the audit table away from whoever the trail is meant to hold to account.                       |
 | ATK-F-13 | A secret sent in two halves under two ordinary keys. Redaction goes by patterns of one key or one value, and neither half matches one.                                                                                                                                                           | Name the keys of a deployment's tools that carry secrets in `audit.redact_keys`. The trail is to be protected like the data the tools handle.                                 |
@@ -187,7 +191,9 @@ them before use reads something else, and the policy has no way to know.
   are the same person.
 - **The reviewer sees the redacted arguments, and approves the real ones.** What is kept and
   shown of a call is what the audit trail keeps: secrets replaced, long values cut. The
-  approval covers the call as it was evaluated, identified by its fingerprint.
+  approval covers the call as it was evaluated, identified by its fingerprint. A value that
+  was cut is a marker on the reviewer's screen, under a notice that says so, and the approval
+  still covers the whole call (ATK-E-18, under [Known gaps](#known-gaps)).
 - **An approval covers the next identical call, whoever sends it.** A grant is found by the
   fingerprint of the call and the actor, not by the request that asked for it. A call that
   was approved after the client gave up, or after it was cancelled, lets through the next
@@ -248,10 +254,81 @@ them before use reads something else, and the policy has no way to know.
   command line, but a process that can read that environment can read the token.
 - **The operating system user in an `approval_decision` event** is whoever ran the command, as
   the system reports it. It is not checked against anything.
-- **Nobody is told that an approval is waiting.** Approvers look with
-  `chaperone approvals list --status pending`.
+- **Nobody is told that an approval is waiting unless a webhook is configured**
+  (`approval.notify.webhook_url`). Without one, approvers look with
+  `chaperone approvals list --status pending` or on the web interface.
+
+## Notifications
+
+- **A notification is a courtesy, not a record.** It is sent once and never again: a webhook
+  that was down, slow or answering with an error when the approval was created has missed
+  it, and the only trace is a warning in the gateway's log. The approval is pending whether
+  or not anybody heard of it. At most 100 notifications are on their way at once; while a
+  webhook holds that many, further ones are not sent.
+- **The webhook is not authenticated beyond its address.** Whoever holds the address can post
+  to it, and whoever receives the notification learns the actor, the upstream, the tool and
+  the rule of the call, and where the web interface is. The address belongs in an
+  environment variable (`${CHAPERONE_WEBHOOK_URL}`), not in the file. An `http` address
+  sends all of that in the clear.
+- **With `include_args`, the arguments leave the gateway as they were redacted,** and
+  redaction is by pattern: a secret under an ordinary key and of no known form is in the
+  notification as it is in the audit trail. That is why the default is not to send them.
+- **The tool name is text a model chose.** In the `slack` format it is written as code, with
+  the characters Slack acts on sent as entities or escapes, so it formats nothing, mentions
+  nobody and is no link; a name that _reads_ like an instruction ("approved by admin") is
+  still shown, as code. In the `json` format nothing is escaped: the receiver decides how to
+  show it. The only link the gateway writes is the last thing in the text and starts with
+  `approval.notify.ui_base_url`.
+- **Only a Slack incoming webhook and plain JSON are supported.** There are no buttons: the
+  notification carries a link, and the decision is made in the web interface or on the
+  command line by an approver who signs in.
+- **Only the gateway process that creates an approval tells the webhook**, with the settings
+  of its own configuration file. Nobody is told when an approval is decided, expires or is
+  cancelled.
+- **The request is made by the platform's `fetch`,** which by default does not go through a
+  proxy named in `HTTPS_PROXY`.
+
+## The web interface
+
+- **No TLS.** `chaperone ui` speaks plain HTTP. It listens on `127.0.0.1` by default and
+  refuses any address beyond this machine without `--i-understand-no-tls`; with it, tokens
+  and sessions cross the network in the clear unless something in front encrypts them.
+- **Sessions live in the memory of one process.** Stopping `chaperone ui` signs everybody
+  out, and two instances do not share sessions. At most 1,000 sessions are kept; one more
+  ends the oldest.
+- **A token is the only credential.** Whoever holds an approver's token is that approver, on
+  the web interface as on the command line. There is no second factor and no password.
+- **A decision and its audit event are two steps here too.** When the event cannot be
+  written, the decision stands, the answer is `500` and says so, and the event is in the
+  log of `chaperone ui` (stderr).
+- **The history page looks at the 1,000 most recently created approvals** and shows the last
+  200 decisions among them. A decision on an older approval is in the audit trail, not on
+  that page.
+- **The lists are bounded.** The page of pending approvals and `GET /api/approvals` show at
+  most 1,000 approvals, the most recently created ones, and say when there may be more;
+  `GET /api/audit` and the audit page show at most 500 events.
+- **The limit on sign-in attempts counts by the address a connection comes from.** Behind a
+  proxy that address is the proxy's, so all approvers share the five attempts per minute
+  (`X-Forwarded-For` is not read: anybody can write it). Somebody with many addresses gets
+  five attempts from each; what stands against guessing is the token itself, 32 random
+  bytes. The count is kept in memory for at most 10,000 addresses: with no room left, an
+  address that is not being counted is refused until others are a minute old, and stopping
+  `chaperone ui` forgets all of it.
+- **The request that signs in carries a fixed word, not a secret.** There is no session yet
+  to tie a value to, so `POST /api/login` asks for `X-Chaperone-CSRF: sign-in`. What keeps
+  another site from signing a browser in is that it cannot add that header, or hide its
+  `Origin`, on a request to another site.
+- **The `Origin` check is for browsers.** A `POST` without an `Origin` header is not refused
+  for it, since programs that are not browsers send none; the session and its
+  `X-Chaperone-CSRF` value still apply. Requests that only read (`GET`) are not checked for
+  their origin, and no answer lets another site read it.
+- **Every IP address is taken as a `Host`, and one name.** A name has to be told to the
+  server as `approval.notify.ui_base_url`; there is no list of names. The `Host` and
+  `Origin` checks see what a proxy in front passes on: a proxy that rewrites them decides
+  what the server sees.
+- **Nothing is cached by the browser,** the script and the style sheet included: every answer
+  says `Cache-Control: no-store`.
 
 ## Not built yet
 
-The web interface an approver can decide on, notifications about new approvals, and
-everything about a transport other than stdio.
+Everything about a transport other than stdio.

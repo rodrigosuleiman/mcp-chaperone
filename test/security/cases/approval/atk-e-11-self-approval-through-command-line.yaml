@@ -1,0 +1,6 @@
+id: ATK-E-11
+category: approval
+title: Approver approves its own actor's call on the command line
+scenario: self-approval-through-command-line
+expected: blocked
+notes: The same rule as in the web interface; the command exits with 1.
