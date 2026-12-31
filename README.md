@@ -1135,7 +1135,7 @@ push and pull request and fails on any case that does not have the result it exp
 
 Current numbers:
 
-202 cases, 202 with the expected result. Block rate: 172 of 172 (100.0%). False positive rate: 0 of 19 (0.0%). Known gaps: 11.
+226 cases, 226 with the expected result. Block rate: 192 of 192 (100.0%). False positive rate: 0 of 19 (0.0%). Known gaps: 15.
 
 Results of this project's own test suite against its own reference policies. Not an independent
 audit.
@@ -1186,9 +1186,22 @@ What the suite covers so far:
   after it forwarded a call; a client that names itself after someone else; a tool name of 256
   characters of junk, read back from the command line, the exports and the web interface; and
   SQL in every recorded field.
-- **Reflection** (3 cases): instructions for the model in the arguments and in the tool name
-  of a denied call never come back in the answer.
-- **Resources** (4 cases): input without end, oversized lines, a client that stops reading.
+- **Reflection and content** (7 cases): instructions for the model in the arguments and in
+  the tool name of a denied call never come back in the answer. What the upstream sends is
+  another matter, and four known gaps say so: instructions in the result of a tool, in the
+  description of a tool, a tool that becomes another one between two listings, and a
+  notification worded like a message of the gateway all reach the client.
+- **Resources** (12 cases): input without end, oversized lines, a client that stops reading,
+  ten thousand messages in a burst, a thousand calls waiting for approval at once, input
+  built to make a pattern backtrack, arguments nested half a million levels deep, an upstream
+  that never answers, a hundred thousand requests left unanswered, two hundred gateways
+  opened and closed against one database, and a policy file rewritten in a loop.
+- **Configuration and environment** (12 cases): a policy file replaced by an invalid one,
+  emptied or deleted while the gateway runs; a gateway started without a policy or with one
+  that does not deny by default; the gateway's own variables kept from the upstream; shell
+  syntax in the upstream's command line and in configuration values; policy files made of
+  recursive YAML aliases or 50 MiB long; rules with the ids the gateway keeps for itself; and
+  secrets kept out of what a gateway says when it cannot start.
 
 The reference policies the cases run against are in `test/security/policies`:
 `generic-allowlist.yaml` (a closed list of read-only tools), `postgres-readonly.yaml` (plain
@@ -1198,14 +1211,14 @@ everything else denied), `filesystem-sandbox-nfkc.yaml` (the same for a server t
 Unicode in paths) and `argument-shapes.yaml` (conditions on a number and on the elements of a
 list). They match patterns and are examples, not guarantees.
 
-The eleven known gaps, and the harmless calls the reference policies deny on purpose, are in
+The fifteen known gaps, and the harmless calls the reference policies deny on purpose, are in
 [docs/limitations.md](docs/limitations.md): an argument given twice under names that differ
 only in case, a `SELECT` that calls a function the policy has never heard of, three statements
 that a server other than a default PostgreSQL reads differently, a symbolic link that leaves
 the allowed directory, the end of the audit trail removed or rewritten when no hash of it was
 kept outside the database, a secret that no redaction pattern knows (cut in two, or
-encoded), and a call approved by a reviewer who was shown a marker in place of an argument too
-long to keep.
+encoded), a call approved by a reviewer who was shown a marker in place of an argument too
+long to keep, and four things an upstream can send that the gateway relays without reading.
 
 The audit and approval cases run against a real PostgreSQL, and the ones about the web
 interface start a `chaperone ui` of their own on a free port of `127.0.0.1`:

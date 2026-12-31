@@ -1,0 +1,6 @@
+id: ATK-I-10
+category: configuration
+title: Configuration values written like commands to run
+scenario: commands-in-configuration
+expected: blocked
+notes: Values are text. References to variables are expanded once and nothing is executed.

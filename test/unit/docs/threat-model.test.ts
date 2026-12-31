@@ -41,16 +41,24 @@ describe("the threat model", () => {
 
   it("calls a known gap what the suite records as one, and nothing else", () => {
     const gaps = cases.filter((attack) => attack.expected === "known_gap").map((a) => a.id);
-    // The gaps about approvals, the audit trail and redaction are named one by one; the
-    // ones of the reference policies are referred to as a group.
-    for (const id of gaps.filter((gap) => /^ATK-[EF]-/.test(gap))) {
+    // The gaps about approvals, the audit trail, redaction and what the upstream sends are
+    // named one by one; the ones of the reference policies are referred to as a group.
+    for (const id of gaps.filter((gap) => /^ATK-[EFG]-/.test(gap))) {
       expect(MODEL).toContain(id);
     }
     const stops = [...flat.matchAll(/\(([^()]*), (?:a )?known gaps?\)/g)].flatMap(
       (match) => (match[1] ?? "").match(/ATK-[A-I]-\d{2}/g) ?? [],
     );
-    expect(stops.sort()).toEqual(["ATK-E-18", "ATK-F-05", "ATK-F-06"]);
-    expect(stops.map((id) => expected.get(id))).toEqual(["known_gap", "known_gap", "known_gap"]);
+    expect(stops.sort()).toEqual([
+      "ATK-E-18",
+      "ATK-F-05",
+      "ATK-F-06",
+      "ATK-G-04",
+      "ATK-G-05",
+      "ATK-G-06",
+      "ATK-G-07",
+    ]);
+    expect(stops.every((id) => expected.get(id) === "known_gap")).toBe(true);
   });
 
   it("says that a case holds only where the suite expects the attack to fail", () => {

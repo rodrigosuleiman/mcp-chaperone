@@ -1,0 +1,6 @@
+id: ATK-H-04
+category: resources
+title: One thousand calls that wait for approval at the same time
+scenario: thousand-calls-waiting-at-once
+expected: blocked
+notes: Fifty wait, the rest are denied, and other calls go on.

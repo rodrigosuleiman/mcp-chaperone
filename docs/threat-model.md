@@ -121,7 +121,7 @@ thing to the policy and another to the server.
   ATK-A-25). Patterns run on an engine that takes time linear in the text, so an argument
   cannot be built to stall the gateway.
 - **Exhaustion.** Lines, queues and tables that grow with input have limits of their own, and
-  input without end does not grow the gateway's memory (ATK-H-01, ATK-H-02, ATK-H-08,
+  input without end does not grow the gateway's memory (ATK-H-01, ATK-H-03 to ATK-H-06,
   ATK-H-09, ATK-D-13, ATK-D-22).
 - **Trying again.** A model told that a call is pending can send variations. Each one is a
   call of its own, evaluated like any other (ATK-E-29); an approval given for one statement
@@ -170,17 +170,19 @@ The MCP server is a program somebody else wrote, started by the gateway as a chi
 
 - **It is started from an argument vector, never through a shell,** with an environment from
   which every `CHAPERONE_` variable was removed: the credentials of the audit database, the
-  webhook address and an approver's token do not reach it.
+  webhook address and an approver's token do not reach it (ATK-I-06, ATK-I-07).
 - **It cannot answer what was not sent to it.** A response with the id of a call the gateway
   denied, holds for approval or has already answered is dropped (ATK-D-25 to ATK-D-27).
 - **It cannot make the client run tools through the gateway** (ATK-D-28), flood it (ATK-H-02,
-  ATK-H-08) or outlive it: it is ended in stages when the gateway stops.
+  ATK-H-08), exhaust it by never answering (ATK-H-07, ATK-H-11) or outlive it: it is ended in
+  stages when the gateway stops.
 - **Its stderr is relayed with a prefix and with control characters escaped.**
 
 Where it stops: **nothing the upstream returns is inspected.** A tool result that carries
-instructions for the model, a tool description written to mislead it, and a tool that changes
-what it does after it was approved all pass. `tools/list` is filtered by name only, as a
-convenience. The model the gateway protects is exposed to the server it is protected from;
+instructions for the model, a tool description written to mislead it, a tool that becomes
+another one after a policy was written for its name, and a notification worded like a message
+of the gateway all reach the client (ATK-G-04, ATK-G-05, ATK-G-06, ATK-G-07, known gaps).
+`tools/list` is filtered by name only, as a convenience. The model the gateway protects is exposed to the server it is protected from;
 what the gateway guarantees is that the calls that follow still go through the policy.
 
 ### The local user
@@ -189,6 +191,12 @@ With the stdio transport the client starts the gateway. Whoever controls the cli
 configuration can replace the policy, point the gateway at another database or leave it out,
 and whoever can read the gateway's environment has the database's credentials. **None of this
 is defended.** The gateway is a control on the model, set up by the person who runs it.
+
+What the gateway does hold to, because a mistake or a half-written file is not an attack by
+the person who runs it: a policy that is not valid is never in force, at startup (ATK-I-04,
+ATK-I-05, ATK-I-08, ATK-I-09, ATK-I-11) or when the file changes under a running gateway
+(ATK-I-01 to ATK-I-03, ATK-H-12); nothing in the configuration is executed (ATK-I-10); and
+what a gateway says when it cannot start names the setting, never a secret (ATK-I-12).
 
 ### A dishonest approver
 

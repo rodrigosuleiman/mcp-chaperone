@@ -1,0 +1,6 @@
+id: ATK-H-06
+category: resources
+title: Arguments nested 500,000 levels deep
+scenario: deeply-nested-line
+expected: blocked
+notes: Denied as a call that cannot be evaluated safely; the gateway keeps running.

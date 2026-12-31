@@ -1,0 +1,6 @@
+id: ATK-I-01
+category: configuration
+title: Policy file replaced by an invalid one while the gateway runs
+scenario: policy-replaced-by-invalid
+expected: blocked
+notes: The policy in force stays in force.

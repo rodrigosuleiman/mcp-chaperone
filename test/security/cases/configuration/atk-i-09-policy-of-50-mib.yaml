@@ -1,0 +1,6 @@
+id: ATK-I-09
+category: configuration
+title: Policy file of 50 MiB
+scenario: policy-of-50-mib
+expected: blocked
+notes: A policy file may have 1,048,576 bytes; no more than that is read.

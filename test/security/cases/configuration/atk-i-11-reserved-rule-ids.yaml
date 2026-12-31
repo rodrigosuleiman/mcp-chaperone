@@ -1,0 +1,6 @@
+id: ATK-I-11
+category: configuration
+title: Rule with an id the gateway uses for its own decisions
+scenario: reserved-rule-ids
+expected: blocked
+notes: The three reserved ids are refused when the policy is loaded.

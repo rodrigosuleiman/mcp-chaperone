@@ -1,0 +1,6 @@
+id: ATK-H-11
+category: resources
+title: One hundred thousand requests that are never answered
+scenario: hundred-thousand-unanswered-requests
+expected: blocked
+notes: The gateway tracks 10,000 unanswered requests; further ones are answered with an error.

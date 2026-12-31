@@ -1,0 +1,6 @@
+id: ATK-I-05
+category: configuration
+title: Gateway started with a policy whose default is not deny
+scenario: started-with-default-allow
+expected: blocked
+notes: It exits with 78 before starting the upstream.

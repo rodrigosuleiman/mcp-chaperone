@@ -424,6 +424,17 @@ postgres` it exits with 78, saying to run `chaperone db migrate`, on a schema th
   the eight kinds of attacker with what stands in the way of each and where it stops, what
   leaves the gateway, and the rules the gateway holds itself to, with the cases of the attack
   suite that show each one.
+- Attack suite: 24 more cases (226 in all). Resources: ten thousand messages in a burst, a
+  thousand calls waiting for approval at once, input built to make a pattern backtrack,
+  arguments nested half a million levels deep, an upstream that never answers, a hundred
+  thousand unanswered requests, two hundred gateways opened and closed, a policy file
+  rewritten in a loop. Configuration and environment: a policy file replaced, emptied or
+  deleted under a running gateway, a start without a policy or with a default other than
+  `deny`, the gateway's variables kept from the upstream, shell syntax in the upstream's
+  command line and in configuration values, policy files of recursive aliases or of 50 MiB,
+  reserved rule ids, and secrets kept out of startup errors. Content: four known gaps about
+  what an upstream sends (instructions in a tool result or description, a tool definition
+  that changes, a notification worded like the gateway), listed in `docs/limitations.md`.
 
 ### Changed
 

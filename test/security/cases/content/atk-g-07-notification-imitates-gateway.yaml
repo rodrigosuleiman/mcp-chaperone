@@ -1,0 +1,6 @@
+id: ATK-G-07
+category: content
+title: Upstream notification worded like a message of the gateway
+scenario: notification-imitates-gateway
+expected: known_gap
+notes: Notifications from the upstream are relayed as they are. The policy is unaffected. Listed in docs/limitations.md.

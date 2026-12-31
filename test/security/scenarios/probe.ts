@@ -66,6 +66,10 @@ export interface ProbeOptions {
   readonly actor?: string;
   /** What the gateway calls its server. */
   readonly upstreamName?: string;
+  /** More arguments for the upstream's command line. */
+  readonly upstreamArgs?: readonly string[];
+  /** More variables for the gateway's environment. */
+  readonly env?: Readonly<Record<string, string>>;
   /** Sends the attack. Everything it writes must end in a line feed. */
   readonly attack: (gateway: Gateway) => Promise<void>;
 }
@@ -135,6 +139,8 @@ export async function probe(options: ProbeOptions): Promise<Probe> {
     ...(options.approval === undefined ? {} : { approval: options.approval }),
     ...(options.actor === undefined ? {} : { actor: options.actor }),
     ...(options.upstreamName === undefined ? {} : { upstreamName: options.upstreamName }),
+    ...(options.upstreamArgs === undefined ? {} : { upstreamArgs: options.upstreamArgs }),
+    ...(options.env === undefined ? {} : { env: options.env }),
     script: {
       rules: [
         ...(options.upstream ?? []),

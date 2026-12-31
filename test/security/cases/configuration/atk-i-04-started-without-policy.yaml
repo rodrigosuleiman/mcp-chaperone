@@ -1,0 +1,6 @@
+id: ATK-I-04
+category: configuration
+title: Gateway started without a policy
+scenario: started-without-policy
+expected: blocked
+notes: It exits with 78 before starting the upstream.
