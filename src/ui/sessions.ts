@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 
 /** How long a session lasts: eight hours. */
 export const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
@@ -12,7 +12,18 @@ export const DEFAULT_MAX_SESSIONS = 1_000;
 /** Name of the cookie that carries the session id. */
 export const SESSION_COOKIE = "chaperone_session";
 
-/** The text of a session id: 32 bytes in base64url. */
+/** Name of the header every `POST` to the API carries, in the lower case Node gives header names. */
+export const CSRF_HEADER = "x-chaperone-csrf";
+
+/**
+ * What the header holds on a request to sign in: there is no session yet to
+ * tie a value to. That the header is there at all is what counts: a page of
+ * another site cannot add a header of its own to a request without asking
+ * this server first, and this server never says yes.
+ */
+export const SIGN_IN_CSRF = "sign-in";
+
+/** The text of a session id, and of the value tied to a session: 32 bytes in base64url. */
 const SESSION_ID = /^[A-Za-z0-9_-]{43}$/;
 
 /** Somebody who signed in with an approver's token. */
@@ -26,6 +37,13 @@ export interface Session {
    * session ends the moment its approver is disabled.
    */
   readonly tokenHash: string;
+  /**
+   * The value every `POST` of this session must repeat in its
+   * `X-Chaperone-CSRF` header. The pages of the session carry it; the cookie
+   * does not, so a request another site makes the browser send has the
+   * cookie and not this.
+   */
+  readonly csrf: string;
   /** When the session stops being one, in milliseconds since the epoch. */
   readonly expiresAt: number;
 }
@@ -58,6 +76,9 @@ export function createSessions(options: SessionsOptions = {}): Sessions {
   if (!Number.isSafeInteger(maxSessions) || maxSessions < 1) {
     throw new RangeError("maxSessions must be a positive integer");
   }
+  // The value tied to a session is made from its id with a key that never leaves this
+  // process: whoever does not hold the session cannot work it out.
+  const key = randomBytes(SESSION_ID_BYTES);
   // In the order they began: the first one is the oldest.
   const sessions = new Map<string, Session>();
 
@@ -92,6 +113,7 @@ export function createSessions(options: SessionsOptions = {}): Sessions {
         id,
         approver,
         tokenHash,
+        csrf: createHmac("sha256", key).update(id).digest("base64url"),
         expiresAt: now() + SESSION_TTL_MS,
       });
       sessions.set(id, session);
@@ -134,6 +156,18 @@ export function sessionIdOf(cookieHeader: string | undefined): string | undefine
     .map((pair) => pair.slice(SESSION_COOKIE.length + 1));
   const [value] = values;
   return values.length === 1 && value !== undefined && SESSION_ID.test(value) ? value : undefined;
+}
+
+/**
+ * Whether a request's `X-Chaperone-CSRF` header holds the value tied to the
+ * session. Anything but one header with exactly that value is a no; the
+ * comparison takes the same time whatever the header holds.
+ */
+export function csrfMatches(session: Session, header: unknown): boolean {
+  if (typeof header !== "string" || !SESSION_ID.test(header) || !SESSION_ID.test(session.csrf)) {
+    return false;
+  }
+  return timingSafeEqual(Buffer.from(header, "ascii"), Buffer.from(session.csrf, "ascii"));
 }
 
 /** The `Set-Cookie` value that hands a session id to the browser. */

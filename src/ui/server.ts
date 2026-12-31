@@ -7,6 +7,8 @@ import type { Logger } from "../logging/index.js";
 import { StoreError } from "../store/index.js";
 import type { Store } from "../store/index.js";
 import { PROBLEMS, sendPlainProblem, sendProblem } from "./context.js";
+import { createLoginLimiter } from "./login-limit.js";
+import { isKnownHost, isOwnOrigin, knownAddresses } from "./origin.js";
 import type { ApiProblem, UiContext } from "./context.js";
 import { registerApiRoutes } from "./routes/api.js";
 import { registerPageRoutes } from "./routes/pages.js";
@@ -15,6 +17,21 @@ import type { Sessions } from "./sessions.js";
 
 /** The largest request body the server reads, in bytes. */
 export const MAX_BODY_BYTES = 16_384;
+
+/**
+ * What every answer carries, whatever it is. A page may load its script and
+ * its style sheet from this server only, runs nothing written in the page
+ * itself, cannot be shown inside another page, and cannot send a form
+ * anywhere else; the browser does not guess content types, tells no other
+ * site where a link came from, and keeps no copy of an answer.
+ */
+export const SECURITY_HEADERS: Readonly<Record<string, string>> = Object.freeze({
+  "content-security-policy":
+    "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "no-referrer",
+  "cache-control": "no-store",
+});
 
 /** How often approvals that ran out are recorded as expired, in milliseconds. */
 export const EXPIRY_SWEEP_INTERVAL_MS = 30_000;
@@ -36,6 +53,15 @@ export interface UiServerOptions {
   readonly newAuditId?: (() => string) | undefined;
   /** How many sessions are kept at once. */
   readonly maxSessions?: number | undefined;
+  /** How many addresses the limit on attempts to sign in remembers at once. */
+  readonly maxLoginClients?: number | undefined;
+  /**
+   * The address approvers are told to open (`approval.notify.ui_base_url`).
+   * Its host name is one the server answers to, and its origin one its pages
+   * may be loaded from. Without it the server answers to IP addresses and to
+   * `localhost` only.
+   */
+  readonly baseUrl?: string | undefined;
 }
 
 export interface UiServer {
@@ -117,9 +143,11 @@ export function createUiServer(options: UiServerOptions): UiServer {
     random: options.random,
     maxSessions: options.maxSessions,
   });
+  const known = knownAddresses(options.baseUrl);
   const context: UiContext = {
     store: options.store,
     sessions,
+    logins: createLoginLimiter({ now: clock, maxClients: options.maxLoginClients }),
     now: () => new Date(clock()),
     grantTtlSeconds: options.grantTtlSeconds,
     forbidSelfApproval: options.forbidSelfApproval,
@@ -133,12 +161,31 @@ export function createUiServer(options: UiServerOptions): UiServer {
     bodyLimit: MAX_BODY_BYTES,
     // An address that cannot be decoded is answered here: the default answer repeats it.
     frameworkErrors: (_error, request, reply) => {
-      void answer(request, reply, PROBLEMS.badRequest);
+      void answer(request, reply.headers(SECURITY_HEADERS), PROBLEMS.badRequest);
     },
   });
 
+  // Before anything else is looked at: the headers every answer carries, then who the
+  // request thinks it is talking to, then which site's page made it.
+  app.addHook("onRequest", (request, reply, done) => {
+    void reply.headers(SECURITY_HEADERS);
+    if (!isKnownHost(request.headers.host, known)) {
+      void answer(request, reply, PROBLEMS.unknownHost);
+      return;
+    }
+    if (
+      request.method !== "GET" &&
+      request.method !== "HEAD" &&
+      !isOwnOrigin(request.headers.origin, request.headers.host, known)
+    ) {
+      void answer(request, reply, PROBLEMS.foreignOrigin);
+      return;
+    }
+    done();
+  });
+
   // Every address the server knows, as a pattern: `:name` stands for one segment.
-  const known = new Map<RegExp, Set<string>>();
+  const routes = new Map<RegExp, Set<string>>();
   const patterns = new Map<string, RegExp>();
   app.addHook("onRoute", (route) => {
     const source = route.url
@@ -149,8 +196,8 @@ export function createUiServer(options: UiServerOptions): UiServer {
       .join("/");
     const pattern = patterns.get(source) ?? new RegExp(`^${source}$`);
     patterns.set(source, pattern);
-    const methods = known.get(pattern) ?? new Set<string>();
-    known.set(pattern, methods);
+    const methods = routes.get(pattern) ?? new Set<string>();
+    routes.set(pattern, methods);
     for (const method of [route.method].flat()) {
       methods.add(method);
     }
@@ -161,7 +208,7 @@ export function createUiServer(options: UiServerOptions): UiServer {
 
   app.setNotFoundHandler((request, reply) => {
     const path = pathOf(request);
-    for (const [pattern, methods] of known) {
+    for (const [pattern, methods] of routes) {
       if (pattern.test(path)) {
         void reply.header("allow", [...methods].sort().join(", "));
         return answer(request, reply, PROBLEMS.methodNotAllowed);

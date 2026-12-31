@@ -2,6 +2,7 @@ import type { FastifyReply, FastifyRequest } from "fastify";
 
 import type { Logger } from "../logging/index.js";
 import type { Approver, Store } from "../store/index.js";
+import type { LoginLimiter } from "./login-limit.js";
 import type { Session, Sessions } from "./sessions.js";
 import { sessionIdOf } from "./sessions.js";
 
@@ -9,6 +10,8 @@ import { sessionIdOf } from "./sessions.js";
 export interface UiContext {
   readonly store: Store;
   readonly sessions: Sessions;
+  /** Counts the attempts to sign in of each address. */
+  readonly logins: LoginLimiter;
   /** The time, read once per request. */
   readonly now: () => Date;
   /** How long a call may be forwarded after it is approved: `approval.grant_ttl_seconds`. */
@@ -67,6 +70,18 @@ export const PROBLEMS = {
     error: "invalid_token",
     message: "This is not the token of an approver who may sign in.",
   },
+  csrf: {
+    status: 403,
+    error: "csrf_check_failed",
+    message:
+      "The request does not carry the X-Chaperone-CSRF header this session expects. " +
+      "Reload the page and try again. Nothing was changed.",
+  },
+  foreignOrigin: {
+    status: 403,
+    error: "foreign_origin",
+    message: "The request was made by a page of another site. Nothing was changed.",
+  },
   approverNotAllowed: {
     status: 403,
     error: "approver_not_allowed",
@@ -97,6 +112,18 @@ export const PROBLEMS = {
     status: 415,
     error: "unsupported_media_type",
     message: "The request body must be JSON.",
+  },
+  unknownHost: {
+    status: 421,
+    error: "unknown_host",
+    message:
+      "The request names a host this server does not answer to. Open the interface by its " +
+      "IP address, as localhost, or under the name of approval.notify.ui_base_url.",
+  },
+  tooManyAttempts: {
+    status: 429,
+    error: "too_many_attempts",
+    message: "Too many attempts to sign in from this address. Wait a minute and try again.",
   },
   invalid: {
     status: 422,

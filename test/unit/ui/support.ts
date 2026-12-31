@@ -4,7 +4,12 @@ import type { LightMyRequestResponse } from "fastify";
 import { approverTokenHash } from "../../../src/approval/index.js";
 import { createMemoryStore } from "../../../src/store/index.js";
 import type { AuditEventInput, NewApproval, Store } from "../../../src/store/index.js";
-import { createUiServer, SESSION_COOKIE } from "../../../src/ui/index.js";
+import {
+  createUiServer,
+  CSRF_HEADER,
+  SESSION_COOKIE,
+  SIGN_IN_CSRF,
+} from "../../../src/ui/index.js";
 import type { UiServer, UiServerOptions } from "../../../src/ui/index.js";
 
 export const NOW = 1_800_000_000_000;
@@ -69,7 +74,20 @@ export interface TestServer {
   /** Signs in and resolves with the `Cookie` header of the session. */
   readonly signIn: (tokenText?: string) => Promise<string>;
   readonly get: (url: string, cookie?: string) => Promise<LightMyRequestResponse>;
-  readonly post: (url: string, body?: unknown, cookie?: string) => Promise<LightMyRequestResponse>;
+  /**
+   * Sends what the interface's own script would: with the header a request to
+   * sign in carries, or with the value tied to the session of `cookie` when
+   * that session was begun with `signIn`. `headers` adds to these or replaces
+   * them.
+   */
+  readonly post: (
+    url: string,
+    body?: unknown,
+    cookie?: string,
+    headers?: Readonly<Record<string, string>>,
+  ) => Promise<LightMyRequestResponse>;
+  /** The value tied to the session of a cookie `signIn` gave. */
+  readonly csrfOf: (cookie: string) => string;
 }
 
 /**
@@ -110,13 +128,18 @@ export async function testServer(
   const get: TestServer["get"] = (url, cookie) =>
     server.app.inject({ method: "GET", url, headers: cookie === undefined ? {} : { cookie } });
   // A body that is text is sent as it is, as JSON text; anything else is serialized.
-  const post: TestServer["post"] = (url, body, cookie) =>
+  const values = new Map<string, string>();
+  const csrf = (url: string, cookie: string | undefined): string | undefined =>
+    url === "/api/login" ? SIGN_IN_CSRF : values.get(cookie ?? "");
+  const post: TestServer["post"] = (url, body, cookie, headers = {}) =>
     server.app.inject({
       method: "POST",
       url,
       headers: {
         ...(cookie === undefined ? {} : { cookie }),
         ...(typeof body === "string" ? { "content-type": "application/json" } : {}),
+        ...(csrf(url, cookie) === undefined ? {} : { [CSRF_HEADER]: csrf(url, cookie) }),
+        ...headers,
       },
       ...(body === undefined ? {} : { payload: body as object }),
     });
@@ -135,10 +158,19 @@ export async function testServer(
       if (response.statusCode !== 200) {
         throw new Error(`sign-in answered ${String(response.statusCode)}`);
       }
-      return cookieOf(response);
+      const cookie = cookieOf(response);
+      values.set(cookie, response.json<{ csrf: string }>().csrf);
+      return cookie;
     },
     get,
     post,
+    csrfOf: (cookie) => {
+      const value = values.get(cookie);
+      if (value === undefined) {
+        throw new Error("no session was begun with this cookie");
+      }
+      return value;
+    },
   };
 }
 

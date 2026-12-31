@@ -388,6 +388,17 @@ postgres` it exits with 78, saying to run `chaperone db migrate`, on a schema th
   `127.0.0.1` by default and refuses any address beyond this machine without
   `--i-understand-no-tls`. Like `run`, it never migrates the database and exits with 78 on a
   schema at another version.
+- Protection of the web interface against other web pages and against guessing. Every `POST`
+  to its API must carry an `X-Chaperone-CSRF` header with the value tied to the session
+  (`sign-in` on the request that signs in), or it is answered `403`; the pages carry the
+  value and `POST /api/login` returns it. A `POST` whose `Origin` is not the address it was
+  sent to or the one of `approval.notify.ui_base_url` is answered `403`, and a request whose
+  `Host` is not an IP address, `localhost` or the host name of that setting is answered
+  `421`. Every answer carries
+  `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
+  `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and
+  `Cache-Control: no-store`. An address may try to sign in five times a minute; the sixth
+  attempt is answered `429` with `Retry-After`.
 
 ### Fixed
 

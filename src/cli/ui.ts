@@ -121,6 +121,7 @@ export function uiCommand(options: UiCommandOptions, deps: UiDeps): Promise<numb
       osUser: osUserOf(deps),
       now: deps.now,
       newAuditId: deps.newAuditId,
+      baseUrl: config.approval.notify?.uiBaseUrl,
     });
 
     let stop: (code: number) => void = () => undefined;

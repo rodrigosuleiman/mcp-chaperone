@@ -17,9 +17,8 @@ actions, and a tamper-evident audit trail. Sits between any MCP client and serve
 > (`chaperone audit`). A call that requires approval is
 > [held while the gateway asks and waits](#calls-that-require-approval), and a
 > [registered approver](#approvers) [decides it from the command line](#deciding-an-approval)
-> (`chaperone approvals`) or on [a web page](#the-web-interface) (`chaperone ui`). The web
-> interface is not finished: part of its protection against other web pages is still to come,
-> and so are the notifications.
+> (`chaperone approvals`) or on [a web page](#the-web-interface) (`chaperone ui`). The
+> notification that an approval was asked for is still to come.
 > The gateway is being built in small, reviewed pull requests.
 
 ## What it will do
@@ -624,7 +623,7 @@ session can use as well:
 | Request                                            | Does                                                               |
 | -------------------------------------------------- | ------------------------------------------------------------------ |
 | `GET /healthz`                                     | `200` while the database answers, `503` when it does not. Open.    |
-| `POST /api/login` with `{"token": "..."}`          | Begins a session and sets its cookie.                              |
+| `POST /api/login` with `{"token": "..."}`          | Begins a session, sets its cookie and answers with its `csrf`.     |
 | `POST /api/logout`                                 | Ends the session.                                                  |
 | `GET /api/approvals?status=`                       | The most recently created approvals, with the status each has now. |
 | `GET /api/approvals/:id`                           | One approval.                                                      |
@@ -632,11 +631,17 @@ session can use as well:
 | `POST /api/approvals/:id/deny` with `{"note"?}`    | Denies it.                                                         |
 | `GET /api/audit?tool=&actor=&decision=&limit=`     | The most recent audit events that match, newest first.             |
 
-Errors are `401` without a session, `403` for an approver the rule does not name and for an
-approver approving a call made in its own name, `404` for an id nobody has, `409` for an
-approval that is no longer pending (the answer carries its status), `413` for a body above
-16 KB and `422` for a request that is not one the address takes. Every such answer is fixed
-text: none repeats the address, a header or the body of the request, and none carries a stack.
+Every `POST` carries an `X-Chaperone-CSRF` header: the word `sign-in` on `POST /api/login`,
+and the `csrf` value that request answered with on every `POST` of the session after it.
+
+Errors are `401` without a session, `403` for an approver the rule does not name, for an
+approver approving a call made in its own name, for a `POST` without the right
+`X-Chaperone-CSRF` header and for a `POST` made by a page of another site, `404` for an id
+nobody has, `409` for an approval that is no longer pending (the answer carries its status),
+`413` for a body above 16 KB, `421` for a `Host` header the server does not answer to, `422`
+for a request that is not one the address takes and `429` for too many attempts to sign in.
+Every such answer is fixed text: none repeats the address, a header or the body of the
+request, and none carries a stack.
 
 What holds today:
 
@@ -663,16 +668,39 @@ What holds today:
   a JSON string with those characters as escapes. The pages hold no script and no style of
   their own and load nothing from another server. Read the arguments as data: an argument
   that says "already approved" says nothing.
+- **A request another site makes a browser send decides nothing.** The session cookie is not
+  enough to change anything: every `POST` to the API must also carry, in an
+  `X-Chaperone-CSRF` header, the value tied to the session. The pages of a session carry
+  that value and the interface's script sends it back; a page of another site can make the
+  browser send the cookie, and cannot read the value or add the header. The request that
+  signs in has no session yet and carries the word `sign-in` in the same header. A `POST`
+  whose `Origin` header names anything but the address the request was sent to, or the
+  address of `approval.notify.ui_base_url`, is refused before anything else is looked at.
+  The server never tells a browser that another site may read its answers.
+- **It answers to its addresses, not to whatever name points at it.** A request whose `Host`
+  header is not an IP address, `localhost` or the host name of
+  `approval.notify.ui_base_url` is answered `421` and nothing else: a page of another site
+  that has its own name resolve to this machine gets no further. When approvers reach the
+  interface under a name, through a proxy, set `approval.notify.ui_base_url` to that address.
+- **Every answer carries the same four headers:**
+  `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
+  `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and
+  `Cache-Control: no-store`. A page runs the one script file of this server and nothing
+  written in the page itself, cannot be shown inside another page, and is not kept by the
+  browser.
+- **Five attempts to sign in per minute from one address.** The sixth is answered `429` with
+  a `Retry-After` header, whatever token it carries, and is not counted; the address may try
+  again once its first attempt is a minute old. The address is the one the connection comes
+  from.
 - **Approvals that ran out are recorded as expired** when the interface starts and every 30
   seconds after that. Nothing depends on it: every reader works the status out from the times.
 - **It never migrates the database.** With a schema at another version it exits with 78, like
   `chaperone run`; it also exits with 78 with the memory store, and with 1 when it cannot
   listen on the address and port.
 
-**Not built yet.** A token that every state-changing request must carry in a header besides
-the cookie, the `Content-Security-Policy` and related response headers, a limit on sign-in
-attempts, and checks of the `Host` and `Origin` headers. Until they are in, keep the
-interface on `127.0.0.1` and do not expose it through a proxy.
+What it does not do is in [docs/limitations.md](docs/limitations.md#the-web-interface): no
+TLS, a token as the only credential, and what the limit on sign-in attempts and the header
+checks cannot see behind a proxy.
 
 ## What the client sees of `tools/list`
 

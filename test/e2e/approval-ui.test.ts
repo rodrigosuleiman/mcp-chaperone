@@ -147,13 +147,16 @@ async function stage(scenario: Scenario): Promise<Stage> {
     }
     return Promise.resolve(base !== "");
   });
+  // What the interface's own script sends: a fixed word to sign in, and from then on the
+  // value tied to the session.
   const login = await fetch(`${base}/api/login`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", "x-chaperone-csrf": "sign-in" },
     body: JSON.stringify({ token }),
   });
   expect(login.status).toBe(200);
   const cookie = login.headers.getSetCookie()[0]?.split(";")[0] ?? "";
+  const { csrf } = (await login.json()) as { csrf: string };
 
   const errors: Error[] = [];
   const client = await scenario.connect(
@@ -170,7 +173,7 @@ async function stage(scenario: Scenario): Promise<Stage> {
       post: (path, body) =>
         fetch(`${base}${path}`, {
           method: "POST",
-          headers: { cookie, "content-type": "application/json" },
+          headers: { cookie, "content-type": "application/json", "x-chaperone-csrf": csrf },
           body: JSON.stringify(body),
         }),
     },

@@ -13,6 +13,13 @@ import {
   UI_PORT_TEXT,
 } from "../../../src/cli/ui.js";
 import { createMemoryStore, latestSchemaVersion } from "../../../src/store/index.js";
+import {
+  CSRF_HEADER,
+  LOGIN_ATTEMPTS_PER_WINDOW,
+  LOGIN_WINDOW_MS,
+  SECURITY_HEADERS,
+  SIGN_IN_CSRF,
+} from "../../../src/ui/index.js";
 import type { Store } from "../../../src/store/index.js";
 import { CONFIG_TEXT, fakeProcess, workspace } from "./support.js";
 
@@ -185,11 +192,37 @@ describe("ui: the README", () => {
     expect(README).toContain(address);
   });
 
-  it("says what is not built yet", () => {
+  it("says what a POST must carry, and what every answer carries", () => {
     expect(flat).toContain(
-      "**Not built yet.** A token that every state-changing request must carry in a header " +
-        "besides the cookie, the `Content-Security-Policy` and related response headers, a " +
-        "limit on sign-in attempts, and checks of the `Host` and `Origin` headers.",
+      "Every `POST` carries an `X-Chaperone-CSRF` header: the word `" +
+        SIGN_IN_CSRF +
+        "` on `POST /api/login`, and the `csrf` value that request answered with on every " +
+        "`POST` of the session after it.",
     );
+    expect(CSRF_HEADER).toBe("x-chaperone-csrf");
+    for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+      expect(flat.toLowerCase()).toContain(`\`${name}: ${value.toLowerCase()}\``);
+    }
+  });
+
+  it("says how many attempts to sign in an address has, and what the server answers to", () => {
+    expect(LOGIN_ATTEMPTS_PER_WINDOW).toBe(5);
+    expect(LOGIN_WINDOW_MS).toBe(60_000);
+    expect(flat).toContain("**Five attempts to sign in per minute from one address.**");
+    expect(flat).toContain(
+      "A request whose `Host` header is not an IP address, `localhost` or the host name of " +
+        "`approval.notify.ui_base_url` is answered `421`",
+    );
+    expect(flat).toContain("`421` for a `Host` header the server does not answer to");
+    expect(flat).toContain("`429` for too many attempts to sign in");
+  });
+
+  it("no longer says that the protection against other pages is missing", () => {
+    const section = README.slice(
+      README.indexOf("## The web interface"),
+      README.indexOf("## What the client sees of `tools/list`"),
+    );
+    expect(section).not.toContain("Not built yet");
+    expect(section).toContain("(docs/limitations.md#the-web-interface)");
   });
 });

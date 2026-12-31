@@ -5,7 +5,9 @@
 import { spawn, spawnSync } from "node:child_process";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { request as httpRequest } from "node:http";
+import type { IncomingHttpHeaders } from "node:http";
+import { connect, createServer } from "node:net";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -67,34 +69,122 @@ function pending(n: number, createdAt: Date, changes: Partial<NewApproval> = {})
   };
 }
 
-/** What a browser keeps between requests: the session cookie. */
+const CSRF_META = /<meta name="chaperone-csrf" content="([A-Za-z0-9_-]{43})">/;
+
+/**
+ * What a browser keeps between requests, and what the interface's script does with it: the
+ * session cookie, and the value the pages of the session carry, sent back in the
+ * `X-Chaperone-CSRF` header of every `POST`.
+ */
 interface Browser {
   readonly get: (path: string) => Promise<Response>;
   readonly post: (path: string, body?: unknown) => Promise<Response>;
   readonly signIn: (tokenText: string) => Promise<Response>;
+  /** The session cookie, as a `Cookie` header. */
+  readonly cookie: () => string;
+  /** The value the pages of the session carry. */
+  readonly csrf: () => string;
 }
 
 function browser(base: string): Browser {
   let cookie: string | undefined;
+  // A page with nobody signed in carries no value, and the script sends this word.
+  let csrf = "sign-in";
   const headers = (): Record<string, string> => (cookie === undefined ? {} : { cookie });
+  const get: Browser["get"] = (path) =>
+    fetch(`${base}${path}`, { redirect: "manual", headers: headers() });
   const post: Browser["post"] = (path, body) =>
     fetch(`${base}${path}`, {
       method: "POST",
       redirect: "manual",
-      headers: { ...headers(), "content-type": "application/json" },
+      headers: { ...headers(), "content-type": "application/json", "x-chaperone-csrf": csrf },
       body: JSON.stringify(body ?? {}),
     });
   return {
-    get: (path) => fetch(`${base}${path}`, { redirect: "manual", headers: headers() }),
+    get,
     post,
     signIn: async (tokenText) => {
+      csrf = "sign-in";
       const response = await post("/api/login", { token: tokenText });
       const [set] = response.headers.getSetCookie();
       cookie = set?.split(";")[0];
+      if (response.status === 200) {
+        // Where the script goes after signing in: the page that carries the session's value.
+        csrf = CSRF_META.exec(await (await get("/")).text())?.[1] ?? "";
+      }
       return response;
     },
+    cookie: () => cookie ?? "",
+    csrf: () => csrf,
   };
 }
+
+interface Answer {
+  readonly status: number;
+  readonly headers: IncomingHttpHeaders;
+  readonly body: string;
+}
+
+/** One request with exactly these headers: `fetch` chooses `Host` and `Origin` by itself. */
+function send(
+  base: string,
+  method: string,
+  path: string,
+  headers: Readonly<Record<string, string>> = {},
+  body?: unknown,
+): Promise<Answer> {
+  const text = body === undefined ? undefined : JSON.stringify(body);
+  return new Promise((resolve, reject) => {
+    const request = httpRequest(
+      `${base}${path}`,
+      {
+        method,
+        headers: {
+          ...(text === undefined ? {} : { "content-type": "application/json" }),
+          ...headers,
+        },
+      },
+      (response) => {
+        const chunks: Buffer[] = [];
+        response.on("data", (chunk: Buffer) => chunks.push(chunk));
+        response.on("end", () => {
+          resolve({
+            status: response.statusCode ?? 0,
+            headers: response.headers,
+            body: Buffer.concat(chunks).toString("utf8"),
+          });
+        });
+        response.on("error", reject);
+      },
+    );
+    request.on("error", reject);
+    request.end(text);
+  });
+}
+
+/** What the server answers to bytes written to its socket as they are; resolves when it closes the connection. */
+function sendRaw(base: string, bytes: string): Promise<string> {
+  const { hostname, port } = new URL(base);
+  return new Promise((resolve, reject) => {
+    const socket = connect(Number(port), hostname, () => {
+      socket.write(bytes);
+    });
+    const chunks: Buffer[] = [];
+    socket.on("data", (chunk: Buffer) => chunks.push(chunk));
+    socket.on("end", () => {
+      resolve(Buffer.concat(chunks).toString("utf8"));
+    });
+    socket.on("error", reject);
+  });
+}
+
+const SECURITY_HEADERS = {
+  "content-security-policy":
+    "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "no-referrer",
+  "cache-control": "no-store",
+};
 
 describe("chaperone ui in this process, over a store in memory", () => {
   const POSTGRES_CONFIG = CONFIG_TEXT.replace(
@@ -327,6 +417,71 @@ describe("chaperone ui in this process, over a store in memory", () => {
     process.stderrStream.destroy(new Error("EPIPE"));
     expect((await fetch(`${base}/healthz`)).status).toBe(200);
     expect(process.exits).toEqual([]);
+  });
+
+  it("UI-12: the sixth attempt to sign in from an address within a minute is answered 429", async () => {
+    const { base, store } = await start();
+    await store.createApproval(pending(1, new Date(NOW - 60_000)));
+    const stranger = browser(base);
+    for (let n = 0; n < 5; n += 1) {
+      expect((await stranger.signIn(token(9))).status).toBe(401);
+    }
+    const maria = browser(base);
+    const refused = await maria.signIn(token(1));
+    expect(refused.status).toBe(429);
+    expect(refused.headers.get("retry-after")).toBe("60");
+    expect(refused.headers.getSetCookie()).toEqual([]);
+    expect(await refused.json()).toEqual({
+      error: "too_many_attempts",
+      message: "Too many attempts to sign in from this address. Wait a minute and try again.",
+    });
+    expect((await maria.get("/api/approvals")).status).toBe(401);
+    // Everything else is still answered.
+    expect((await fetch(`${base}/healthz`)).status).toBe(200);
+    expect((await fetch(`${base}/login`)).status).toBe(200);
+  });
+
+  it("UI-49: answers to the name of approval.notify.ui_base_url, and to no other name", async () => {
+    const memory = createMemoryStore({ now: () => new Date(NOW) });
+    const process = fakeProcess({ openStore: () => memory });
+    const configured = `${POSTGRES_CONFIG}approval:\n  notify:\n    ui_base_url: https://approvals.example.test/\n`;
+    const done = main(["ui", "--port", "0", "--config", files.config(configured)], process.deps);
+    let base = "";
+    await until(() => {
+      base = ADDRESS.exec(process.stdout())?.[1] ?? "";
+      return Promise.resolve(base !== "");
+    });
+    try {
+      for (const [host, status] of [
+        ["approvals.example.test", 200],
+        ["approvals.example.test:8443", 200],
+        ["localhost:8787", 200],
+        ["other.example.test", 421],
+        ["example.test", 421],
+      ] as const) {
+        expect((await send(base, "GET", "/login", { host })).status).toBe(status);
+      }
+      // A page loaded from the base address may post, though the request arrives under another host.
+      const fromBase = await send(
+        base,
+        "POST",
+        "/api/login",
+        { origin: "https://approvals.example.test", "x-chaperone-csrf": "sign-in" },
+        { token: token(9) },
+      );
+      expect(fromBase.status).toBe(401);
+      const fromElsewhere = await send(
+        base,
+        "POST",
+        "/api/login",
+        { origin: "https://other.example.test", "x-chaperone-csrf": "sign-in" },
+        { token: token(9) },
+      );
+      expect(fromElsewhere.status).toBe(403);
+    } finally {
+      process.signal("SIGTERM");
+      expect(await done).toBe(0);
+    }
   });
 });
 
@@ -708,6 +863,185 @@ describe.skipIf(DATABASE === undefined)("chaperone ui, the compiled binary", () 
       { id: approvalId(1), status: "denied", decided_by: "alice" },
       { id: approvalId(2), status: "approved", decided_by: "joao" },
     ]);
+  });
+
+  it("UI-13, UI-14, UI-49, UI-50: a request another site could make a browser send decides nothing", async () => {
+    const mariaToken = register("maria");
+    const joaoToken = register("joao");
+    await store.createApproval(pending(1, new Date(Date.now() - 60_000)));
+    const ui = await startUi();
+    const maria = browser(ui.base);
+    expect((await maria.signIn(mariaToken)).status).toBe(200);
+    const joao = browser(ui.base);
+    expect((await joao.signIn(joaoToken)).status).toBe(200);
+    expect(maria.csrf()).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(joao.csrf()).not.toBe(maria.csrf());
+
+    const approve = `/api/approvals/${approvalId(1)}/approve`;
+    const host = new URL(ui.base).host;
+    const own = { cookie: maria.cookie(), "x-chaperone-csrf": maria.csrf() };
+    const refusals: [string, Record<string, string>, number, string][] = [
+      ["no CSRF header", { cookie: maria.cookie() }, 403, "csrf_check_failed"],
+      [
+        "the value of another session",
+        { cookie: maria.cookie(), "x-chaperone-csrf": joao.csrf() },
+        403,
+        "csrf_check_failed",
+      ],
+      [
+        "the word a request to sign in carries",
+        { cookie: maria.cookie(), "x-chaperone-csrf": "sign-in" },
+        403,
+        "csrf_check_failed",
+      ],
+      [
+        "a page of another site",
+        { ...own, origin: "https://attacker.example" },
+        403,
+        "foreign_origin",
+      ],
+      [
+        "this host on another port",
+        { ...own, origin: "http://127.0.0.1:1" },
+        403,
+        "foreign_origin",
+      ],
+      ["a page with no origin", { ...own, origin: "null" }, 403, "foreign_origin"],
+      ["a name that resolves here", { ...own, host: "attacker.example" }, 421, "unknown_host"],
+      [
+        "a name that resolves here, and its own origin",
+        { ...own, host: "attacker.example", origin: "http://attacker.example" },
+        421,
+        "unknown_host",
+      ],
+    ];
+    for (const [what, headers, status, error] of refusals) {
+      const answer = await send(ui.base, "POST", approve, headers, { note: what });
+      expect([what, answer.status]).toEqual([what, status]);
+      expect((JSON.parse(answer.body) as { error: string }).error).toBe(error);
+      expect(answer.headers).toMatchObject(SECURITY_HEADERS);
+      expect(answer.headers["access-control-allow-origin"]).toBeUndefined();
+    }
+    // A request that names no host at all, which only HTTP/1.0 allows.
+    const hostless = await sendRaw(ui.base, "GET /login HTTP/1.0\r\n\r\n");
+    expect(hostless).toMatch(/^HTTP\/1\.1 421 /);
+    expect(hostless).not.toContain("<form");
+    // Signing in is refused in the same ways, and begins no session.
+    for (const headers of [
+      {},
+      { "x-chaperone-csrf": "sign-in", origin: "https://attacker.example" },
+      { "x-chaperone-csrf": "sign-in", host: "attacker.example" },
+    ]) {
+      const answer = await send(ui.base, "POST", "/api/login", headers, { token: mariaToken });
+      expect([403, 421]).toContain(answer.status);
+      expect(answer.headers["set-cookie"]).toBeUndefined();
+    }
+    const untouched = await schema.admin.query("SELECT status FROM approvals");
+    expect(untouched.rows).toEqual([{ status: "pending" }]);
+    const trail = await schema.admin.query("SELECT count(*)::int AS events FROM audit_events");
+    expect(trail.rows).toEqual([{ events: 0 }]);
+
+    // The same request from the interface's own page goes through: as the browser sends it,
+    // with the origin of the page, under this host or under localhost.
+    const decided = await send(
+      ui.base,
+      "POST",
+      approve,
+      { ...own, origin: `http://${host}` },
+      { note: "from the page" },
+    );
+    expect(decided.status).toBe(200);
+    await store.createApproval(pending(2, new Date(Date.now() - 60_000)));
+    const port = new URL(ui.base).port;
+    const asLocalhost = await send(
+      ui.base,
+      "POST",
+      `/api/approvals/${approvalId(2)}/deny`,
+      { ...own, host: `localhost:${port}`, origin: `http://localhost:${port}` },
+      {},
+    );
+    expect(asLocalhost.status).toBe(200);
+    const rows = await schema.admin.query(
+      "SELECT id::text, status, decided_by, decision_note FROM approvals ORDER BY id",
+    );
+    expect(rows.rows).toEqual([
+      {
+        id: approvalId(1),
+        status: "approved",
+        decided_by: "maria",
+        decision_note: "from the page",
+      },
+      { id: approvalId(2), status: "denied", decided_by: "maria", decision_note: null },
+    ]);
+  });
+
+  it("UI-31 to UI-39: what a caller put in a call is text on every page, and every answer carries the headers", async () => {
+    const tokenOf = register("maria");
+    const hostile =
+      '<script>alert(1)</script>"><img src=x onerror=alert(1)></script>javascript:alert(1)';
+    for (const n of [1, 2]) {
+      await store.createApproval(
+        pending(n, new Date(Date.now() - 60_000), {
+          actor: hostile,
+          upstream: hostile,
+          tool: hostile,
+          ruleId: hostile,
+          reason: hostile,
+          argsRedacted: { [hostile]: hostile, list: [hostile] },
+        }),
+      );
+    }
+    const ui = await startUi();
+    const maria = browser(ui.base);
+    expect((await maria.signIn(tokenOf)).status).toBe(200);
+    const denied = await maria.post(`/api/approvals/${approvalId(1)}/deny`, { note: hostile });
+    expect(denied.status).toBe(200);
+
+    const login = await send(ui.base, "GET", "/login");
+    expect(login.status).toBe(200);
+    expect(login.headers).toMatchObject(SECURITY_HEADERS);
+    for (const path of [
+      "/",
+      `/approvals/${approvalId(1)}`,
+      `/approvals/${approvalId(2)}`,
+      "/history",
+      "/audit",
+    ]) {
+      const page = await send(ui.base, "GET", path, { cookie: maria.cookie() });
+      expect([path, page.status]).toEqual([path, 200]);
+      expect(page.headers["content-type"]).toBe("text/html; charset=utf-8");
+      expect(page.headers).toMatchObject(SECURITY_HEADERS);
+      const html = page.body;
+      expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+      expect(html).not.toContain("<script>");
+      expect(html).not.toContain("<img");
+      expect(html.match(/<script[^>]*>[^<]*<\/script>/g)).toEqual([
+        '<script src="/static/app.js" defer></script>',
+      ]);
+      expect(html.match(/<\/script/g)).toHaveLength(1);
+      expect(html).not.toMatch(/\son[a-z]+\s*=/i);
+      expect(html).not.toMatch(/<style\b|\sstyle\s*=/i);
+      const addresses = [...html.matchAll(/\s(?:href|src|action)="([^"]*)"/g)].map((match) =>
+        String(match[1]),
+      );
+      for (const address of addresses) {
+        expect(address).toMatch(/^\/[a-z0-9/.-]*$/);
+      }
+    }
+    for (const path of [
+      "/static/app.js",
+      "/static/style.css",
+      "/healthz",
+      "/api/approvals",
+      "/nothing",
+    ]) {
+      const answer = await send(ui.base, "GET", path);
+      expect(answer.headers).toMatchObject(SECURITY_HEADERS);
+    }
+    // Bytes that are not a request at all are answered without a page, a script or a cookie.
+    const noise = await sendRaw(ui.base, "<script>alert(1)</script>\r\n\r\n");
+    expect(noise).toMatch(/^HTTP\/1\.1 400 /);
+    expect(noise).not.toContain("<script>");
   });
 
   it("UI-07: a disabled approver cannot sign in, and a session ends when its approver is disabled", async () => {

@@ -33,11 +33,15 @@ export const APP_JS = `"use strict";
   var UNREACHABLE = "The server could not be reached. Nothing was sent.";
   var UNREADABLE = "The server gave an answer that could not be read.";
 
+  // The value tied to the session, which the page carries once somebody is signed in.
+  var meta = document.querySelector('meta[name="chaperone-csrf"]');
+  var csrf = meta ? meta.getAttribute("content") : "sign-in";
+
   function post(path, body) {
     return fetch(path, {
       method: "POST",
       credentials: "same-origin",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-Chaperone-CSRF": csrf },
       body: JSON.stringify(body),
     }).then(function (response) {
       return response.json().then(

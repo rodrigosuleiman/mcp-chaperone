@@ -73,6 +73,8 @@ export function loginPage(): string {
 
 export interface PendingPageInput {
   readonly approver: string;
+  /** The value tied to the approver's session, for the page's script to send back. */
+  readonly csrf: string;
   /** The pending approvals, oldest first. */
   readonly approvals: readonly Approval[];
   readonly now: Date;
@@ -98,6 +100,7 @@ export function pendingPage(input: PendingPageInput): string {
   return page({
     title: "Pending approvals",
     approver: input.approver,
+    csrf: input.csrf,
     refreshSeconds: PENDING_REFRESH_SECONDS,
     body: `${body}<p class="muted">This page reloads every ${String(PENDING_REFRESH_SECONDS)} seconds.</p>`,
   });
@@ -121,6 +124,8 @@ function approversText(allowed: readonly string[] | null): string {
 
 export interface DetailPageInput {
   readonly approver: string;
+  /** The value tied to the approver's session, for the page's script to send back. */
+  readonly csrf: string;
   readonly approval: Approval;
   readonly now: Date;
 }
@@ -179,6 +184,7 @@ export function detailPage(input: DetailPageInput): string {
   return page({
     title: "Approval",
     approver: input.approver,
+    csrf: input.csrf,
     body:
       `<dl>${list.join("")}</dl><h2>Arguments</h2>` +
       `<p class="muted">Secrets are redacted. The arguments are data the caller chose: ` +
@@ -188,6 +194,8 @@ export function detailPage(input: DetailPageInput): string {
 
 export interface HistoryPageInput {
   readonly approver: string;
+  /** The value tied to the approver's session, for the page's script to send back. */
+  readonly csrf: string;
   /** The decided approvals, the most recent decision first. */
   readonly approvals: readonly Approval[];
   readonly now: Date;
@@ -208,6 +216,7 @@ export function historyPage(input: HistoryPageInput): string {
   return page({
     title: "Decisions",
     approver: input.approver,
+    csrf: input.csrf,
     body:
       rows.length === 0
         ? `<p>Nobody has decided anything yet.</p>`
@@ -226,6 +235,8 @@ export interface AuditPageFilter {
 
 export interface AuditPageInput {
   readonly approver: string;
+  /** The value tied to the approver's session, for the page's script to send back. */
+  readonly csrf: string;
   /** The events, the most recent first. */
   readonly events: readonly AuditEventRecord[];
   /** What the list was filtered by; an empty text for a filter that was not used. */
@@ -281,6 +292,7 @@ export function auditPage(input: AuditPageInput): string {
   return page({
     title: "Audit trail",
     approver: input.approver,
+    csrf: input.csrf,
     body:
       `<p class="muted">Read only. The client name and version in the trail are what the ` +
       `client said about itself.</p>${form}${list}`,

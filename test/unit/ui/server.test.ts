@@ -123,7 +123,10 @@ describe("signing in", () => {
     const { post, get, server } = await testServer();
     const response = await post("/api/login", { token: token(1) });
     expect(response.statusCode).toBe(200);
-    expect(response.json()).toEqual({ approver: "maria" });
+    expect(response.json()).toEqual({
+      approver: "maria",
+      csrf: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/) as string,
+    });
     const header = String(response.headers["set-cookie"]);
     expect(header).toMatch(
       /^chaperone_session=[A-Za-z0-9_-]{43}; Max-Age=28800; Path=\/; HttpOnly; SameSite=Strict$/,

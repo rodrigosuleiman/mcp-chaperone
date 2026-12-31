@@ -2,12 +2,15 @@ import { describe, expect, it } from "vitest";
 
 import {
   createSessions,
+  CSRF_HEADER,
+  csrfMatches,
   DEFAULT_MAX_SESSIONS,
   SESSION_COOKIE,
   SESSION_ID_BYTES,
   SESSION_TTL_MS,
   sessionCookie,
   sessionIdOf,
+  SIGN_IN_CSRF,
 } from "../../../src/ui/index.js";
 import { clearedSessionCookie } from "../../../src/ui/sessions.js";
 
@@ -43,6 +46,7 @@ describe("sessions", () => {
       id: idOf(7),
       approver: "maria",
       tokenHash: HASH,
+      csrf: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/) as string,
       expiresAt: NOW + 8 * 60 * 60 * 1000,
     });
     expect(Object.isFrozen(session)).toBe(true);
@@ -142,6 +146,72 @@ describe("sessions", () => {
     const first = sessions.begin("maria", HASH);
     expect(() => sessions.begin("joao", HASH)).toThrow(RangeError);
     expect(sessions.find(first.id)?.approver).toBe("maria");
+  });
+});
+
+describe("the value tied to a session", () => {
+  it("is 32 bytes of text of its own: not the id, and not what another session has", () => {
+    const sessions = createSessions({ now: () => NOW, random: counter() });
+    const first = sessions.begin("maria", HASH);
+    const second = sessions.begin("maria", HASH);
+    for (const session of [first, second]) {
+      expect(session.csrf).toMatch(/^[A-Za-z0-9_-]{43}$/);
+      expect(Buffer.from(session.csrf, "base64url")).toHaveLength(32);
+      expect(session.csrf).not.toBe(session.id);
+    }
+    expect(first.csrf).not.toBe(second.csrf);
+  });
+
+  it("cannot be worked out from the id: another process gives the same id another value", () => {
+    const one = createSessions({ now: () => NOW, random: counter() }).begin("maria", HASH);
+    const other = createSessions({ now: () => NOW, random: counter() }).begin("maria", HASH);
+    expect(other.id).toBe(one.id);
+    expect(other.csrf).not.toBe(one.csrf);
+    expect(csrfMatches(one, other.csrf)).toBe(false);
+  });
+
+  it("matches the header that holds exactly it", () => {
+    const sessions = createSessions({ now: () => NOW, random: counter() });
+    const session = sessions.begin("maria", HASH);
+    expect(csrfMatches(session, session.csrf)).toBe(true);
+    expect(CSRF_HEADER).toBe("x-chaperone-csrf");
+    expect(SIGN_IN_CSRF).toBe("sign-in");
+  });
+
+  it.each([
+    ["no header", () => undefined],
+    ["an empty header", () => ""],
+    ["the header given twice", (csrf: string) => [csrf, csrf]],
+    ["the header given twice, as Node joins it", (csrf: string) => `${csrf}, ${csrf}`],
+    ["the value without its last character", (csrf: string) => csrf.slice(0, -1)],
+    ["the value with one more character", (csrf: string) => `${csrf}A`],
+    ["the value with a space before it", (csrf: string) => ` ${csrf}`],
+    ["a value of the right length", () => "A".repeat(43)],
+    ["a value of the right length that is not ASCII", () => "é".repeat(43)],
+    ["the word a request to sign in carries", () => SIGN_IN_CSRF],
+    ["a number", () => 7],
+    ["null", () => null],
+  ])("does not match %s", (_what, header) => {
+    const sessions = createSessions({ now: () => NOW, random: counter() });
+    const session = sessions.begin("maria", HASH);
+    expect(csrfMatches(session, header(session.csrf))).toBe(false);
+  });
+
+  it("does not match the value of another session, or the id of its own", () => {
+    const sessions = createSessions({ now: () => NOW, random: counter() });
+    const maria = sessions.begin("maria", HASH);
+    const joao = sessions.begin("joao", HASH);
+    expect(csrfMatches(maria, joao.csrf)).toBe(false);
+    expect(csrfMatches(joao, maria.csrf)).toBe(false);
+    expect(csrfMatches(maria, maria.id)).toBe(false);
+  });
+
+  it("a session whose value is not one matches nothing, not even that", () => {
+    const sessions = createSessions({ now: () => NOW, random: counter() });
+    const session = sessions.begin("maria", HASH);
+    for (const csrf of ["", "short", "x".repeat(44)]) {
+      expect(csrfMatches({ ...session, csrf }, csrf)).toBe(false);
+    }
   });
 });
 

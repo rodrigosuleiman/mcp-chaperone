@@ -7,6 +7,11 @@ export interface PageOptions {
   readonly body: string;
   /** Name of the approver who is signed in. Without one, the page has no navigation. */
   readonly approver?: string | undefined;
+  /**
+   * The value tied to the session of whoever is signed in. The page's script
+   * reads it here and repeats it in the header of every request it sends.
+   */
+  readonly csrf?: string | undefined;
   /** Reload the page every this many seconds. */
   readonly refreshSeconds?: number | undefined;
 }
@@ -20,6 +25,10 @@ export function page(options: PageOptions): string {
     options.refreshSeconds === undefined
       ? ""
       : `<meta http-equiv="refresh" content="${String(options.refreshSeconds)}">`;
+  const csrf =
+    options.csrf === undefined
+      ? ""
+      : `<meta name="chaperone-csrf" content="${escapeHtml(options.csrf)}">`;
   const navigation =
     options.approver === undefined
       ? ""
@@ -28,7 +37,7 @@ export function page(options: PageOptions): string {
         `<button type="button" id="logout">Sign out</button></nav>`;
   return (
     `<!doctype html>\n<html lang="en"><head><meta charset="utf-8">` +
-    `<meta name="viewport" content="width=device-width, initial-scale=1">${refresh}` +
+    `<meta name="viewport" content="width=device-width, initial-scale=1">${refresh}${csrf}` +
     `<title>${escapeHtml(options.title)} - chaperone</title>` +
     `<link rel="stylesheet" href="/static/style.css">` +
     `<script src="/static/app.js" defer></script></head>` +

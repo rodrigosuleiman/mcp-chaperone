@@ -18,7 +18,14 @@ import {
 import type { AuditEventInput, AuditEventRecord, AuditFilter } from "../../store/index.js";
 import { PROBLEMS, sendProblem, signedIn } from "../context.js";
 import type { SignedIn, UiContext } from "../context.js";
-import { clearedSessionCookie, sessionCookie, sessionIdOf } from "../sessions.js";
+import {
+  clearedSessionCookie,
+  CSRF_HEADER,
+  csrfMatches,
+  sessionCookie,
+  sessionIdOf,
+  SIGN_IN_CSRF,
+} from "../sessions.js";
 import { APPROVAL_ID } from "../views/pages.js";
 
 /** How many audit events are listed when the request names no limit. */
@@ -83,9 +90,18 @@ export function registerApiRoutes(app: FastifyInstance, context: UiContext): voi
     (handler: Handler) =>
     async (request: FastifyRequest, reply: FastifyReply): Promise<unknown> => {
       const who = await signedIn(context, request);
-      return who === undefined
-        ? sendProblem(reply, PROBLEMS.unauthorized)
-        : handler(request, reply, who);
+      if (who === undefined) {
+        return sendProblem(reply, PROBLEMS.unauthorized);
+      }
+      // Whatever is not a plain read must repeat the value tied to the session.
+      if (
+        request.method !== "GET" &&
+        request.method !== "HEAD" &&
+        !csrfMatches(who.session, request.headers[CSRF_HEADER])
+      ) {
+        return sendProblem(reply, PROBLEMS.csrf);
+      }
+      return handler(request, reply, who);
     };
 
   app.get("/healthz", async (_request, reply) => {
@@ -98,6 +114,17 @@ export function registerApiRoutes(app: FastifyInstance, context: UiContext): voi
   });
 
   app.post("/api/login", async (request, reply) => {
+    if (request.headers[CSRF_HEADER] !== SIGN_IN_CSRF) {
+      return sendProblem(reply, PROBLEMS.csrf);
+    }
+    // Every request that gets this far is an attempt, whatever it holds and however it ends.
+    const attempt = context.logins.attempt(request.ip);
+    if (!attempt.allowed) {
+      return sendProblem(
+        reply.header("retry-after", String(attempt.retryAfterSeconds)),
+        PROBLEMS.tooManyAttempts,
+      );
+    }
     const body = LOGIN_BODY.safeParse(request.body);
     if (!body.success) {
       return sendProblem(reply, PROBLEMS.invalid);
@@ -119,7 +146,7 @@ export function registerApiRoutes(app: FastifyInstance, context: UiContext): voi
     return reply
       .header("set-cookie", sessionCookie(session.id))
       .code(200)
-      .send({ approver: approver.name });
+      .send({ approver: approver.name, csrf: session.csrf });
   });
 
   app.post(

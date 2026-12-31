@@ -270,9 +270,27 @@ them before use reads something else, and the policy has no way to know.
 - **The lists are bounded.** The page of pending approvals and `GET /api/approvals` show at
   most 1,000 approvals, the most recently created ones, and say when there may be more;
   `GET /api/audit` and the audit page show at most 500 events.
-- **Not built yet:** a token in a request header for state-changing requests, the
-  `Content-Security-Policy` and related headers, a limit on sign-in attempts, and checks of
-  the `Host` and `Origin` headers.
+- **The limit on sign-in attempts counts by the address a connection comes from.** Behind a
+  proxy that address is the proxy's, so all approvers share the five attempts per minute
+  (`X-Forwarded-For` is not read: anybody can write it). Somebody with many addresses gets
+  five attempts from each; what stands against guessing is the token itself, 32 random
+  bytes. The count is kept in memory for at most 10,000 addresses: with no room left, an
+  address that is not being counted is refused until others are a minute old, and stopping
+  `chaperone ui` forgets all of it.
+- **The request that signs in carries a fixed word, not a secret.** There is no session yet
+  to tie a value to, so `POST /api/login` asks for `X-Chaperone-CSRF: sign-in`. What keeps
+  another site from signing a browser in is that it cannot add that header, or hide its
+  `Origin`, on a request to another site.
+- **The `Origin` check is for browsers.** A `POST` without an `Origin` header is not refused
+  for it, since programs that are not browsers send none; the session and its
+  `X-Chaperone-CSRF` value still apply. Requests that only read (`GET`) are not checked for
+  their origin, and no answer lets another site read it.
+- **Every IP address is taken as a `Host`, and one name.** A name has to be told to the
+  server as `approval.notify.ui_base_url`; there is no list of names. The `Host` and
+  `Origin` checks see what a proxy in front passes on: a proxy that rewrites them decides
+  what the server sees.
+- **Nothing is cached by the browser,** the script and the style sheet included: every answer
+  says `Cache-Control: no-store`.
 
 ## Not built yet
 

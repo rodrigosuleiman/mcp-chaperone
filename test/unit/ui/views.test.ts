@@ -13,6 +13,8 @@ import {
 import { approvalId, eventId, FINGERPRINT, NOW, POLICY_HASH } from "./support.js";
 
 const now = new Date(NOW);
+/** A value tied to a session, as the pages are given it. */
+const CSRF = "c".repeat(43);
 const SCRIPT = "<script>alert(1)</script>";
 const ATTRIBUTE = '"><img src=x onerror=alert(1)>';
 
@@ -104,17 +106,24 @@ function hostilePages(text: string): string[] {
     argsRedacted: { [text]: text, nested: [text, { deep: text }] },
   });
   return [
-    pendingPage({ approver: text, approvals: [approval(hostile)], now, limit: 1 }),
-    detailPage({ approver: text, approval: hostile, now }),
-    detailPage({ approver: text, approval: { ...hostile, id: text }, now }),
+    pendingPage({ approver: text, csrf: text, approvals: [approval(hostile)], now, limit: 1 }),
+    detailPage({ approver: text, csrf: text, approval: hostile, now }),
+    detailPage({ approver: text, csrf: text, approval: { ...hostile, id: text }, now }),
     detailPage({
       approver: text,
+      csrf: text,
       approval: approval({ ...hostile, status: "pending", decidedBy: null }),
       now,
     }),
-    historyPage({ approver: text, approvals: [hostile, { ...hostile, id: text }], now }),
+    historyPage({
+      approver: text,
+      csrf: text,
+      approvals: [hostile, { ...hostile, id: text }],
+      now,
+    }),
     auditPage({
       approver: text,
+      csrf: text,
       events: [
         event({
           actor: text,
@@ -183,11 +192,12 @@ describe("what the pages do with recorded values", () => {
   it("an id that is not one never becomes part of a link or of the decision form", () => {
     const id = 'x" onclick="alert(1)';
     const pages = [
-      pendingPage({ approver: "maria", approvals: [approval({ id })], now, limit: 9 }),
-      detailPage({ approver: "maria", approval: approval({ id }), now }),
-      historyPage({ approver: "maria", approvals: [decided({ id })], now }),
+      pendingPage({ approver: "maria", csrf: CSRF, approvals: [approval({ id })], now, limit: 9 }),
+      detailPage({ approver: "maria", csrf: CSRF, approval: approval({ id }), now }),
+      historyPage({ approver: "maria", csrf: CSRF, approvals: [decided({ id })], now }),
       auditPage({
         approver: "maria",
+        csrf: CSRF,
         events: [event({ approvalId: id })],
         filter: { tool: "", actor: "", decision: "" },
         limit: 9,
@@ -203,6 +213,7 @@ describe("what the pages do with recorded values", () => {
   it("characters that cannot be seen, or that reorder the text around them, are shown as escapes", () => {
     const html = detailPage({
       approver: "maria",
+      csrf: CSRF,
       approval: approval({
         tool: "read\u202Eelif_eteled",
         reason: "line one\nline two",
@@ -256,12 +267,13 @@ const KNOWN_ELEMENTS = [
 describe("what the pages load", () => {
   const pages = [
     loginPage(),
-    pendingPage({ approver: "maria", approvals: [approval()], now, limit: 9 }),
-    detailPage({ approver: "maria", approval: approval(), now }),
-    detailPage({ approver: "maria", approval: decided(), now }),
-    historyPage({ approver: "maria", approvals: [decided()], now }),
+    pendingPage({ approver: "maria", csrf: CSRF, approvals: [approval()], now, limit: 9 }),
+    detailPage({ approver: "maria", csrf: CSRF, approval: approval(), now }),
+    detailPage({ approver: "maria", csrf: CSRF, approval: decided(), now }),
+    historyPage({ approver: "maria", csrf: CSRF, approvals: [decided()], now }),
     auditPage({
       approver: "maria",
+      csrf: CSRF,
       events: [event()],
       filter: { tool: "", actor: "", decision: "" },
       limit: 9,
@@ -316,6 +328,33 @@ describe("what the pages load", () => {
     );
   });
 
+  it("only pages for somebody who is signed in carry the value tied to the session, once", () => {
+    expect(loginPage()).not.toContain("chaperone-csrf");
+    for (const html of pages.slice(1)) {
+      expect(html.match(/<meta name="chaperone-csrf"[^>]*>/g)).toEqual([
+        `<meta name="chaperone-csrf" content="${CSRF}">`,
+      ]);
+      expect(html.indexOf("chaperone-csrf")).toBeLessThan(html.indexOf("</head>"));
+    }
+  });
+
+  it("the value is written as text of an attribute, whatever it holds", () => {
+    const html = pendingPage({ approver: "maria", csrf: ATTRIBUTE, approvals: [], now, limit: 9 });
+    expect(html).toContain(
+      '<meta name="chaperone-csrf" content="&quot;&gt;&lt;img src&#61;x onerror&#61;alert(1)&gt;">',
+    );
+  });
+
+  it("the script sends the value the page carries with every request, and a fixed word where there is none", () => {
+    expect(APP_JS).toContain(`var meta = document.querySelector('meta[name="chaperone-csrf"]');`);
+    expect(APP_JS).toContain('var csrf = meta ? meta.getAttribute("content") : "sign-in";');
+    expect(APP_JS).toContain(
+      'headers: { "Content-Type": "application/json", "X-Chaperone-CSRF": csrf },',
+    );
+    // One place sends requests: nothing goes out without the header.
+    expect(APP_JS.match(/fetch\(/g)).toHaveLength(1);
+  });
+
   it("only the list of pending approvals reloads itself", () => {
     expect(pages.filter((html) => html.includes('http-equiv="refresh"'))).toEqual([pages[1]]);
   });
@@ -323,7 +362,7 @@ describe("what the pages load", () => {
 
 describe("the page of one approval", () => {
   it("shows who asked, for what, under which rule, why, and how long is left", () => {
-    const html = detailPage({ approver: "maria", approval: approval(), now });
+    const html = detailPage({ approver: "maria", csrf: CSRF, approval: approval(), now });
     for (const field of [
       "<dt>Status</dt><dd>pending</dd>",
       "<dt>Actor</dt><dd>alice</dd>",
@@ -350,6 +389,7 @@ describe("the page of one approval", () => {
   it("says so when the arguments were cut", () => {
     const html = detailPage({
       approver: "maria",
+      csrf: CSRF,
       approval: approval({ argsTruncated: true, argsRedacted: { _truncated: true } }),
       now,
     });
@@ -363,18 +403,25 @@ describe("the page of one approval", () => {
     expect(
       detailPage({
         approver: "maria",
+        csrf: CSRF,
         approval: approval({ allowedApprovers: ["maria", "joao"] }),
         now,
       }),
     ).toContain("<dt>May decide</dt><dd>maria, joao</dd>");
     expect(
-      detailPage({ approver: "maria", approval: approval({ allowedApprovers: [] }), now }),
+      detailPage({
+        approver: "maria",
+        csrf: CSRF,
+        approval: approval({ allowedApprovers: [] }),
+        now,
+      }),
     ).toContain("<dt>May decide</dt><dd>nobody</dd>");
   });
 
   it("shows the keys of the arguments in one order, whatever order they were kept in", () => {
     const html = detailPage({
       approver: "maria",
+      csrf: CSRF,
       approval: approval({ argsRedacted: { b: 1, a: { d: [2, { z: 1, y: 2 }], c: null } } }),
       now,
     });
@@ -387,6 +434,7 @@ describe("the page of one approval", () => {
   it("shows arguments that have no canonical form as they are", () => {
     const html = detailPage({
       approver: "maria",
+      csrf: CSRF,
       approval: approval({ argsRedacted: { n: Number.NaN } }),
       now,
     });
@@ -408,7 +456,7 @@ describe("the page of one approval", () => {
     ["expired", approval({ expiresAt: new Date(NOW) })],
     ["expired", decided({ grantExpiresAt: new Date(NOW) })],
   ])("an approval that is %s shows its status now and no way to decide it", (status, value) => {
-    const html = detailPage({ approver: "maria", approval: value, now });
+    const html = detailPage({ approver: "maria", csrf: CSRF, approval: value, now });
     expect(html).toContain(`<dt>Status</dt><dd>${status}</dd>`);
     expect(html).not.toContain("decision-form");
     expect(html).not.toContain("data-action");
@@ -418,6 +466,7 @@ describe("the page of one approval", () => {
   it("shows who decided, when, the note, the grant and its use", () => {
     const html = detailPage({
       approver: "joao",
+      csrf: CSRF,
       approval: decided({ status: "consumed", consumedAt: new Date(NOW - 500) }),
       now,
     });
@@ -431,7 +480,7 @@ describe("the page of one approval", () => {
       expect(html).toContain(field);
     }
     expect(
-      detailPage({ approver: "joao", approval: decided({ decisionNote: null }), now }),
+      detailPage({ approver: "joao", csrf: CSRF, approval: decided({ decisionNote: null }), now }),
     ).toContain("<dt>Note</dt><dd>-</dd>");
   });
 
@@ -441,7 +490,7 @@ describe("the page of one approval", () => {
       createdAt: new Date(Number.NaN),
       reason: null,
     });
-    const html = detailPage({ approver: "maria", approval: broken, now });
+    const html = detailPage({ approver: "maria", csrf: CSRF, approval: broken, now });
     expect(html).toContain("<dt>Status</dt><dd>unknown</dd>");
     expect(html).toContain("<dt>Asked</dt><dd>-</dd>");
     expect(html).toContain("<dt>Reason</dt><dd>-</dd>");
@@ -451,14 +500,20 @@ describe("the page of one approval", () => {
 
 describe("the lists", () => {
   it("the list of pending approvals says when there is nothing to decide", () => {
-    const html = pendingPage({ approver: "maria", approvals: [], now, limit: 1_000 });
+    const html = pendingPage({ approver: "maria", csrf: CSRF, approvals: [], now, limit: 1_000 });
     expect(html).toContain("<p>No call is waiting for a decision.</p>");
     expect(html).not.toContain("<table>");
     expect(html).toContain("This page reloads every 5 seconds.");
   });
 
   it("the list of pending approvals has one row per approval, with the time left and a link", () => {
-    const html = pendingPage({ approver: "maria", approvals: [approval()], now, limit: 1_000 });
+    const html = pendingPage({
+      approver: "maria",
+      csrf: CSRF,
+      approvals: [approval()],
+      now,
+      limit: 1_000,
+    });
     expect(html).toContain(
       `<tr><td>${new Date(NOW - 60_000).toISOString()}</td><td>alice</td><td>demo</td><td>query</td>` +
         `<td>writes-need-approval</td><td>14 min 0 s</td>` +
@@ -470,6 +525,7 @@ describe("the lists", () => {
   it("the audit page links an event to its approval, and shows a dash where there is none", () => {
     const html = auditPage({
       approver: "maria",
+      csrf: CSRF,
       events: [event(), event({ seq: 6, approvalId: null, tool: null, decision: null })],
       filter: { tool: "", actor: "", decision: "" },
       limit: 2,
@@ -483,6 +539,7 @@ describe("the lists", () => {
   it("the history shows the status each approval has now", () => {
     const html = historyPage({
       approver: "maria",
+      csrf: CSRF,
       approvals: [decided({ grantExpiresAt: new Date(NOW - 1) })],
       now,
     });

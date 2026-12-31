@@ -68,6 +68,7 @@ export function registerPageRoutes(app: FastifyInstance, context: UiContext): vo
       return reply.type(HTML).send(
         pendingPage({
           approver: who.approver.name,
+          csrf: who.session.csrf,
           approvals,
           now,
           limit: MAX_APPROVAL_LIST_LIMIT,
@@ -83,9 +84,14 @@ export function registerPageRoutes(app: FastifyInstance, context: UiContext): vo
       const approval = APPROVAL_ID.test(id) ? await context.store.getApproval(id) : null;
       return approval === null
         ? sendPlainProblem(reply, PROBLEMS.notFound)
-        : reply
-            .type(HTML)
-            .send(detailPage({ approver: who.approver.name, approval, now: context.now() }));
+        : reply.type(HTML).send(
+            detailPage({
+              approver: who.approver.name,
+              csrf: who.session.csrf,
+              approval,
+              now: context.now(),
+            }),
+          );
     }),
   );
 
@@ -99,7 +105,9 @@ export function registerPageRoutes(app: FastifyInstance, context: UiContext): vo
         .filter((approval) => approval.decidedBy !== null)
         .sort(byDecisionTime)
         .slice(0, HISTORY_LENGTH);
-      return reply.type(HTML).send(historyPage({ approver: who.approver.name, approvals, now }));
+      return reply
+        .type(HTML)
+        .send(historyPage({ approver: who.approver.name, csrf: who.session.csrf, approvals, now }));
     }),
   );
 
@@ -114,6 +122,7 @@ export function registerPageRoutes(app: FastifyInstance, context: UiContext): vo
       return reply.type(HTML).send(
         auditPage({
           approver: who.approver.name,
+          csrf: who.session.csrf,
           events,
           filter: {
             tool: text(filter.tool),
