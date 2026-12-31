@@ -49,6 +49,10 @@ Design principles:
 - Not a replacement for least privilege in the target system (for example, a read-only database
   role). It is defense in depth.
 
+Who the gateway defends against, what stands in the way of each of them and where each defense
+stops is in the [threat model](docs/threat-model.md); what is known not to hold is in the
+[known limitations](docs/limitations.md).
+
 ## Running the proxy
 
 ```sh

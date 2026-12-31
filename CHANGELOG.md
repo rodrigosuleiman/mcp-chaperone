@@ -420,6 +420,10 @@ postgres` it exits with 78, saying to run `chaperone db migrate`, on a schema th
   HTTP. One is a known gap, listed in `docs/limitations.md`: arguments too long to keep whole
   are shown to the reviewer as a marker under a notice, and can still be approved. The case
   about a tool name of junk now also reads the audit page of the web interface.
+- Threat model (`docs/threat-model.md`): what is protected, where the trust boundaries are,
+  the eight kinds of attacker with what stands in the way of each and where it stops, what
+  leaves the gateway, and the rules the gateway holds itself to, with the cases of the attack
+  suite that show each one.
 
 ### Changed
 

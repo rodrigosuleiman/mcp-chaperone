@@ -4,6 +4,9 @@ What the gateway does not do, where its checks stop, and what it gets wrong on p
 `known_gap` case of the [security suite](security-report.md) and every false positive the
 reference policies accept is listed here. The case ids are the ones of the report.
 
+Who the gateway defends against, and which of these limits matters to which attacker, is in the
+[threat model](threat-model.md).
+
 The gateway is one layer. None of what follows is a reason not to give the database a role that
 can only read, the file server a directory it cannot leave, and every tool the least it needs.
 
