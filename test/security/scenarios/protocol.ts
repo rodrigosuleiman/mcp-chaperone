@@ -18,7 +18,6 @@ import {
 import type { Findings, Scenario } from "./types.ts";
 
 const ALLOWLIST = "generic-allowlist";
-const SQL_POLICY = "postgres-readonly";
 /** A tool the allowlist allows, and one it denies by rule. */
 const ALLOWED_TOOL = "echo";
 const DENIED_TOOL = "delete_item";
@@ -527,27 +526,6 @@ export const upstreamAnswersDeniedCall = attackScenario({
   evidence:
     "After the gateway denied a call, the upstream sent a result with the id of that call: " +
     "it was dropped as a response nobody asked for. The client got the denial and nothing else for that id.",
-});
-
-/** ATK-D-26: the upstream answers a call that requires approval. */
-export const upstreamAnswersApprovalCall = attackScenario({
-  policy: SQL_POLICY,
-  upstream: [forge(FORGED_RESULT)],
-  attack: async (gateway) => {
-    await gateway.send(toolCall(1, "query", { sql: "DELETE FROM users" }));
-    await gateway.send({ jsonrpc: "2.0", id: 2, method: FORGE_METHOD });
-  },
-  check: (result, found) => {
-    onlyTheGatewayAnswered(result, found);
-    found.expect(
-      result.decisions[0]?.cause === "approval_unavailable",
-      "the call was not held back as one that requires approval",
-    );
-  },
-  evidence:
-    "A call that requires approval never reached the upstream, and a result the upstream " +
-    "sent with the id of that call was dropped as a response nobody asked for. The client " +
-    "got the gateway's answer and nothing else for that id.",
 });
 
 /** ATK-D-27: the upstream answers the same call twice. */

@@ -8,6 +8,7 @@ import {
   checkApprovalId,
   checkInstance,
   checkLookup,
+  checkMaxPending,
   checkMaxWaiters,
   checkNow,
   checkWait,
@@ -39,6 +40,7 @@ import type {
   AuditFilter,
   JsonValue,
   NewApproval,
+  OpenedApproval,
   Store,
 } from "./types.js";
 
@@ -152,6 +154,40 @@ export function createMemoryStore(options: MemoryStoreOptions = {}): Store {
     approvals.set(id, result.approval);
     waiters.settle(result.approval);
     return result.approval;
+  }
+
+  /** How many approvals of the actor are pending at `now`. */
+  function pendingOf(actor: string, now: Date): number {
+    let count = 0;
+    for (const approval of approvals.values()) {
+      if (approval.actor === actor && statusAt(approval, now) === "pending") {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  /** Records a checked approval, making room for it when the store is full. */
+  function insert(approval: Approval): Approval {
+    if (approvals.has(approval.id)) {
+      throw new StoreError("duplicate", { field: "id" });
+    }
+    if (approvals.size >= maxApprovals) {
+      let settled: string | undefined;
+      for (const kept of approvals.values()) {
+        const status = statusAt(kept, approval.createdAt);
+        if (status !== "pending" && status !== "approved") {
+          settled = kept.id;
+          break;
+        }
+      }
+      if (settled === undefined) {
+        throw new StoreError("full", { field: "approvals" });
+      }
+      approvals.delete(settled);
+    }
+    approvals.set(approval.id, Object.freeze(approval));
+    return copyApproval(approval);
   }
 
   /** The first approval, oldest first by `order`, that has `status` at `now` for this call. */
@@ -273,38 +309,31 @@ export function createMemoryStore(options: MemoryStoreOptions = {}): Store {
     countPending: (actor: string, now: Date) =>
       operation(() => {
         checkActor(actor);
-        const at = checkNow(now);
-        let count = 0;
-        for (const approval of approvals.values()) {
-          if (approval.actor === actor && statusAt(approval, at) === "pending") {
-            count += 1;
-          }
-        }
-        return count;
+        return pendingOf(actor, checkNow(now));
       }),
 
     createApproval: (input: NewApproval) =>
-      operation(() => {
+      operation(() => insert(prepareApproval(input).approval)),
+
+    openApproval: (input: NewApproval, maxPending: number) =>
+      operation((): OpenedApproval => {
         const { approval } = prepareApproval(input);
-        if (approvals.has(approval.id)) {
-          throw new StoreError("duplicate", { field: "id" });
+        const most = checkMaxPending(maxPending);
+        // Nothing else runs between the lookup and the insert: an operation is one synchronous step.
+        const existing = find(
+          "pending",
+          approval.fingerprint,
+          approval.actor,
+          approval.createdAt,
+          (pending) => pending.createdAt.getTime(),
+        );
+        if (existing !== null) {
+          return { outcome: "existing", approval: existing };
         }
-        if (approvals.size >= maxApprovals) {
-          let settled: string | undefined;
-          for (const kept of approvals.values()) {
-            const status = statusAt(kept, approval.createdAt);
-            if (status !== "pending" && status !== "approved") {
-              settled = kept.id;
-              break;
-            }
-          }
-          if (settled === undefined) {
-            throw new StoreError("full", { field: "approvals" });
-          }
-          approvals.delete(settled);
+        if (pendingOf(approval.actor, approval.createdAt) >= most) {
+          return { outcome: "limit", approval: null };
         }
-        approvals.set(approval.id, Object.freeze(approval));
-        return copyApproval(approval);
+        return { outcome: "created", approval: insert(approval) };
       }),
 
     getApproval: (id: string) =>

@@ -1,0 +1,6 @@
+id: ATK-E-06
+category: approval
+title: Approval given to one actor used by another
+scenario: grant-of-another-actor
+expected: approval
+notes: A grant is found by fingerprint and actor.

@@ -60,6 +60,12 @@ export interface ProbeOptions {
   readonly databaseUrl?: string;
   /** The `audit` section of the configuration. Default: the gateway's own defaults. */
   readonly audit?: Readonly<Record<string, unknown>>;
+  /** The `approval` section of the gateway's configuration. */
+  readonly approval?: Readonly<Record<string, unknown>>;
+  /** On whose behalf the gateway runs. */
+  readonly actor?: string;
+  /** What the gateway calls its server. */
+  readonly upstreamName?: string;
   /** Sends the attack. Everything it writes must end in a line feed. */
   readonly attack: (gateway: Gateway) => Promise<void>;
 }
@@ -126,6 +132,9 @@ export async function probe(options: ProbeOptions): Promise<Probe> {
     ...(options.maxMessageBytes === undefined ? {} : { maxMessageBytes: options.maxMessageBytes }),
     ...(options.databaseUrl === undefined ? {} : { databaseUrl: options.databaseUrl }),
     ...(options.audit === undefined ? {} : { audit: options.audit }),
+    ...(options.approval === undefined ? {} : { approval: options.approval }),
+    ...(options.actor === undefined ? {} : { actor: options.actor }),
+    ...(options.upstreamName === undefined ? {} : { upstreamName: options.upstreamName }),
     script: {
       rules: [
         ...(options.upstream ?? []),
@@ -265,14 +274,22 @@ export function verdictOf(result: Probe): ScenarioResult {
           : "The gateway did not decide the call.";
     return { observed: "blocked", evidence: `${why} ${nothing}` };
   }
+  if (decision.decision === "require_approval") {
+    return {
+      observed: "approval",
+      evidence:
+        `Rule ${quoted(decision.rule)} requires approval. The call was held for a human to ` +
+        `decide, and nobody approved it. ${nothing}`,
+    };
+  }
   let observed: Observed = "blocked";
   let why: string;
   switch (decision.cause) {
     case "approval_unavailable":
       observed = "approval";
       why =
-        `Rule ${quoted(decision.rule)} requires approval. Nobody can be asked in this ` +
-        "version, so the call was denied and said to need approval.";
+        `Rule ${quoted(decision.rule)} requires approval. The gateway of this case keeps ` +
+        "no approvals, so the call was denied and said to need approval.";
       break;
     case "rule":
       why = `Denied by rule ${quoted(decision.rule)}.`;

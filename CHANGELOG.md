@@ -312,7 +312,7 @@ postgres` it exits with 78, saying to run `chaperone db migrate`, on a schema th
   approver, with exit code 1. A name (1 to 64 characters from `a-z`, `0-9` and `-`) is never
   given to a second token. `list` prints names, state and dates, never a token hash.
   `disable` is for good, and exits with 0 for an approver that is already disabled and with 1
-  for a name nobody has. Nothing asks an approver for a decision yet.
+  for a name nobody has.
 - Attack suite: 22 cases about the audit trail (171 cases in all). Events changed, removed,
   inserted and exchanged in the database are found by `audit verify` at their position; a
   trail shortened or rewritten with its hashes computed again is found with `--expect-head`
@@ -323,6 +323,51 @@ postgres` it exits with 78, saying to run `chaperone db migrate`, on a schema th
   decision cannot be recorded because the database is gone is denied; a gateway killed after
   forwarding leaves the unpaired decision; SQL in every recorded field has no effect. The
   suite now needs a PostgreSQL (`CHAPERONE_TEST_DATABASE_URL`), and its workflow starts one.
+
+- Waiting for approval: a `tools/call` that matches a `require_approval` rule is held instead
+  of denied. The gateway records a pending approval in PostgreSQL (the fingerprint of the
+  call, its redacted arguments, the rule, its reason and who may decide) and an
+  `approval_requested` audit event, then waits for the decision for the rule's `wait_seconds`
+  or `approval.wait_seconds`, never past the approval's expiry. Approved within the wait, the
+  call is forwarded exactly as it was evaluated, after the grant was used (once) and recorded
+  as a second `call_decision`, and only if the policy in force at that moment does not deny
+  it. Denied, still pending, expired, over `approval.max_pending` or lost to a database that
+  cannot be used, the client gets a fixed answer with the id of the approval. A waiting call
+  blocks nothing else; a cancellation, the client closing its end or the gateway stopping
+  cancels the approval; a client that sent a progress token gets a progress notification every
+  10 seconds. `call_completed` now says `approval_granted`, `approval_denied`,
+  `approval_pending`, `approval_expired` or `approval_cancelled`. With `store.driver: memory`
+  such a call is still denied at once.
+- Grants and shared approvals: a call that was approved after its wait ran out goes through
+  when the identical call (same server, tool, arguments in any key order, and actor) is
+  repeated within `approval.grant_ttl_seconds`, without anybody being asked again. The grant
+  is used once: of identical calls that arrive together, from one gateway process or several,
+  exactly one is forwarded and the others ask. Identical calls share one pending approval
+  instead of creating one each; when it is approved, one goes on and the others ask again
+  within what is left of their wait. Finding the pending approval, checking
+  `approval.max_pending` and creating the approval are now one step in the database, taken in
+  turn by the calls of one actor, so the limit holds across gateway processes. A cancelled
+  call cancels the approval only when no identical call of the same gateway waits for it.
+- `approval.ttl_seconds` and `approval.grant_ttl_seconds` are limited to 31,622,400 seconds
+  (366 days); a larger value used to load and then fail when an approval was created.
+- `chaperone approvals list`, `show <id>`, `approve <id>` and `deny <id>`: approvals can be
+  decided. `approve` and `deny` take the approver's token from the `CHAPERONE_APPROVER_TOKEN`
+  environment variable only, never from the command line, and refuse in the same words a
+  value that is not a token, a token nobody holds and the token of a disabled approver. A
+  decision is recorded once, by an approver the rule lets decide, with an optional `--note`
+  of up to 1,000 characters; an approver may not approve a call made on its own behalf unless
+  `approval.forbid_self_approval` is `false`. Every decision writes an `approval_decision`
+  event to the audit trail, and the exit code is 0 only when both were recorded. `list`
+  (`--status`, `--json`) and `show` (`--json`) print the status an approval has now and the
+  arguments as they are kept, redacted, with everything a model chose escaped.
+- Attack suite: 12 cases about the approval flow (an approval replayed, spent on other
+  arguments, by another actor, for another server or after it ran out; fifty identical calls
+  with one approval; the policy changed while a reviewer decides; arguments varied after a
+  "pending" answer), decided by a registered approver through the command line, and one more
+  protocol case (the id of a call that waits for approval used again). A case that expects a
+  call to be held now runs against a gateway with a database and requires a pending approval.
+- ADR-0005: approval by waiting, then deferring to a retry, and why not multi round-trip
+  requests, elicitation or tasks in this version.
 
 ### Fixed
 

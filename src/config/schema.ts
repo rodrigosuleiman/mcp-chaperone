@@ -9,6 +9,13 @@ const MAX_TIMER_MS = 2_147_483_647;
  */
 export const MAX_APPROVAL_WAIT_SECONDS = 86_400;
 
+/**
+ * Longest time an approval may stay open, and longest time a grant may be
+ * used after it was given: 366 days. Both are added to a time of day, and
+ * an unbounded number of seconds gives a time no clock or database holds.
+ */
+export const MAX_APPROVAL_TTL_SECONDS = 31_622_400;
+
 /** Text handed to the operating system: it cannot hold a NUL character. */
 const text = z.string().refine((value) => !value.includes("\0"), {
   error: "must not contain a NUL character",
@@ -88,8 +95,8 @@ const notify = z.strictObject({
 
 const approval = z.strictObject({
   wait_seconds: nonNegativeInteger(MAX_APPROVAL_WAIT_SECONDS).default(45),
-  ttl_seconds: positiveInteger().default(900),
-  grant_ttl_seconds: positiveInteger().default(300),
+  ttl_seconds: positiveInteger(MAX_APPROVAL_TTL_SECONDS).default(900),
+  grant_ttl_seconds: positiveInteger(MAX_APPROVAL_TTL_SECONDS).default(300),
   forbid_self_approval: z.boolean().default(true),
   max_pending: positiveInteger().default(50),
   notify: notify.optional(),

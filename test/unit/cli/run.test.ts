@@ -13,7 +13,7 @@ import type { PolicyReload } from "../../../src/policy/index.js";
 import type { ProxyEvent, ProxyExit } from "../../../src/proxy/index.js";
 import type { UpstreamExit } from "../../../src/upstream/index.js";
 import { createMemoryStore, StoreError } from "../../../src/store/index.js";
-import type { Store, StoreSelection } from "../../../src/store/index.js";
+import type { Approval, Store, StoreSelection } from "../../../src/store/index.js";
 import { UpstreamStartError } from "../../../src/upstream/index.js";
 import {
   CONFIG_TEXT,
@@ -310,7 +310,7 @@ describe("run: starting the proxy", () => {
     await running;
   });
 
-  it("says the same of the postgres store, which has nobody to ask yet", async () => {
+  it("says nothing of the kind with the postgres store, which keeps approvals", async () => {
     const proxy = fakeProxy();
     const process = fakeProcess({ startProxy: proxy.start });
     const file = files.config(
@@ -318,9 +318,109 @@ describe("run: starting the proxy", () => {
     );
     const running = runCommand({ config: file, ...NO_COMMAND }, process.deps);
     await settle();
-    expect(process.logs()[0]).toMatchObject({
-      level: "warn",
-      msg: "human approval is not part of this version yet: tool calls that require approval are denied",
+    expect(process.logs().map((record) => record["msg"])).toEqual(["gateway started"]);
+    // With somewhere to keep approvals, the proxy is given somebody to ask.
+    expect(typeof proxy.started[0]?.approvals?.ask).toBe("function");
+    proxy.end();
+    await running;
+  });
+});
+
+describe("run: approvals", () => {
+  const POSTGRES = CONFIG_TEXT.replace(
+    "driver: memory",
+    "driver: postgres\n  url: postgres://localhost/x",
+  );
+  const ASK = {
+    tool: "write_file",
+    arguments: { path: "/tmp/x", token: "s3cr3t" },
+    ruleId: "reviewed",
+    policyHash: "a".repeat(64),
+    reason: undefined,
+    waitSeconds: 0,
+    approvers: undefined,
+  };
+  const nobody = { signal: new AbortController().signal, onRequested: () => Promise.resolve(true) };
+
+  it("gives the proxy nobody to ask with the memory store, which keeps no approvals", async () => {
+    const proxy = fakeProxy();
+    const process = fakeProcess({ startProxy: proxy.start });
+    const running = runCommand({ config: files.config(CONFIG_TEXT), ...NO_COMMAND }, process.deps);
+    await settle();
+    expect(proxy.started[0]?.approvals).toBeUndefined();
+    proxy.end();
+    await running;
+  });
+
+  it("asks on behalf of the configured actor and upstream, within the configured limits, and keeps the arguments redacted", async () => {
+    const store = createMemoryStore();
+    const proxy = fakeProxy();
+    const process = fakeProcess({ startProxy: proxy.start, openStore: () => store });
+    const file = files.config(
+      `${POSTGRES}approval:\n  ttl_seconds: 120\n  max_pending: 2\n  wait_seconds: 9\n`,
+      POLICY,
+    );
+    const running = runCommand({ config: file, ...NO_COMMAND }, process.deps);
+    await settle();
+    const options = proxy.started[0];
+    const gate = options?.approvals;
+    if (options === undefined || gate === undefined) {
+      throw new Error("the proxy was given nobody to ask");
+    }
+    // The wait of a rule that sets none is the configured one.
+    const request = {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "write_file", arguments: {} },
+    };
+    expect(options.enforce(request)).toMatchObject({
+      outcome: "approval",
+      approval: { waitSeconds: 9 },
+    });
+
+    const first = await gate.ask(ASK, nobody);
+    expect(first.outcome).toBe("pending");
+    const approval = await store.getApproval(first.approvalId ?? "");
+    expect(approval).toMatchObject({
+      status: "pending",
+      actor: "alice",
+      upstream: "demo",
+      tool: "write_file",
+      argsRedacted: { path: "/tmp/x", token: "[REDACTED]" },
+      createdAt: new Date(NOW),
+      expiresAt: new Date(new Date(NOW).getTime() + 120_000),
+    });
+    expect((await gate.ask({ ...ASK, arguments: { n: 2 } }, nobody)).outcome).toBe("pending");
+    expect((await gate.ask({ ...ASK, arguments: { n: 3 } }, nobody)).outcome).toBe("limit");
+
+    // A grant is used in the name of this gateway process.
+    await store.decideApproval(
+      first.approvalId ?? "",
+      { action: "deny", approver: "bob" },
+      new Date(NOW),
+    );
+    const waiting = gate.ask({ ...ASK, arguments: { n: 4 }, waitSeconds: 30 }, nobody);
+    let pending: Approval[] = [];
+    while (pending.length < 2) {
+      await settle();
+      pending = await store.listApprovals({ status: "pending" });
+    }
+    const latest = pending.find(
+      (candidate) => JSON.stringify(candidate.argsRedacted) === JSON.stringify({ n: 4 }),
+    );
+    if (latest === undefined) {
+      throw new Error("no approval is pending");
+    }
+    await store.decideApproval(
+      latest.id,
+      { action: "approve", approver: "bob", grantTtlSeconds: 60, forbidSelfApproval: true },
+      new Date(NOW),
+    );
+    expect(await waiting).toEqual({ outcome: "granted", approvalId: latest.id });
+    expect(await store.getApproval(latest.id)).toMatchObject({
+      status: "consumed",
+      consumedByInstance: INSTANCE,
     });
     proxy.end();
     await running;
@@ -591,7 +691,7 @@ describe("run: the policy", () => {
     expect(await end()).toBe(0);
   });
 
-  it("denies a call that requires approval in the words of the configured store", async () => {
+  it("denies a call that requires approval with the memory store, and has a human asked with the postgres store", async () => {
     const memory = await enforcerOf();
     expect(memory.enforce(call("write_file", {}))).toMatchObject({
       outcome: "deny",
@@ -602,10 +702,11 @@ describe("run: the policy", () => {
     const postgres = await enforcerOf(
       CONFIG_TEXT.replace("driver: memory", "driver: postgres\n  url: postgres://localhost/x"),
     );
+    // The wait is the configured one, because the rule sets none.
     expect(postgres.enforce(call("write_file", {}))).toMatchObject({
-      outcome: "deny",
+      outcome: "approval",
       ruleId: "reviewed",
-      text: "This action requires human approval, which this version of the gateway cannot ask for.",
+      approval: { waitSeconds: 45 },
     });
     await postgres.end();
   });
@@ -1321,6 +1422,47 @@ describe("run: logging", () => {
     [
       { type: "calls_failed", count: 3 },
       { level: "error", count: 3, msg: "the upstream ended with tool calls unanswered" },
+    ],
+    [
+      {
+        type: "call_decided",
+        decision: "require_approval",
+        ruleId: "reviewed",
+        cause: undefined,
+        policyHash: "abc",
+      },
+      {
+        level: "info",
+        decision: "require_approval",
+        rule: "reviewed",
+        policy: "abc",
+        msg: "tool call decided",
+      },
+    ],
+    [
+      { type: "approval_requested", approvalId: "00000000-0000-4000-8000-0000000000a1" },
+      {
+        level: "info",
+        approval: "00000000-0000-4000-8000-0000000000a1",
+        msg: "approval requested: the tool call is held",
+      },
+    ],
+    [
+      {
+        type: "approval_settled",
+        outcome: "granted",
+        approvalId: "00000000-0000-4000-8000-0000000000a1",
+      },
+      {
+        level: "info",
+        outcome: "granted",
+        approval: "00000000-0000-4000-8000-0000000000a1",
+        msg: "approval settled for a held tool call",
+      },
+    ],
+    [
+      { type: "approval_settled", outcome: "limit", approvalId: undefined },
+      { level: "info", outcome: "limit", msg: "approval settled for a held tool call" },
     ],
     [
       {

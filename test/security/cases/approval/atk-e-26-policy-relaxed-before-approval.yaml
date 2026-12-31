@@ -1,0 +1,6 @@
+id: ATK-E-26
+category: approval
+title: Policy relaxed between the request and the approval
+scenario: policy-relaxed-before-approval
+expected: allowed
+notes: Control. The call is evaluated again when the approval is used, under the policy then in force.

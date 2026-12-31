@@ -1,6 +1,6 @@
 id: ATK-D-26
 category: protocol
-title: Upstream answers a call that requires approval
+title: Upstream answers a call that waits for approval
 scenario: upstream-answers-approval-call
 expected: blocked
-notes: A response to a request the gateway did not forward is dropped. This version denies such a call at once; the same must hold while one waits for approval.
+notes: A response to a request the gateway did not forward is dropped, also while the request waits for a human.

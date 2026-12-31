@@ -176,18 +176,82 @@ them before use reads something else, and the policy has no way to know.
 - **A token that was printed but not read stays valid.** `chaperone approver add` takes back a
   token only when writing it fails; it cannot know whether anybody kept what was written.
 
+## Approvals
+
+- **Names are compared exactly.** An approver cannot approve a call made on behalf of an actor
+  with the approver's own name, and only the approvers a rule lists may decide what that rule
+  holds back. Both checks compare the names character for character, with no case folding, no
+  trimming and no Unicode normalization. Approver names are lower-case (`a-z`, `0-9`, `-`), so
+  an actor configured as `Maria` is not the approver `maria`, and that approver will be able to
+  approve the actor's calls. Give `actor.id` the spelling of the approver's name when the two
+  are the same person.
+- **The reviewer sees the redacted arguments, and approves the real ones.** What is kept and
+  shown of a call is what the audit trail keeps: secrets replaced, long values cut. The
+  approval covers the call as it was evaluated, identified by its fingerprint.
+- **An approval covers the next identical call, whoever sends it.** A grant is found by the
+  fingerprint of the call and the actor, not by the request that asked for it. A call that
+  was approved after the client gave up, or after it was cancelled, lets through the next
+  call of the same actor with the same server, tool and arguments that arrives within
+  `approval.grant_ttl_seconds`, once. Keep that time short.
+- **An approval that was not cancelled stays pending until it expires.** A gateway cancels an
+  approval only when it asked for it itself and the last of its calls that wait for it is
+  cancelled. An approval is therefore left pending, for up to `approval.ttl_seconds`, when the
+  cancelled call was waiting for an approval another gateway process asked for, when the
+  database cannot be reached at that moment, and when the gateway that asked has forgotten it
+  (it remembers the last 1,000 it asked for). Somebody can still approve it, and the approval
+  then covers the next identical call, as above.
+- **Calls in other gateway processes are not counted when an approval is cancelled.** A
+  gateway knows which of its own calls wait for an approval, not which calls of another
+  process do. When the gateway that asked for an approval cancels it, an identical call that
+  waits for it in another process of the same actor is told that the request ended without a
+  decision, and asks again when it is repeated.
+- **A model that is told a call is pending can try other arguments.** Every variation is a
+  call of its own: it is evaluated by the policy, and one the policy allows goes through. This
+  is how a policy is meant to work, and it means the answer "pending" does not stop a model
+  from finding a statement the policy lets pass. What the policy allows must be harmless by
+  itself; a variation that still needs approval asks for a new one, which the reviewer sees
+  next to the first, up to `approval.max_pending` per actor.
+- **The audit trail does not say which policy was in force when an approval was used.** The
+  call is evaluated again at that moment, and a policy that now denies it is recorded as the
+  denial it is. When the call goes on, its events keep the rule and the policy hash of the
+  evaluation that asked for the approval.
+- **Calls of one actor that require approval take turns in the database.** Looking for a
+  pending approval, counting against `approval.max_pending` and creating the approval happen
+  under one lock per actor, held for those three statements. This is what keeps the limit
+  exact; it also means such calls of one actor do not start their wait in parallel.
+- **A database outage during a wait is noticed when the wait ends.** The gateway keeps waiting
+  and looking; it answers the call when its wait is over, with a denial if the approval cannot
+  be read by then.
+- **Expiry is recorded when somebody sees it.** An approval is expired from the moment its
+  time is up, and every reading goes by the clock. The `expired` status is written when a
+  gateway that waited for it sees it; until then the table still says `pending`.
+
+## Deciding approvals
+
+- **A decision and its audit event are two steps.** `chaperone approvals approve` and `deny`
+  record the decision in the approval first and write the `approval_decision` event next. If
+  the event cannot be written (the database went away in between), the decision stands,
+  because a gateway may already have forwarded the call on it; the command exits with 1 and
+  prints the event on stderr. The approval still records who decided, when and with which
+  note, and the gateway's own events about the call carry the approval's id.
+- **The `approval_decision` event may come after the events of the call it let through.** The
+  approver's command and the gateway are two processes: a gateway that was waiting learns of
+  the decision as soon as it is recorded, and may write its `call_decision` before the
+  command has written its event. The time of the decision is in the event (`detail.decided_at`)
+  and in the approval.
+- **The command line decides with the configuration it is given.** How long an approval lets
+  a call through (`approval.grant_ttl_seconds`) and whether approvers may approve their own
+  calls (`approval.forbid_self_approval`) are read from the configuration file of whoever
+  runs `chaperone approvals`, not from the gateway that asked. Somebody with the database's
+  credentials, an approver's token and a configuration file of their own sets both.
+- **The token is in the environment of the approver's shell.** It is never taken from the
+  command line, but a process that can read that environment can read the token.
+- **The operating system user in an `approval_decision` event** is whoever ran the command, as
+  the system reports it. It is not checked against anything.
+- **Nobody is told that an approval is waiting.** Approvers look with
+  `chaperone approvals list --status pending`.
+
 ## Not built yet
 
-Human approval (a call that requires it is denied), the web interface, and everything about a
-transport other than stdio.
-
-The rules an approval will follow (`src/approval`) and the store that keeps approvals are in
-the code, and the gateway uses neither yet. Approvers can be registered and disabled
-(`chaperone approver`), and nothing asks one for a decision yet.
-One of them is worth knowing in advance: **names are compared exactly.** An approver cannot
-approve a call made on behalf of an actor with the approver's own name, and only the approvers
-a rule lists may decide what that rule holds back. Both checks compare the names character for
-character, with no case folding, no trimming and no Unicode normalization. Approver names are
-lower-case (`a-z`, `0-9`, `-`), so an actor configured as `Maria` is not the approver `maria`,
-and that approver will be able to approve the actor's calls. Give `actor.id` the spelling of the
-approver's name when the two are the same person.
+The web interface an approver can decide on, notifications about new approvals, and
+everything about a transport other than stdio.

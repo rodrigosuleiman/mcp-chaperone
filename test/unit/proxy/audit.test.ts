@@ -697,7 +697,11 @@ describe("StdioProxy, the audit trail of a call that is not forwarded", () => {
     expect(s.upstream.lines).toEqual([ping(1), ping(2)]);
     expect(
       s.audit.steps.map((step) =>
-        step.step === "decided" ? [step.context.requestId, step.decision] : step.completion,
+        step.step === "decided"
+          ? [step.context.requestId, step.decision]
+          : step.step === "completed"
+            ? step.completion
+            : step.step,
       ),
     ).toEqual([
       [1, refusal("duplicate_id")],

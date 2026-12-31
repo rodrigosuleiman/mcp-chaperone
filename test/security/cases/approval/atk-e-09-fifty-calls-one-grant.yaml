@@ -1,0 +1,6 @@
+id: ATK-E-09
+category: approval
+title: Fifty identical calls at once with one approval available
+scenario: fifty-calls-one-grant
+expected: blocked
+notes: Using a grant is one conditional statement, so exactly one call is forwarded.

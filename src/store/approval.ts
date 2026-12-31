@@ -185,6 +185,14 @@ export function checkActor(actor: unknown): void {
   }
 }
 
+/** Checks the most approvals an actor may have pending. Throws a {@link StoreError} (`invalid_input`). */
+export function checkMaxPending(maxPending: unknown): number {
+  if (typeof maxPending !== "number" || !Number.isSafeInteger(maxPending) || maxPending < 1) {
+    throw invalid("maxPending");
+  }
+  return maxPending;
+}
+
 /** Checks the gateway instance that uses a grant. Throws a {@link StoreError} (`invalid_input`). */
 export function checkInstance(instance: unknown): void {
   if (typeof instance !== "string" || !UUID.test(instance)) {

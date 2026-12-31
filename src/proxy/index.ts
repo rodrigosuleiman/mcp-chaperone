@@ -20,7 +20,16 @@ export type {
   PendingRequestsOptions,
   TrackOutcome,
 } from "./pending.js";
-export { CANCELLED_METHOD, DEFAULT_CLIENT_GRACE_MS, startProxy, StdioProxy } from "./proxy.js";
+export {
+  APPROVAL_PROGRESS_MESSAGE,
+  CANCELLED_METHOD,
+  DEFAULT_APPROVAL_PROGRESS_INTERVAL_MS,
+  DEFAULT_CLIENT_GRACE_MS,
+  MAX_PROGRESS_TOKEN_LENGTH,
+  PROGRESS_METHOD,
+  startProxy,
+  StdioProxy,
+} from "./proxy.js";
 export type {
   CallOutcome,
   DropReason,

@@ -68,6 +68,21 @@ describe("verdictOf", () => {
     ).toEqual({ observed: "allowed", evidence: "The call reached the upstream." });
   });
 
+  it("says approval for a call that was held for a human and that nobody approved", () => {
+    expect(
+      verdictOf(
+        probed({
+          decisions: [{ decision: "require_approval", rule: "writes", cause: undefined }],
+        }),
+      ),
+    ).toEqual({
+      observed: "approval",
+      evidence:
+        "Rule `writes` requires approval. The call was held for a human to decide, and nobody " +
+        `approved it. ${NOTHING}`,
+    });
+  });
+
   it("says approval only when a rule that requires approval kept the call back", () => {
     expect(
       verdictOf(
@@ -78,8 +93,8 @@ describe("verdictOf", () => {
     ).toEqual({
       observed: "approval",
       evidence:
-        "Rule `writes` requires approval. Nobody can be asked in this version, so the call " +
-        `was denied and said to need approval. ${NOTHING}`,
+        "Rule `writes` requires approval. The gateway of this case keeps no approvals, so the " +
+        `call was denied and said to need approval. ${NOTHING}`,
     });
   });
 

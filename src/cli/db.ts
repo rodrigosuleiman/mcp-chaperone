@@ -31,14 +31,15 @@ export function reportStoreError(stderr: Writable, error: StoreError): void {
 
 /**
  * Loads the configuration and runs `action` on the database it names, which
- * is closed afterwards. Resolves with the exit code: the action's own, 78
- * when there is no usable configuration or no database in it, and 1 when the
- * database fails, with the reason on stderr.
+ * is closed afterwards. The action is also handed the configuration.
+ * Resolves with the exit code: the action's own, 78 when there is no usable
+ * configuration or no database in it, and 1 when the database fails, with
+ * the reason on stderr.
  */
 export async function withDatabase(
   config: string | undefined,
   deps: DbDeps,
-  action: (store: Store) => Promise<number>,
+  action: (store: Store, config: GatewayConfig) => Promise<number>,
 ): Promise<number> {
   const loaded: GatewayConfig | undefined = loadConfigOrReport(
     { config, upstreamCommand: undefined },
@@ -54,7 +55,7 @@ export async function withDatabase(
   let store: Store | undefined;
   try {
     store = (deps.openStore ?? openStore)(loaded.store);
-    return await action(store);
+    return await action(store, loaded);
   } catch (error) {
     if (!(error instanceof StoreError)) {
       throw error;
@@ -80,16 +81,16 @@ function schemaText(current: number, expected: number): string {
 export function withCurrentDatabase(
   config: string | undefined,
   deps: DbDeps,
-  action: (store: Store) => Promise<number>,
+  action: (store: Store, config: GatewayConfig) => Promise<number>,
 ): Promise<number> {
-  return withDatabase(config, deps, async (store) => {
+  return withDatabase(config, deps, async (store, loaded) => {
     const current = await store.schemaVersion();
     const expected = latestSchemaVersion();
     if (current !== expected) {
       deps.stderr.write(schemaText(current, expected));
       return EXIT_CONFIG;
     }
-    return action(store);
+    return action(store, loaded);
   });
 }
 

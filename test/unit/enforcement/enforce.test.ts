@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  APPROVAL_UNAVAILABLE_TEXT,
   createEnforcer,
   DEFAULT_DENIAL_TEXT,
   ERROR_DENIAL_TEXT,
@@ -87,6 +86,9 @@ describe("createEnforcer, options", () => {
     [{ maxMessageBytes: 0 }, "maxMessageBytes must be a positive integer"],
     [{ maxMessageBytes: -1 }, "maxMessageBytes must be a positive integer"],
     [{ maxMessageBytes: NaN }, "maxMessageBytes must be a positive integer"],
+    [{ approvalWaitSeconds: -1 }, "approvalWaitSeconds must be an integer from 0 to 86400"],
+    [{ approvalWaitSeconds: 1.5 }, "approvalWaitSeconds must be an integer from 0 to 86400"],
+    [{ approvalWaitSeconds: 86_401 }, "approvalWaitSeconds must be an integer from 0 to 86400"],
   ])("rejects %o", (options, message) => {
     expect(() =>
       createEnforcer({
@@ -349,11 +351,78 @@ describe("createEnforcer, decisions", () => {
     );
   });
 
-  it("a call that requires approval is denied with the postgres store too, while nobody can be asked", () => {
+  it("with the postgres store, a call that requires approval is to be asked about, with the line that may follow", () => {
     const postgres = enforcerFor(POLICY, { store: "postgres" });
-    expect(postgres(call({ name: "write_file", arguments: { path: "/tmp/x" } }))).toMatchObject(
-      deny("approval_unavailable", "reviewed", APPROVAL_UNAVAILABLE_TEXT),
-    );
+    const request = call({ name: "write_file", arguments: { path: "/tmp/x" } });
+    const verdict = postgres(request);
+    expect(verdict).toMatchObject({
+      outcome: "approval",
+      ruleId: "reviewed",
+      policyHash: HASH,
+      call: { tool: "write_file", arguments: { path: "/tmp/x" } },
+      // The rule gives a reason and nothing else: the default wait, anybody may decide.
+      approval: { reason: "Writes are reviewed.", waitSeconds: 45, approvers: undefined },
+    });
+    expect(Object.isFrozen(verdict)).toBe(true);
+    if (verdict.outcome !== "approval") {
+      throw new Error("expected an approval");
+    }
+    expect(Object.isFrozen(verdict.approval)).toBe(true);
+    // The line is the request as it was evaluated, exactly as a forward would carry it.
+    expect(new TextDecoder().decode(verdict.line)).toBe(JSON.stringify(request));
+  });
+
+  it("AW-15 the wait, the reason and the approvers of the rule are what is asked for; the configured wait fills in", () => {
+    const policy = `version: 1
+default: deny
+rules:
+  - id: quick
+    tool: quick
+    action: require_approval
+    approval:
+      reason: Writes outside the sandbox.
+      wait_seconds: 7
+      approvers: [alice, bob]
+  - id: unhurried
+    tool: unhurried
+    action: require_approval
+    approval:
+      reason: Just checking.
+  - id: at-once
+    tool: at_once
+    action: require_approval
+    approval:
+      wait_seconds: 0
+`;
+    const enforce = enforcerFor(policy, { store: "postgres", approvalWaitSeconds: 120 });
+    expect(enforce(call({ name: "quick", arguments: {} }))).toMatchObject({
+      outcome: "approval",
+      approval: {
+        reason: "Writes outside the sandbox.",
+        waitSeconds: 7,
+        approvers: ["alice", "bob"],
+      },
+    });
+    expect(enforce(call({ name: "unhurried", arguments: {} }))).toMatchObject({
+      outcome: "approval",
+      approval: { reason: "Just checking.", waitSeconds: 120, approvers: undefined },
+    });
+    // Zero is a wait like any other: it is not replaced by the configured one.
+    expect(enforce(call({ name: "at_once", arguments: {} }))).toMatchObject({
+      outcome: "approval",
+      approval: { waitSeconds: 0 },
+    });
+  });
+
+  it("a call that requires approval and could not be sent afterwards is denied before anybody is asked", () => {
+    const request = call({ name: "write_file", arguments: { path: "/tmp/x" } });
+    const exact = Buffer.byteLength(JSON.stringify(request));
+    expect(
+      enforcerFor(POLICY, { store: "postgres", maxMessageBytes: exact })(request),
+    ).toMatchObject({ outcome: "approval" });
+    expect(
+      enforcerFor(POLICY, { store: "postgres", maxMessageBytes: exact - 1 })(request),
+    ).toMatchObject(deny("too_large", "__error__", ERROR_DENIAL_TEXT));
   });
 
   it("EN-06 EN-07 no answer repeats the tool name or any part of the arguments", () => {

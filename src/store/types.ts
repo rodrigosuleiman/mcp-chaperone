@@ -285,6 +285,20 @@ export type DecideResult =
       readonly status: ApprovalStatus | null;
     };
 
+/**
+ * What became of a call that asks for an approval.
+ *
+ * - `existing`: an approval for the same call and actor was pending already.
+ *   It is the one to wait for; nothing was created.
+ * - `created`: there was none, and the actor had room for one more.
+ * - `limit`: there was none, and the actor already has as many pending
+ *   approvals as it may. Nothing was created.
+ */
+export type OpenedApproval =
+  | { readonly outcome: "existing"; readonly approval: Approval }
+  | { readonly outcome: "created"; readonly approval: Approval }
+  | { readonly outcome: "limit"; readonly approval: null };
+
 /** Someone who may decide approvals. The token itself is never stored. */
 export interface Approver {
   readonly id: string;
@@ -417,6 +431,18 @@ export interface Store {
   countPending(actor: string, now: Date): Promise<number>;
   /** Records a pending approval. Rejects with `duplicate` when the id is taken. */
   createApproval(input: NewApproval): Promise<Approval>;
+  /**
+   * Finds the pending approval of a call or records one, as one step: of the
+   * calls that ask at the same time for the same fingerprint and actor,
+   * from whichever process, one creates the approval and the others find it.
+   * Looked up as of `input.createdAt`, like `findPending`; the approval that
+   * was pending already is answered as it is recorded, and `input` is not
+   * used then. An actor that has `maxPending` approvals pending at that time
+   * gets `limit`, and the count cannot be passed by asking at the same time
+   * either. Rejects like `createApproval`, and with `invalid_input` when
+   * `maxPending` is not a positive integer.
+   */
+  openApproval(input: NewApproval, maxPending: number): Promise<OpenedApproval>;
   /** The approval as it is recorded; `null` when there is none with this id. */
   getApproval(id: string): Promise<Approval | null>;
   /** The most recently created approvals that match the filter, newest first. */

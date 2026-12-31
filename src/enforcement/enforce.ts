@@ -1,3 +1,4 @@
+import { MAX_APPROVAL_WAIT_SECONDS } from "../config/index.js";
 import { ENVELOPE_KEYS, isLookalikeKey } from "../jsonrpc/index.js";
 import { DEFAULT_RULE_ID, ERROR_RULE_ID, evaluate } from "../policy/index.js";
 import type { Decision, JsonValue, Policy } from "../policy/index.js";
@@ -13,10 +14,6 @@ export const DEFAULT_DENIAL_TEXT = "Blocked by policy: no rule allows this tool 
 export const ERROR_DENIAL_TEXT = "Blocked by policy: the call could not be evaluated safely.";
 /** Answer to a call that requires approval when the store is `memory`, which holds no approvals. */
 export const MEMORY_STORE_APPROVAL_TEXT = "approvals require the postgres store";
-/** Answer to a call that requires approval while the gateway has no way to ask for one. */
-export const APPROVAL_UNAVAILABLE_TEXT =
-  "This action requires human approval, which this version of the gateway cannot ask for.";
-
 /** Answer to a call the policy allows whose decision could not be put on record. */
 export const AUDIT_UNAVAILABLE_TEXT = "Blocked: the audit log is unavailable.";
 
@@ -26,7 +23,7 @@ export const AUDIT_UNAVAILABLE_TEXT = "Blocked: the audit log is unavailable.";
  * - `rule`: a `deny` rule matched.
  * - `default`: no rule matched.
  * - `evaluation`: the policy could not be evaluated for this call.
- * - `approval_unavailable`: a `require_approval` rule matched and nobody can be asked.
+ * - `approval_unavailable`: a `require_approval` rule matched and the store keeps no approvals.
  * - `not_serializable`: the request could not be written back as JSON.
  * - `too_large`: written back as JSON, the request is longer than a message may be.
  * - `failure`: something threw.
@@ -66,6 +63,19 @@ export interface EvaluatedCall {
   readonly arguments: JsonValue | undefined;
 }
 
+/** Default for {@link EnforcementOptions.approvalWaitSeconds}: what the configuration defaults to. */
+export const DEFAULT_APPROVAL_WAIT_SECONDS = 45;
+
+/** What a `require_approval` rule asks for, with the configured wait where the rule sets none. */
+export interface RequiredApproval {
+  /** Why the rule asks, in the words of the policy file. */
+  readonly reason: string | undefined;
+  /** How long the call may be held waiting for a decision, in seconds. `0`: not at all. */
+  readonly waitSeconds: number;
+  /** Who may decide. `undefined`: any approver. */
+  readonly approvers: readonly string[] | undefined;
+}
+
 /** What to do with one `tools/call` request. Frozen. */
 export type Enforcement =
   /** Send `line` to the upstream: the request exactly as it was evaluated. */
@@ -77,6 +87,20 @@ export type Enforcement =
       readonly policyHash: string;
       /** What was evaluated. For the audit trail only: it is never shown to the client. */
       readonly call: EvaluatedCall;
+    }
+  /**
+   * Ask a human. `line` may be sent to the upstream only once somebody
+   * approved this very call; until then nothing is.
+   */
+  | {
+      readonly outcome: "approval";
+      /** The request written back as JSON, in UTF-8, without a line feed. */
+      readonly line: Uint8Array;
+      readonly ruleId: string;
+      readonly policyHash: string;
+      /** What was evaluated. For the approval and the audit trail only: it is never shown to the client. */
+      readonly call: EvaluatedCall;
+      readonly approval: RequiredApproval;
     }
   /** Answer the client with a tool result that reports an error and says `text`. Nothing is sent to the upstream. */
   | {
@@ -124,6 +148,12 @@ export interface EnforcementOptions {
    * requires approval is denied and told so.
    */
   readonly store: "memory" | "postgres";
+  /**
+   * How long a call that requires approval is held waiting for a decision,
+   * in seconds, when the rule that matched does not say. From 0 to
+   * {@link MAX_APPROVAL_WAIT_SECONDS}; default {@link DEFAULT_APPROVAL_WAIT_SECONDS}.
+   */
+  readonly approvalWaitSeconds?: number;
 }
 
 function requirePositiveInteger(value: number, name: string): void {
@@ -177,21 +207,8 @@ export function ruleDenialText(ruleId: string, message: string | undefined): str
   return message === undefined ? text : `${text} ${message}`;
 }
 
-function denialOf(
-  decision: Decision,
-  store: EnforcementOptions["store"],
-  call: EvaluatedCall,
-): Enforcement {
+function denialOf(decision: Decision, call: EvaluatedCall): Enforcement {
   const { ruleId, policyHash } = decision;
-  if (decision.action === "require_approval") {
-    return denied(
-      "approval_unavailable",
-      ruleId,
-      store === "memory" ? MEMORY_STORE_APPROVAL_TEXT : APPROVAL_UNAVAILABLE_TEXT,
-      policyHash,
-      call,
-    );
-  }
   if (ruleId === ERROR_RULE_ID) {
     return denied("evaluation", ruleId, ERROR_DENIAL_TEXT, policyHash, call);
   }
@@ -201,7 +218,11 @@ function denialOf(
   return denied("rule", ruleId, ruleDenialText(ruleId, decision.message), policyHash, call);
 }
 
-function enforce(message: unknown, options: EnforcementOptions): Enforcement {
+function enforce(
+  message: unknown,
+  options: EnforcementOptions,
+  approvalWaitSeconds: number,
+): Enforcement {
   const policy = options.policy();
   const policyHash = policy.hash;
 
@@ -245,16 +266,33 @@ function enforce(message: unknown, options: EnforcementOptions): Enforcement {
     tool: name,
     arguments: args as JsonValue | undefined,
   });
-  const decision = evaluate(policy, call);
-  if (decision.action !== "allow") {
-    return denialOf(decision, options.store, call);
+  const decision = evaluate(policy, call, { approvalWaitSeconds });
+  if (decision.action === "deny") {
+    return denialOf(decision, call);
+  }
+  const { ruleId } = decision;
+  // Anything that is not a plain `allow` needs a human: nothing else lets a call through.
+  const requiresApproval = decision.action !== "allow";
+  if (requiresApproval && options.store === "memory") {
+    return denied("approval_unavailable", ruleId, MEMORY_STORE_APPROVAL_TEXT, policyHash, call);
   }
 
+  // Checked before anybody is asked: an approval of a call that cannot be sent would be worthless.
   const line = Buffer.from(text, "utf8");
   if (line.length > options.maxMessageBytes) {
     return denied("too_large", ERROR_RULE_ID, ERROR_DENIAL_TEXT, policyHash, call);
   }
-  return Object.freeze({ outcome: "forward", line, ruleId: decision.ruleId, policyHash, call });
+  if (requiresApproval) {
+    const asked = decision.approval;
+    const approval: RequiredApproval = Object.freeze({
+      reason: asked?.reason,
+      // The evaluator was given the configured wait, so a rule without one has it.
+      waitSeconds: asked?.waitSeconds ?? approvalWaitSeconds,
+      approvers: asked?.approvers,
+    });
+    return Object.freeze({ outcome: "approval", line, ruleId, policyHash, call, approval });
+  }
+  return Object.freeze({ outcome: "forward", line, ruleId, policyHash, call });
 }
 
 /**
@@ -281,23 +319,33 @@ function enforce(message: unknown, options: EnforcementOptions): Enforcement {
  *   forwarded as they came: absent stays absent, `null` stays `null`.
  * - Everything else in the request is forwarded too: other members of
  *   `params`, such as `_meta`, are part of the text.
- * - Only an `allow` decision forwards. `deny`, no matching rule, an
- *   evaluation that could not be completed and `require_approval` (nobody
- *   can be asked yet) all deny, and so does anything that throws.
+ * - Only an `allow` decision forwards. `deny`, no matching rule and an
+ *   evaluation that could not be completed all deny, and so does anything
+ *   that throws.
+ * - A `require_approval` decision is `approval`: the line is produced, and
+ *   whoever gets it must not send it before a human approved the call. With
+ *   the `memory` store, which keeps no approvals, it is a denial.
  * - The answer to a denied call is fixed wording plus the id and the message
  *   of the rule. It never repeats the tool name, the arguments or anything
  *   else the request carried.
  *
  * The function returned never throws and keeps nothing between calls.
  *
- * @throws RangeError when a limit is not a positive integer.
+ * @throws RangeError when a limit is not a positive integer, or the wait is
+ *   not a whole number of seconds from 0 to {@link MAX_APPROVAL_WAIT_SECONDS}.
  */
 export function createEnforcer(options: EnforcementOptions): ToolCallEnforcer {
   requirePositiveInteger(options.maxToolNameLength, "maxToolNameLength");
   requirePositiveInteger(options.maxMessageBytes, "maxMessageBytes");
+  const wait = options.approvalWaitSeconds ?? DEFAULT_APPROVAL_WAIT_SECONDS;
+  if (!Number.isSafeInteger(wait) || wait < 0 || wait > MAX_APPROVAL_WAIT_SECONDS) {
+    throw new RangeError(
+      `approvalWaitSeconds must be an integer from 0 to ${String(MAX_APPROVAL_WAIT_SECONDS)}`,
+    );
+  }
   return (message) => {
     try {
-      return enforce(message, options);
+      return enforce(message, options, wait);
     } catch {
       // Whatever went wrong, the call is not forwarded.
       return denied("failure", ERROR_RULE_ID, ERROR_DENIAL_TEXT, undefined);

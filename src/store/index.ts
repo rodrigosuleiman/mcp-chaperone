@@ -55,6 +55,7 @@ export type {
   DecideResult,
   JsonValue,
   NewApproval,
+  OpenedApproval,
   Store,
   StoreProblem,
 } from "./types.js";

@@ -1357,6 +1357,116 @@ describe.each([memoryDriver(), postgresDriver()])("store contract: $name", (driv
       expect(await store.countPending("alice", at(600))).toBe(0);
     });
 
+    it("openApproval records a pending approval when the call has none, exactly as createApproval does", async () => {
+      const input = approval(1, { reason: "Writes are reviewed.", allowedApprovers: ["bob"] });
+      const opened = await store.openApproval(input, 1);
+      expect(opened).toEqual({ outcome: "created", approval: pendingOf(input) });
+      expect(await store.getApproval(uuid(1))).toEqual(pendingOf(input));
+      expect(await store.countPending("alice", at(1))).toBe(1);
+    });
+
+    it("openApproval answers with the approval that is pending for the same fingerprint and actor, and records nothing", async () => {
+      const first = await store.createApproval(approval(1, { ruleId: "first" }));
+      const opened = await store.openApproval(
+        approval(2, { createdAt: at(5), ruleId: "second", argsRedacted: { other: true } }),
+        1,
+      );
+      expect(opened).toEqual({ outcome: "existing", approval: first });
+      expect(await store.getApproval(uuid(2))).toBeNull();
+      expect(await store.listApprovals({})).toHaveLength(1);
+      // The oldest when there are several, like findPending.
+      await store.createApproval(approval(3, { createdAt: new Date(NOW.getTime() - 1000) }));
+      const again = await store.openApproval(approval(4, { createdAt: at(6) }), 5);
+      expect(again).toMatchObject({ outcome: "existing", approval: { id: uuid(3) } });
+    });
+
+    it("openApproval does not take for the call an approval of another actor or fingerprint, or one that is no longer pending", async () => {
+      await store.createApproval(approval(1, { actor: "bob" }));
+      await store.createApproval(approval(2, { fingerprint: "e".repeat(64) }));
+      await store.createApproval(approval(3, { ttlSeconds: 60 }));
+      await store.createApproval(approval(4));
+      await store.createApproval(approval(5));
+      await store.createApproval(approval(6));
+      await store.decideApproval(uuid(4), approve(), at(1));
+      await store.decideApproval(uuid(5), deny(), at(1));
+      await store.cancelApproval(uuid(6), at(1));
+      // The one that is left expires at 60, without anybody recording it.
+      const before = await store.openApproval(
+        approval(7, { createdAt: new Date(at(60).getTime() - 1) }),
+        9,
+      );
+      expect(before).toMatchObject({ outcome: "existing", approval: { id: uuid(3) } });
+      const after = await store.openApproval(approval(7, { createdAt: at(60) }), 9);
+      expect(after).toMatchObject({ outcome: "created", approval: { id: uuid(7) } });
+    });
+
+    it("openApproval gives the limit to an actor with that many pending approvals, and records nothing", async () => {
+      await store.createApproval(approval(1, { fingerprint: "one", ttlSeconds: 60 }));
+      await store.createApproval(approval(2, { fingerprint: "two" }));
+      await store.createApproval(approval(3, { fingerprint: "three", actor: "bob" }));
+      const refused = await store.openApproval(approval(4, { fingerprint: "four" }), 2);
+      expect(refused).toEqual({ outcome: "limit", approval: null });
+      expect(await store.getApproval(uuid(4))).toBeNull();
+      // A call whose approval is pending already is not one more.
+      expect(await store.openApproval(approval(5, { fingerprint: "two" }), 2)).toMatchObject({
+        outcome: "existing",
+        approval: { id: uuid(2) },
+      });
+      // Another actor has a count of its own.
+      expect(
+        await store.openApproval(approval(6, { fingerprint: "four", actor: "bob" }), 2),
+      ).toMatchObject({ outcome: "created" });
+      // An approval that expired, recorded or not, makes room; so does one that was decided.
+      expect(
+        await store.openApproval(approval(7, { fingerprint: "four", createdAt: at(60) }), 2),
+      ).toMatchObject({ outcome: "created" });
+      expect(
+        await store.openApproval(approval(8, { fingerprint: "five", createdAt: at(61) }), 2),
+      ).toMatchObject({ outcome: "limit" });
+      await store.decideApproval(uuid(2), deny(), at(62));
+      expect(
+        await store.openApproval(approval(8, { fingerprint: "five", createdAt: at(63) }), 2),
+      ).toMatchObject({ outcome: "created" });
+    });
+
+    it("AW-12 of many identical calls that ask at once, one creates the approval and the others find it", async () => {
+      const opened = await Promise.all(
+        Array.from({ length: 20 }, (_, n) => store.openApproval(approval(0x200 + n), 3)),
+      );
+      expect(opened.filter((one) => one.outcome === "created")).toHaveLength(1);
+      expect(opened.filter((one) => one.outcome === "existing")).toHaveLength(19);
+      expect(new Set(opened.map((one) => one.approval?.id)).size).toBe(1);
+      expect(await store.listApprovals({})).toHaveLength(1);
+    });
+
+    it("AW-16 of many different calls that ask at once, no more than the limit are recorded", async () => {
+      const opened = await Promise.all(
+        Array.from({ length: 20 }, (_, n) =>
+          store.openApproval(approval(0x200 + n, { fingerprint: `call-${String(n)}` }), 3),
+        ),
+      );
+      expect(opened.filter((one) => one.outcome === "created")).toHaveLength(3);
+      expect(opened.filter((one) => one.outcome === "limit")).toHaveLength(17);
+      expect(await store.countPending("alice", at(1))).toBe(3);
+    });
+
+    it("openApproval refuses what createApproval refuses, and a limit that is not a positive integer", async () => {
+      expect(await fieldOf(store.openApproval(approval(1, { id: "1" }), 1))).toBe(
+        "invalid_input:id",
+      );
+      expect(await fieldOf(store.openApproval(approval(1, { actor: 7 as never }), 1))).toBe(
+        "invalid_input:actor",
+      );
+      for (const most of [0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1, "3", undefined]) {
+        expect(await fieldOf(store.openApproval(approval(1), most as never))).toBe(
+          "invalid_input:maxPending",
+        );
+      }
+      await store.createApproval(approval(1, { fingerprint: "taken" }));
+      expect(await problemOf(store.openApproval(approval(1), 5))).toBe("duplicate");
+      expect(await store.listApprovals({})).toHaveLength(1);
+    });
+
     it("listApprovals filters by status, actor and limit, newest first", async () => {
       expect(await store.listApprovals({})).toEqual([]);
       const first = await store.createApproval(approval(1, { ttlSeconds: 60 }));

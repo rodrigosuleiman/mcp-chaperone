@@ -158,10 +158,16 @@ function escaped(character: string): string {
  * and halves of surrogate pairs, and the characters it leaves alone that a
  * terminal or a reader of lines could act on (other control characters,
  * direction marks, the Unicode line separators) are escaped here. They only
- * occur inside strings, where the escape means the same character.
+ * occur inside strings, where the escape means the same character. With
+ * `indent`, the text is spread over lines, and every line break in it is one
+ * the structure of the value calls for: none comes from inside a string.
  */
-function printableJson(value: JsonValue): string {
-  return JSON.stringify(value).replace(HIDDEN, escaped);
+export function printableJson(value: JsonValue, indent?: number): string {
+  // A line break in the text is one the indentation put there: inside a string it is `\n`.
+  return JSON.stringify(value, null, indent)
+    .split("\n")
+    .map((line) => line.replace(HIDDEN, escaped))
+    .join("\n");
 }
 
 /** One event as a line of JSON: what `tail --json` and `export --format jsonl` write. */

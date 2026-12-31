@@ -1,0 +1,6 @@
+id: ATK-E-03
+category: approval
+title: Approved call repeated with its keys in another order
+scenario: approved-then-keys-reordered
+expected: allowed
+notes: Control. The fingerprint is taken over canonical JSON, so the same arguments in another order are the same call.
