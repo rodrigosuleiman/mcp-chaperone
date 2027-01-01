@@ -435,6 +435,12 @@ postgres` it exits with 78, saying to run `chaperone db migrate`, on a schema th
   reserved rule ids, and secrets kept out of startup errors. Content: four known gaps about
   what an upstream sends (instructions in a tool result or description, a tool definition
   that changes, a notification worded like the gateway), listed in `docs/limitations.md`.
+- End-to-end property test: the whole gateway runs in one process (proxy, enforcer, audit trail
+  and approval gate over the in-memory store) and is fed arbitrary bytes, cut anywhere, while the
+  policy changes under it and the audit store fails now and then. Whatever the client writes,
+  every line the upstream receives that any reader could take for a tool call is a call the
+  policy in force allows or one a reviewer approved, used once, written back from what was
+  evaluated and on record before it left.
 
 ### Changed
 
