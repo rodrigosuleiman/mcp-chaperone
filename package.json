@@ -43,6 +43,7 @@
     "test:integration": "npm run build && vitest run --project integration",
     "test:e2e": "npm run build && vitest run --project e2e",
     "test:security": "npm run build && node --expose-gc test/security/runner.ts",
+    "test:perf": "npm run build && node test/perf/run.ts",
     "test:coverage": "npm run build && vitest run --project unit --project property --project integration --coverage",
     "db:up": "docker compose up --detach --wait",
     "db:down": "docker compose down --volumes",

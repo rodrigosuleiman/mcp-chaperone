@@ -1244,12 +1244,17 @@ npm run check   # lint, typecheck, every test layer and the coverage gates
 | `npm run db:up`, `db:down` | starts and removes a PostgreSQL for development with Docker Compose                                                |
 | `npm run test:e2e`         | end-to-end tests with the official MCP SDKs                                                                        |
 | `npm run test:security`    | attack suite, against the PostgreSQL that `CHAPERONE_TEST_DATABASE_URL` names; writes `docs/security-report.md`    |
+| `npm run test:perf`        | benchmarks against the compiled gateway; prints the table of [docs/performance.md](docs/performance.md)            |
 | `npm run test:coverage`    | unit, property and integration tests with coverage gates                                                           |
-| `npm run check`            | everything above except the attack suite; must be green                                                            |
+| `npm run check`            | everything above except the attack suite and the benchmarks; must be green                                         |
 
 Continuous integration runs the same steps on Linux and macOS with Node.js 24 and 26, against
 a PostgreSQL started for the job, and the attack suite in a workflow of its own, with a
 PostgreSQL of its own.
+
+What the gateway costs (the time it adds to a message and to a tool call, calls per second,
+memory, start) is measured by the benchmarks and written down, with the machine, the method
+and the targets that were missed, in [docs/performance.md](docs/performance.md).
 
 Protocol facts the gateway relies on are recorded, with links to the specification, in
 [docs/protocol-notes.md](docs/protocol-notes.md).

@@ -441,6 +441,13 @@ postgres` it exits with 78, saying to run `chaperone db migrate`, on a schema th
   every line the upstream receives that any reader could take for a tool call is a call the
   policy in force allows or one a reviewer approved, used once, written back from what was
   evaluated and on record before it left.
+- Benchmarks (`npm run test:perf`) and `docs/performance.md`: the time the compiled gateway
+  adds to a relayed message and to an allowed tool call (audit trail in memory and in
+  PostgreSQL), calls per second through one gateway and audit events per second with four,
+  the memory of the process at rest and over 100,000 calls, the time to start, `audit verify`
+  on a trail of a million events, and policy evaluation, redaction and canonical JSON on
+  large inputs. The document gives the numbers, the machine and the method, and says which
+  targets were missed.
 
 ### Changed
 
