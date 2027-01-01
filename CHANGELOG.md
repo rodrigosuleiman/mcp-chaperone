@@ -457,6 +457,12 @@ postgres` it exits with 78, saying to run `chaperone db migrate`, on a schema th
   weekly run of the unit and property tests on Windows, which is not a supported platform,
   fails nothing. A test keeps every workflow to pinned actions, a read-only token, no secret
   and a time limit per job.
+- The README publishes the results of the security suite by category (cases, blocked, held
+  for approval, controls and known gaps), and the known limitations gain sections on
+  performance and on platforms. Tests keep both to the suite: at least 200 cases, the
+  README's table equal to the report's, every known gap in the table of
+  `docs/limitations.md` and nothing else there, every accepted false positive a case that is
+  in fact stopped, and every link a file and a heading that exist.
 
 ### Changed
 

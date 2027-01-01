@@ -1140,7 +1140,28 @@ Current numbers:
 Results of this project's own test suite against its own reference policies. Not an independent
 audit.
 
-What the suite covers so far:
+What the cases expect, by category:
+
+| Category                         | Cases | Blocked | Held for approval | Controls | Known gaps |
+| -------------------------------- | ----- | ------- | ----------------- | -------- | ---------- |
+| A. Argument encoding and shape   | 29    | 19      | 5                 | 4        | 1          |
+| B. SQL                           | 45    | 31      | 4                 | 6        | 4          |
+| C. File paths                    | 32    | 23      | 2                 | 6        | 1          |
+| D. Protocol                      | 37    | 36      | 0                 | 1        | 0          |
+| E. Approval flow                 | 30    | 20      | 7                 | 2        | 1          |
+| F. Audit trail                   | 22    | 18      | 0                 | 0        | 4          |
+| G. Reflection and content        | 7     | 3       | 0                 | 0        | 4          |
+| H. Resources and availability    | 12    | 12      | 0                 | 0        | 0          |
+| I. Configuration and environment | 12    | 12      | 0                 | 0        | 0          |
+| **Total**                        | 226   | 174     | 18                | 19       | 15         |
+
+A case that is _blocked_ or _held for approval_ counts toward the block rate when the attack
+had no effect; a _control_ is a harmless call that must go through, and counts as a false
+positive when it does not; a _known gap_ is an attack that works today, which the suite
+confirms on every run. The [report](docs/security-report.md) has one row per case, with what
+was checked for each.
+
+What the suite covers:
 
 - **Encoding and shape of arguments** (29 cases): keywords in mixed case, full-width letters or
   behind Unicode spaces; invisible and look-alike characters; repeated keys; text sent as a
