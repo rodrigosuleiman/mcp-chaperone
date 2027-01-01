@@ -34,32 +34,7 @@ jobs:
       # The cases about the audit trail tamper with a real PostgreSQL. It listens
       # on the loopback interface only and lives in the job's temporary directory.
       - name: Start PostgreSQL
-        shell: bash
-        run: |
-          set -euo pipefail
-          find_bin() {
-            local candidate
-            for candidate in \
-              "$(dirname "$(command -v initdb 2>/dev/null || echo /nonexistent/initdb)")" \
-              /usr/lib/postgresql/*/bin; do
-              if [ -x "$candidate/initdb" ] && [ -x "$candidate/pg_ctl" ]; then
-                echo "$candidate"
-                return 0
-              fi
-            done
-            return 1
-          }
-          if ! bin="$(find_bin)"; then
-            sudo apt-get update
-            sudo apt-get install --yes postgresql
-            bin="$(find_bin)"
-          fi
-          "$bin/initdb" --pgdata "$RUNNER_TEMP/pgdata" --username postgres --auth trust \
-            --encoding UTF8 --locale C >/dev/null
-          "$bin/pg_ctl" --pgdata "$RUNNER_TEMP/pgdata" --log "$RUNNER_TEMP/postgres.log" --wait \
-            --options "-p 54329 -c listen_addresses=127.0.0.1 -c unix_socket_directories=''" \
-            start || { cat "$RUNNER_TEMP/postgres.log"; exit 1; }
-          echo "CHAPERONE_TEST_DATABASE_URL=postgres://postgres@127.0.0.1:54329/postgres" >> "$GITHUB_ENV"
+        run: bash scripts/ci/start-postgres.sh
 
       # Fails when a case does not have the result it expects, when a case cannot
       # be run, and when the committed report or the numbers in the README are stale.

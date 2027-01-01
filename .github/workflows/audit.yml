@@ -1,0 +1,44 @@
+name: Dependency audit
+
+# Every push, and every day: an advisory can be published against a dependency
+# without anything changing here.
+on:
+  push:
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Nothing is installed: both checks read package-lock.json, so no code of a
+      # dependency runs in this job.
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+
+      # Fails on an advisory of high or critical severity in any dependency,
+      # development ones included.
+      - name: Known vulnerabilities
+        run: npm audit --audit-level=high
+
+      # Fails when a package that is installed with the gateway has a license that
+      # is not on the list, or states none.
+      - name: Licenses
+        run: npm run audit:licenses

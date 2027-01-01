@@ -1247,10 +1247,22 @@ npm run check   # lint, typecheck, every test layer and the coverage gates
 | `npm run test:perf`        | benchmarks against the compiled gateway; prints the table of [docs/performance.md](docs/performance.md)            |
 | `npm run test:coverage`    | unit, property and integration tests with coverage gates                                                           |
 | `npm run check`            | everything above except the attack suite and the benchmarks; must be green                                         |
+| `npm run test:mutation`    | mutation tests of the policy evaluator, the operators, the path resolver and the approval rules; several minutes   |
+| `npm run audit:licenses`   | checks the license of every package that is installed with the gateway, from `package-lock.json`                   |
 
-Continuous integration runs the same steps on Linux and macOS with Node.js 24 and 26, against
-a PostgreSQL started for the job, and the attack suite in a workflow of its own, with a
-PostgreSQL of its own.
+Continuous integration runs the steps of `npm run check` on Linux and macOS with Node.js 24
+and 26, against a PostgreSQL started for the job, and the attack suite in a workflow of its
+own, with a PostgreSQL of its own. Both run on every push and pull request. Besides them:
+
+| Workflow         | When                  | What it does                                                                                                                                          |
+| ---------------- | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Dependency audit | every push, every day | fails on a published advisory of high or critical severity in any dependency (`npm audit`) and on a license that is not on the list; installs nothing |
+| Benchmarks       | every week, on demand | runs `npm run test:perf` and publishes the numbers as an artifact; a missed target does not fail it                                                   |
+| Mutation tests   | every week, on demand | runs `npm run test:mutation` and publishes the report as an artifact; fails below a score of 80                                                       |
+| Windows          | every week, on demand | runs the unit and property tests on Windows, which is not a supported platform; its result fails nothing                                              |
+
+Every workflow pins the actions it uses to a commit, gives its token read access only, and
+uses no secret; a test (`test/unit/ci/workflows.test.ts`) keeps it that way.
 
 What the gateway costs (the time it adds to a message and to a tool call, calls per second,
 memory, start) is measured by the benchmarks and written down, with the machine, the method

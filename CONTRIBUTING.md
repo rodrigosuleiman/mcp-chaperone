@@ -52,6 +52,17 @@ The integration tests of the store run against a real PostgreSQL, named by
 a schema of its own in that database and drops it afterwards. Without the variable those
 tests are skipped on your machine; in continuous integration a missing database is an error.
 
+The tests of the policy evaluator, the operators, the path resolver and the approval rules are
+themselves tested by mutation (`npm run test:mutation`, every week in continuous
+integration): each small change to those files has to make a test fail. A change to one of
+them should leave the score where it was; a mutant that survives and matters becomes a test.
+
+A new dependency has to pass the two checks of the dependency audit: `npm audit` at high
+severity, and `npm run audit:licenses`, which accepts the licenses listed in
+`scripts/check-licenses.ts` for everything that is installed with the gateway. A new workflow,
+or a new step in one, has to pass `test/unit/ci/workflows.test.ts`: actions pinned to a commit,
+a token that can only read, no secret, a time limit.
+
 Tests must be deterministic: inject the clock and ids, wait for conditions instead of sleeping,
 and never depend on test order or on external network access. A flaky test is fixed or removed,
 never retried.

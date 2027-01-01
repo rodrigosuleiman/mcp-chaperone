@@ -448,6 +448,15 @@ postgres` it exits with 78, saying to run `chaperone db migrate`, on a schema th
   on a trail of a million events, and policy evaluation, redaction and canonical JSON on
   large inputs. The document gives the numbers, the machine and the method, and says which
   targets were missed.
+- Three more workflows: a dependency audit on every push and every day (`npm audit` at high
+  severity and `npm run audit:licenses`, which reads `package-lock.json` and fails on a
+  license that is not on its list of permissive ones); the benchmarks every week and on
+  demand, with the results published as an artifact; and mutation tests
+  (`npm run test:mutation`, Stryker) of the policy evaluator, the operators, the path
+  resolver and the approval rules every week and on demand, failing below a score of 80. A
+  weekly run of the unit and property tests on Windows, which is not a supported platform,
+  fails nothing. A test keeps every workflow to pinned actions, a read-only token, no secret
+  and a time limit per job.
 
 ### Changed
 

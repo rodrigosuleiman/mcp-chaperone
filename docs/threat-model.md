@@ -292,8 +292,10 @@ client and never recorded; only its size is.
 4. **The upstream is started without a shell.**
 5. **The gateway's own secrets do not reach the upstream.**
 6. **The build is checked.** Continuous integration runs the tests, the coverage gates and
-   the security suite on every push, with every GitHub action pinned to a commit and a token
-   that can only read.
+   the security suite on every push, with every GitHub action pinned to a commit, a token
+   that can only read and no secret. The dependencies are audited on every push and every
+   day: a published advisory of high or critical severity, or a license that is not on the
+   list, fails the run.
 
 ## Not covered
 

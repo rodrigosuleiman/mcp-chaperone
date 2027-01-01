@@ -44,7 +44,9 @@
     "test:e2e": "npm run build && vitest run --project e2e",
     "test:security": "npm run build && node --expose-gc test/security/runner.ts",
     "test:perf": "npm run build && node test/perf/run.ts",
+    "test:mutation": "stryker run",
     "test:coverage": "npm run build && vitest run --project unit --project property --project integration --coverage",
+    "audit:licenses": "node scripts/check-licenses.ts",
     "db:up": "docker compose up --detach --wait",
     "db:down": "docker compose down --volumes",
     "check": "npm run lint && npm run typecheck && npm test && npm run test:integration && npm run test:e2e && npm run test:coverage"
@@ -54,6 +56,8 @@
     "@modelcontextprotocol/client": "2.6.0",
     "@modelcontextprotocol/sdk": "1.32.3",
     "@modelcontextprotocol/server": "2.6.0",
+    "@stryker-mutator/core": "10.3.0",
+    "@stryker-mutator/vitest-runner": "10.3.0",
     "@types/node": "24.19.5",
     "@types/pg": "8.23.1",
     "@vitest/coverage-v8": "5.1.2",

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { approverTokenHash, isApproverToken } from "../../../src/approval/index.js";
 import {
@@ -24,6 +24,11 @@ import type { TestSchema } from "../../fixtures/postgres.js";
 
 const DATABASE = testDatabaseUrl();
 const BIN = fileURLToPath(new URL("../../../dist/cli/bin.js", import.meta.url));
+
+// A test here starts the compiled binary several times, one after the other, and on a slow
+// machine each start takes about half a second: the default of five seconds per test leaves
+// too little room for that. A guard against a test that never ends, never a measurement.
+vi.setConfig({ testTimeout: 60_000 });
 const scratch = mkdtempSync(join(tmpdir(), "approver-cli-test-"));
 
 const CONFIG = `version: 1

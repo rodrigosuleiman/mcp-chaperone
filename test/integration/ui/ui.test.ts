@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { approverTokenHash } from "../../../src/approval/index.js";
 import { main } from "../../../src/cli/main.js";
@@ -31,6 +31,11 @@ import type { FakeProcess } from "../../unit/cli/support.js";
 
 const DATABASE = testDatabaseUrl();
 const BIN = fileURLToPath(new URL("../../../dist/cli/bin.js", import.meta.url));
+
+// A test here starts the compiled binary several times, one after the other, and on a slow
+// machine each start takes about half a second: the default of five seconds per test leaves
+// too little room for that. A guard against a test that never ends, never a measurement.
+vi.setConfig({ testTimeout: 60_000 });
 const WAIT_MS = 10_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const ADDRESS = /^chaperone: the approval interface is at (http:\/\/[^/\s]+)\/$/m;

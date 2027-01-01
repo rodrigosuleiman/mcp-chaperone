@@ -18,19 +18,23 @@ instead. A dependency that is not listed here does not get merged.
 ## Development
 
 Development dependencies are pinned to exact versions and never ship in the published package.
+Their licenses are not checked; those of the runtime dependencies and of everything they
+bring are, by `npm run audit:licenses`, against a list of permissive licenses
+(`scripts/check-licenses.ts`).
 
-| Package                  | Why                                                                                         |
-| ------------------------ | ------------------------------------------------------------------------------------------- |
-| `typescript`             | Compiler and type checker. Held at 6.0.x, the newest line supported by `typescript-eslint`. |
-| `@types/node`            | Node.js type definitions, matching the minimum supported major.                             |
-| `vitest`                 | Test runner.                                                                                |
-| `@vitest/coverage-v8`    | Coverage with the thresholds that gate the build.                                           |
-| `fast-check`             | Property-based testing.                                                                     |
-| `eslint`, `@eslint/js`   | Linting.                                                                                    |
-| `typescript-eslint`      | Type-aware lint rules (strict preset).                                                      |
-| `eslint-config-prettier` | Turns off lint rules that conflict with the formatter.                                      |
-| `prettier`               | Formatting, checked as part of linting.                                                     |
-| `@types/pg`              | Type definitions of `pg`.                                                                   |
+| Package                                                   | Why                                                                                                                        |
+| --------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `typescript`                                              | Compiler and type checker. Held at 6.0.x, the newest line supported by `typescript-eslint`.                                |
+| `@types/node`                                             | Node.js type definitions, matching the minimum supported major.                                                            |
+| `vitest`                                                  | Test runner.                                                                                                               |
+| `@vitest/coverage-v8`                                     | Coverage with the thresholds that gate the build.                                                                          |
+| `fast-check`                                              | Property-based testing.                                                                                                    |
+| `eslint`, `@eslint/js`                                    | Linting.                                                                                                                   |
+| `typescript-eslint`                                       | Type-aware lint rules (strict preset).                                                                                     |
+| `eslint-config-prettier`                                  | Turns off lint rules that conflict with the formatter.                                                                     |
+| `prettier`                                                | Formatting, checked as part of linting.                                                                                    |
+| `@types/pg`                                               | Type definitions of `pg`.                                                                                                  |
+| `@stryker-mutator/core`, `@stryker-mutator/vitest-runner` | Mutation tests of the policy evaluator, the operators, the path resolver and the approval rules (`npm run test:mutation`). |
 
 The official MCP SDKs are used by the end-to-end tests only, to put a real client and a real
 server on either side of the compiled gateway. The gateway itself never imports them (see

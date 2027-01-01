@@ -5,3 +5,6 @@ package-lock.json
 docs/security-report.md
 # Its results are written by `npm run test:perf -- --update docs/performance.md`.
 docs/performance.md
+# Written by `npm run test:mutation`.
+reports/
+.stryker-tmp/
