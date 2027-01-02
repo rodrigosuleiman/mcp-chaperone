@@ -485,9 +485,35 @@ postgres` it exits with 78, saying to run `chaperone db migrate`, on a schema th
   session between an SDK client and server, and `audit verify`. It checks that the tarball
   holds the built gateway, its migrations and nothing from the source tree, and that the
   installation works without any development dependency.
+- Documentation for a first version. The README is one page: what the gateway is, a quick
+  start, how it works, a commented policy, approval and audit in a paragraph each, the
+  results of the security suite, what the project does not do and when to use something
+  else, compatibility, and a self-assessed table of how it relates to the OWASP MCP Top 10.
+  The reference material it used to carry is in four documents: `docs/policy-reference.md`
+  (the policy file, every operator and normalizer, advice on writing rules that hold, the
+  list of tools, reload, `policy lint` and `policy test`), `docs/configuration.md` (a file
+  with every setting at its default, what is redacted, the database, notifications),
+  `docs/commands.md` (every command and exit code, the web interface and its API) and
+  `docs/tool-calls.md` (every answer a client can get, approvals, the audit trail).
+  `docs/roadmap.md` says what comes next and what is not planned, and `test/security/README.md`
+  describes what the attack cases send.
+- Example policies in `examples/policies`: `postgres-readonly.yaml` and
+  `filesystem-sandbox.yaml`, which are the reference policies of the security suite byte for
+  byte, and `github.yaml`, which goes by tool names and was not tried against a real server.
+- Tests that hold the documents to the code: every link between documents leads to a file
+  and a heading that exist; the configuration reference shows exactly the settings the
+  schema takes, each at its default; the command reference names every command and every
+  option the executable has; the policy reference names every operator, normalizer and lint
+  warning and shows only policies that load; the README's quick start, commented policy,
+  compatibility table and list of documents are checked against the repository; each of the
+  eight decision records has its four parts.
 
 ### Changed
 
+- `SECURITY.md` asks reporters to read the known limitations and the threat model first:
+  what they list is documented behavior, and anything that contradicts them is a
+  vulnerability. `CONTRIBUTING.md` carries the table of scripts and of workflows that was in
+  the README, and says how the documents are kept true.
 - `approval.notify.webhook_url` and `approval.notify.ui_base_url` are checked when the
   configuration is loaded: both must be `http` or `https` addresses, the second without a
   query or a fragment. Before, any text that was not empty was accepted.

@@ -24,7 +24,7 @@ import type { Store } from "../../../src/store/index.js";
 import { CONFIG_TEXT, fakeProcess, workspace } from "./support.js";
 
 const files = workspace();
-const README = readFileSync(new URL("../../../README.md", import.meta.url), "utf8");
+const COMMANDS = readFileSync(new URL("../../../docs/commands.md", import.meta.url), "utf8");
 const POSTGRES_CONFIG = CONFIG_TEXT.replace(
   "driver: memory",
   "driver: postgres\n  url: postgres://gateway:hunter2@db.internal:5432/audit",
@@ -164,11 +164,11 @@ describe("chaperone ui, before it listens", () => {
   });
 });
 
-describe("ui: the README", () => {
-  const flat = README.replace(/\s+/g, " ");
+describe("ui: the command reference", () => {
+  const flat = COMMANDS.replace(/\s+/g, " ");
 
   it("shows the command with the address it listens on by default", () => {
-    expect(README).toContain(
+    expect(COMMANDS).toContain(
       `chaperone ui                                # http://${DEFAULT_UI_HOST}:${String(DEFAULT_UI_PORT)}/\n`,
     );
     expect(flat).toContain("It listens on `127.0.0.1` unless told otherwise.");
@@ -189,7 +189,7 @@ describe("ui: the README", () => {
     "| `/history` ",
     "| `/audit` ",
   ])("names %s", (address) => {
-    expect(README).toContain(address);
+    expect(COMMANDS).toContain(address);
   });
 
   it("says what a POST must carry, and what every answer carries", () => {
@@ -218,11 +218,10 @@ describe("ui: the README", () => {
   });
 
   it("no longer says that the protection against other pages is missing", () => {
-    const section = README.slice(
-      README.indexOf("## The web interface"),
-      README.indexOf("## What the client sees of `tools/list`"),
-    );
+    const start = COMMANDS.indexOf("\n## The web interface\n");
+    expect(start).toBeGreaterThanOrEqual(0);
+    const section = COMMANDS.slice(start);
     expect(section).not.toContain("Not built yet");
-    expect(section).toContain("(docs/limitations.md#the-web-interface)");
+    expect(section).toContain("(limitations.md#the-web-interface)");
   });
 });

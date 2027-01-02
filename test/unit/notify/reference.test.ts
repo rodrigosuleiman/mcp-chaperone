@@ -12,15 +12,13 @@ import {
 } from "../../../src/notify/index.js";
 import type { Approval } from "../../../src/store/index.js";
 
-const README = readFileSync(fileURLToPath(new URL("../../../README.md", import.meta.url)), "utf8");
-const LIMITATIONS = readFileSync(
-  fileURLToPath(new URL("../../../docs/limitations.md", import.meta.url)),
-  "utf8",
-);
-const section = README.slice(
-  README.indexOf("### Telling approvers"),
-  README.indexOf("## Deciding an approval"),
-);
+const read = (path: string): string =>
+  readFileSync(fileURLToPath(new URL(`../../../${path}`, import.meta.url)), "utf8");
+const CONFIGURATION = read("docs/configuration.md");
+const COMMANDS = read("docs/commands.md");
+const LIMITATIONS = read("docs/limitations.md");
+// The last section of the configuration reference.
+const section = CONFIGURATION.slice(CONFIGURATION.indexOf("\n## Telling approvers\n"));
 const flat = section.replace(/\s+/g, " ");
 
 const APPROVAL: Approval = {
@@ -46,11 +44,12 @@ const APPROVAL: Approval = {
   consumedByInstance: null,
 };
 
-describe("the README on telling approvers", () => {
-  it("has the section, between the approvals and the decisions", () => {
-    expect(section.length).toBeGreaterThan(0);
-    expect(README).toContain("(#telling-approvers)");
-    expect(README).not.toContain("still to come");
+describe("the configuration reference on telling approvers", () => {
+  it("has the section, and the command reference sends the reader there", () => {
+    expect(CONFIGURATION).toContain("\n## Telling approvers\n");
+    expect(section.slice(1)).not.toMatch(/\n## /);
+    expect(COMMANDS).toContain("(configuration.md#telling-approvers)");
+    expect(CONFIGURATION).not.toContain("still to come");
   });
 
   it("shows the line of text the slack format sends", () => {
@@ -59,7 +58,7 @@ describe("the README on telling approvers", () => {
       uiBaseUrl: "http://127.0.0.1:8787",
       includeArgs: false,
     }) as { text: string };
-    // The README names the parts where the notification has their values.
+    // The reference names the parts where the notification has their values.
     const shown = built.text
       .replaceAll("&lt;", "<")
       .replaceAll("&gt;", ">")

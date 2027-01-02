@@ -88,6 +88,9 @@ them before use reads something else, and the policy has no way to know.
 
 ## Policies
 
+What follows from these for someone writing a policy is under
+[Writing rules that hold](policy-reference.md#writing-rules-that-hold).
+
 - **A missing or mistyped argument makes a test false**, negated tests included. A rule that
   allows must say what has to be there; a rule that denies "when the field is missing" needs
   `exists: false`. `chaperone policy lint` warns where a false test is the permissive side.

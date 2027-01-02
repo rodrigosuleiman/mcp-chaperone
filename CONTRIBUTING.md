@@ -14,8 +14,41 @@ npm run check
 ```
 
 `npm run check` runs lint, typecheck, every test layer and the coverage gates. It must be green
-before you open a pull request. Continuous integration runs the same steps on Linux and
-macOS with Node.js 24 and 26.
+before you open a pull request.
+
+| Script                     | What it does                                                                                                       |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `npm run build`            | compiles to `dist/`                                                                                                |
+| `npm run lint`             | ESLint and Prettier in check mode                                                                                  |
+| `npm run typecheck`        | `tsc --noEmit`                                                                                                     |
+| `npm test`                 | unit and property tests                                                                                            |
+| `npm run test:integration` | integration tests against the compiled binary and, when `CHAPERONE_TEST_DATABASE_URL` names one, a real PostgreSQL |
+| `npm run db:up`, `db:down` | starts and removes a PostgreSQL for development with Docker Compose                                                |
+| `npm run test:e2e`         | end-to-end tests with the official MCP SDKs                                                                        |
+| `npm run test:security`    | attack suite, against the PostgreSQL that `CHAPERONE_TEST_DATABASE_URL` names; writes `docs/security-report.md`    |
+| `npm run test:perf`        | benchmarks against the compiled gateway; prints the table of [docs/performance.md](docs/performance.md)            |
+| `npm run test:coverage`    | unit, property and integration tests with coverage gates                                                           |
+| `npm run check`            | everything above except the attack suite and the benchmarks; must be green                                         |
+| `npm run test:mutation`    | mutation tests of the policy evaluator, the operators, the path resolver and the approval rules; several minutes   |
+| `npm run audit:licenses`   | checks the license of every package that is installed with the gateway, from `package-lock.json`                   |
+
+## Continuous integration
+
+Continuous integration runs the steps of `npm run check` on Linux and macOS with Node.js 24
+and 26, against a PostgreSQL started for the job, and the attack suite in a workflow of its
+own, with a PostgreSQL of its own. A third workflow plays the [demo](examples/demo/README.md)
+with Docker Compose, as its README says to. The three run on every push and pull request.
+Besides them:
+
+| Workflow         | When                  | What it does                                                                                                                                          |
+| ---------------- | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Dependency audit | every push, every day | fails on a published advisory of high or critical severity in any dependency (`npm audit`) and on a license that is not on the list; installs nothing |
+| Benchmarks       | every week, on demand | runs `npm run test:perf` and publishes the numbers as an artifact; a missed target does not fail it                                                   |
+| Mutation tests   | every week, on demand | runs `npm run test:mutation` and publishes the report as an artifact; fails below a score of 80                                                       |
+| Windows          | every week, on demand | runs the unit and property tests on Windows, which is not a supported platform; its result fails nothing                                              |
+
+Every workflow pins the actions it uses to a commit, gives its token read access only, and
+uses no secret; a test (`test/unit/ci/workflows.test.ts`) keeps it that way.
 
 ## Ground rules
 
@@ -118,6 +151,24 @@ Property tests draw a fresh seed on every local run and print it on failure. Set
 
 Coverage gates are enforced by `npm run check`: 90% of lines and 85% of branches globally, with
 stricter per-folder gates for the security-critical modules (see `vitest.config.ts`).
+
+## Documentation
+
+The documents say what the code does, and tests keep them to it
+(`test/unit/docs`, and the tests of each command): the README's numbers and tables, the
+examples of the policy reference, every setting of the configuration reference, every
+command and option of the command reference, every link between documents. A change to
+behavior changes the document in the same pull request.
+
+- The README stays short. Reference material goes to `docs/`:
+  [policy-reference.md](docs/policy-reference.md), [configuration.md](docs/configuration.md),
+  [commands.md](docs/commands.md) and [tool-calls.md](docs/tool-calls.md).
+- What does not hold goes to [docs/limitations.md](docs/limitations.md), in the same pull
+  request that finds it.
+- Never document a client, a version or a result that was not tested.
+- An idea that is out of scope goes to [docs/roadmap.md](docs/roadmap.md), not into the code.
+- `examples/policies/postgres-readonly.yaml` and `filesystem-sandbox.yaml` are copies of the
+  reference policies in `test/security/policies`: change both or neither.
 
 ## Commits and pull requests
 

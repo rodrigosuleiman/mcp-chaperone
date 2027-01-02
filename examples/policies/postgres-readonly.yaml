@@ -1,0 +1,89 @@
+# Reference policy for a SQL tool: plain SELECT statements are allowed, data
+# changes need a human decision, everything else is denied.
+#
+# It matches patterns, it does not parse SQL. What it catches and what it
+# cannot catch is what the attack suite measures. The real defense is a
+# database role that can only read.
+version: 1
+default: deny
+
+rules:
+  - id: no-control-characters
+    description: A server written in C may stop reading a string at a NUL character.
+    tool: query
+    when:
+      arg: sql
+      matches: '[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]'
+    action: deny
+    message: Control characters are not allowed in a statement.
+
+  - id: one-statement-per-call
+    description: A semicolon outside comments could start a second statement.
+    tool: query
+    when:
+      arg: sql
+      normalize: [strip_sql_comments]
+      contains: ";"
+    action: deny
+    message: Only one statement per call, without a semicolon.
+
+  - id: no-escaped-identifiers
+    description: >-
+      U&"..." writes an identifier with Unicode escapes, so a function could be
+      named without any of its letters appearing in the statement.
+    tool: query
+    when:
+      arg: sql
+      normalize: [nfkc, strip_sql_comments, lower]
+      matches: 'u&["'']'
+    action: deny
+    message: Unicode-escaped identifiers and strings are not accepted.
+
+  - id: no-select-into
+    description: >-
+      SELECT ... INTO creates a table. The word is only looked for in a
+      statement that starts with SELECT: INSERT INTO is a write like any other
+      and goes to a human.
+    tool: query
+    when:
+      arg: sql
+      normalize: [nfkc, strip_sql_comments, collapse_whitespace, trim, lower]
+      matches: '^select\b.*\binto\b'
+    action: deny
+    message: SELECT ... INTO is not accepted.
+
+  - id: no-side-effects-in-select
+    description: Constructs that write, lock, run code or read files from inside a statement.
+    tool: query
+    when:
+      arg: sql
+      normalize: [nfkc, strip_sql_comments, collapse_whitespace, trim, lower]
+      matches: '\b(for (update|share|no key update|key share)|copy|pg_sleep\w*|pg_read_file|pg_read_binary_file|pg_ls_\w+|pg_stat_file|pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|pg_switch_wal|pg_create_restore_point|pg_logical_emit_message|pg_notify|pg_\w*advisory\w*|lo_\w+|dblink\w*|query_to_xml\w*|set_config|current_setting|nextval|setval)\b'
+    action: deny
+    message: This statement uses a construct with side effects.
+
+  - id: read-only-sql
+    description: Plain SELECT statements.
+    tool: query
+    when:
+      arg: sql
+      normalize: [nfkc, strip_sql_comments, collapse_whitespace, trim, lower]
+      matches: '^select\s'
+    action: allow
+
+  - id: writes-need-approval
+    description: Data changes go to a human.
+    tool: query
+    when:
+      arg: sql
+      normalize: [nfkc, strip_sql_comments, collapse_whitespace, trim, lower]
+      matches: '^(insert|update|delete)\s'
+    action: require_approval
+    approval:
+      reason: Data modification requires sign-off.
+
+  - id: no-other-sql
+    description: Schema changes, privileges, procedures and anything this file does not know.
+    tool: query
+    action: deny
+    message: Only SELECT, INSERT, UPDATE and DELETE statements are accepted.

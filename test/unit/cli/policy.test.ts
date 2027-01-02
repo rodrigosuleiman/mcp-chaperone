@@ -555,15 +555,18 @@ describe("policy: command line", () => {
   });
 });
 
-describe("policy: the README", () => {
-  const readme = readFileSync(new URL("../../../README.md", import.meta.url), "utf8");
+describe("policy: the policy reference", () => {
+  const reference = readFileSync(
+    new URL("../../../docs/policy-reference.md", import.meta.url),
+    "utf8",
+  );
   const block = (language: string, after: string): string => {
-    const start = readme.indexOf(`\`\`\`${language}\n`, readme.indexOf(after));
-    const end = readme.indexOf("\n```\n", start);
-    if (!readme.includes(after) || start === -1 || end === -1) {
-      throw new Error("the README no longer has that block");
+    const start = reference.indexOf(`\`\`\`${language}\n`, reference.indexOf(after));
+    const end = reference.indexOf("\n```\n", start);
+    if (!reference.includes(after) || start === -1 || end === -1) {
+      throw new Error("the policy reference no longer has that block");
     }
-    return readme.slice(start + language.length + 4, end + 1);
+    return reference.slice(start + language.length + 4, end + 1);
   };
   const file = policyFile(block("yaml", "## Policy file"));
 
@@ -585,7 +588,7 @@ describe("policy: the README", () => {
       "--args",
       '{"sql": "DELETE FROM users"}',
     ];
-    expect(readme).toContain(
+    expect(reference).toContain(
       'chaperone policy test policy.yaml --tool query --args \'{"sql": "DELETE FROM users"}\' --explain',
     );
     expect((await run([...argv, "--explain"])).stdout).toBe(block("text", "## Checking a policy"));
