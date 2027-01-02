@@ -67,6 +67,7 @@ describe("the workflows", () => {
     expect(FILES).toEqual([
       "audit.yml",
       "ci.yml",
+      "demo.yml",
       "mutation.yml",
       "perf.yml",
       "security.yml",
@@ -74,8 +75,8 @@ describe("the workflows", () => {
     ]);
   });
 
-  it("run the tests and the attack suite on every push and pull request", () => {
-    for (const file of ["ci.yml", "security.yml"]) {
+  it("run the tests, the attack suite and the demo on every push and pull request", () => {
+    for (const file of ["ci.yml", "demo.yml", "security.yml"]) {
       expect(Object.keys(workflow(file).on).sort()).toEqual(["pull_request", "push"]);
     }
   });
@@ -397,6 +398,33 @@ describe("the mutation tests", () => {
     const ci = workflow("ci.yml").jobs["test"] as unknown as { env: Record<string, string> };
     expect(job.env["FAST_CHECK_SEED"]).toBe(ci.env["FAST_CHECK_SEED"]);
     expect(job.env["FAST_CHECK_SEED"]).toMatch(/^\d+$/);
+  });
+});
+
+describe("the demo run", () => {
+  const COMPOSE = "docker compose --file examples/demo/docker-compose.yml";
+  const steps = (workflow("demo.yml").jobs["demo"]?.steps ?? []) as (Step & { if?: string })[];
+
+  it("plays the demo as its README says, and ends with the script's exit code", () => {
+    expect(steps.map((step) => step.run).filter((run) => run !== undefined)).toEqual([
+      `${COMPOSE} up --build --exit-code-from demo`,
+      `${COMPOSE} logs --no-color`,
+      `${COMPOSE} down --volumes`,
+    ]);
+    expect(read("examples/demo/docker-compose.yml")).toContain("\n  demo:\n");
+    // The README's command is the same one, given from the example's directory.
+    expect(read("examples/demo/README.md")).toContain(
+      "cd examples/demo\ndocker compose up --build\n",
+    );
+  });
+
+  it("needs nothing on the runner but Docker", () => {
+    expect(steps.filter((step) => step.uses !== undefined)).toHaveLength(1);
+    expect(steps.map((step) => step.run ?? "").join("\n")).not.toMatch(/npm|node /);
+  });
+
+  it("shows the containers' logs when it fails and always stops them", () => {
+    expect(steps.map((step) => step.if)).toEqual([undefined, undefined, "failure()", "always()"]);
   });
 });
 

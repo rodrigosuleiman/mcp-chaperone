@@ -463,6 +463,14 @@ postgres` it exits with 78, saying to run `chaperone db migrate`, on a schema th
   README's table equal to the report's, every known gap in the table of
   `docs/limitations.md` and nothing else there, every accepted false positive a case that is
   in fact stopped, and every link a file and a heading that exist.
+- A demo that runs with one command (`examples/demo`, Docker Compose): a made-up shop
+  database, an MCP server that runs SQL on it, the gateway in front of that server, the web
+  interface and an agent that plays a script. A read goes through, a `DELETE` is held until
+  a reviewer approves it on the web interface, a `DROP TABLE` is denied, and
+  `chaperone audit verify` confirms the trail. The script checks every step against the
+  gateway's answer and against the database and exits with 0 only when all of them held;
+  with `--manual` it waits for a person to decide in a browser. A workflow plays the demo
+  with Docker Compose on every push and pull request.
 
 ### Changed
 

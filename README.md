@@ -53,6 +53,18 @@ Who the gateway defends against, what stands in the way of each of them and wher
 stops is in the [threat model](docs/threat-model.md); what is known not to hold is in the
 [known limitations](docs/limitations.md).
 
+## Demo
+
+[`examples/demo`](examples/demo/README.md) plays the whole story with one command and
+nothing installed but Docker: an agent reads a database through the gateway, its `DELETE`
+waits until a person approves it on the web interface, its `DROP TABLE` is denied, and the
+audit trail of it all verifies.
+
+```sh
+cd examples/demo
+docker compose up --build
+```
+
 ## Running the proxy
 
 ```sh
@@ -1273,7 +1285,9 @@ npm run check   # lint, typecheck, every test layer and the coverage gates
 
 Continuous integration runs the steps of `npm run check` on Linux and macOS with Node.js 24
 and 26, against a PostgreSQL started for the job, and the attack suite in a workflow of its
-own, with a PostgreSQL of its own. Both run on every push and pull request. Besides them:
+own, with a PostgreSQL of its own. A third workflow plays the [demo](examples/demo/README.md)
+with Docker Compose, as its README says to. The three run on every push and pull request.
+Besides them:
 
 | Workflow         | When                  | What it does                                                                                                                                          |
 | ---------------- | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
