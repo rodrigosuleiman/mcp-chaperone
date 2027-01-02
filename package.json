@@ -1,7 +1,6 @@
 {
   "name": "mcp-chaperone",
-  "version": "0.0.0",
-  "private": true,
+  "version": "0.1.0",
   "description": "Security gateway for MCP tool calls: declarative allow/deny policy, human approval for risky actions, and a tamper-evident audit trail.",
   "keywords": [
     "mcp",

@@ -8,14 +8,16 @@ A security gateway that sits between an MCP client and an MCP server and, for ev
 applies a declarative policy (allow, deny or ask a person), holds the call while a person
 decides, and records what was decided in an audit trail that shows when it was tampered with.
 
-> **Status: not released yet.** Everything this page describes is built and tested; no
-> version has been published, so the gateway is installed from a clone of this repository.
+> **Status: 0.1.0, the first release.** Everything this page describes is built and tested.
+> It speaks stdio only, and [what it does not do](#what-this-project-does-not-do) is part of
+> what it is: read that section before relying on it.
 
 ## Quick start
 
 The fastest way to see it is the [demo](examples/demo/README.md), which needs nothing but
-Docker: an agent reads a database through the gateway, its `DELETE` waits until a person
-approves it on a web page, its `DROP TABLE` is denied, and the audit trail of it all verifies.
+Docker and a clone of this repository: an agent reads a database through the gateway, its
+`DELETE` waits until a person approves it on a web page, its `DROP TABLE` is denied, and the
+audit trail of it all verifies.
 
 ```sh
 cd examples/demo && docker compose up --build
@@ -24,9 +26,8 @@ cd examples/demo && docker compose up --build
 To put it in front of a server of your own (Node.js 24 or newer):
 
 ```sh
-git clone https://github.com/rodrigosuleiman/mcp-chaperone && cd mcp-chaperone
-npm ci && npm run build && npm link     # puts `chaperone` on the PATH
-cp examples/policies/postgres-readonly.yaml policy.yaml
+npm install --global mcp-chaperone      # puts `chaperone` on the PATH
+curl -fsSLo policy.yaml https://raw.githubusercontent.com/rodrigosuleiman/mcp-chaperone/v0.1.0/examples/policies/postgres-readonly.yaml
 $EDITOR chaperone.config.yaml           # the five lines below
 chaperone validate --config chaperone.config.yaml
 chaperone policy test policy.yaml --tool query --args '{"sql": "DROP TABLE users"}'

@@ -46,9 +46,29 @@ Besides them:
 | Benchmarks       | every week, on demand | runs `npm run test:perf` and publishes the numbers as an artifact; a missed target does not fail it                                                   |
 | Mutation tests   | every week, on demand | runs `npm run test:mutation` and publishes the report as an artifact; fails below a score of 80                                                       |
 | Windows          | every week, on demand | runs the unit and property tests on Windows, which is not a supported platform; its result fails nothing                                              |
+| Release          | a tag `v*` is pushed  | checks the tagged commit, publishes the package to npm with provenance and creates the GitHub release; see [Releasing](#releasing)                    |
 
 Every workflow pins the actions it uses to a commit, gives its token read access only, and
-uses no secret; a test (`test/unit/ci/workflows.test.ts`) keeps it that way.
+uses no secret; a test (`test/unit/ci/workflows.test.ts`) keeps it that way. The release
+workflow is the one exception, and the test names it: the job that publishes may ask for a
+provenance statement and its last step reads the npm token, and the job that creates the
+GitHub release may write to the repository. Neither of the two runs a test.
+
+## Releasing
+
+A release is made by the maintainer, from `main`:
+
+1. A pull request sets the version in `package.json`, `package-lock.json` and
+   `src/version.ts`, and moves what is under `[Unreleased]` in `CHANGELOG.md` to a section
+   `## [x.y.z] - date`, with the link definitions at the end of the file.
+   `node scripts/release.ts vx.y.z` says whether the repository is ready for that tag.
+2. Once it is merged, the tag `vx.y.z` is pushed on that commit of `main`.
+3. The release workflow checks the tag against the versions and the changelog, runs
+   everything `npm run check` runs and the attack suite, publishes the package to npm with
+   `--provenance`, and creates the GitHub release with the changelog section as its notes.
+
+The workflow needs one repository secret, `NPM_TOKEN`: an npm access token that may publish
+`mcp-chaperone`. Nothing else in the repository reads it.
 
 ## Ground rules
 

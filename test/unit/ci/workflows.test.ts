@@ -70,6 +70,7 @@ describe("the workflows", () => {
       "demo.yml",
       "mutation.yml",
       "perf.yml",
+      "release.yml",
       "security.yml",
       "windows.yml",
     ]);
@@ -109,20 +110,29 @@ describe("the workflows", () => {
     }
   });
 
-  it("give the token read access to the contents and nothing else", () => {
+  it("give the token read access to the contents and nothing else, except to release", () => {
     for (const [, { permissions }] of WORKFLOWS) {
       expect(permissions).toEqual({ contents: "read" });
     }
-    for (const { job } of JOBS) {
-      expect(job.permissions).toBeUndefined();
-    }
+    const more = JOBS.filter(({ job }) => job.permissions !== undefined);
+    expect(more.map(({ file, id, job }) => [`${file}:${id}`, job.permissions])).toEqual([
+      ["release.yml:publish", { contents: "read", "id-token": "write" }],
+      ["release.yml:github-release", { contents: "write" }],
+    ]);
   });
 
-  it("use no secret", () => {
-    for (const [, text] of TEXTS) {
-      expect(text).not.toMatch(/secrets\s*\./);
+  it("use no secret, except the npm token in the step that publishes", () => {
+    for (const [file, text] of TEXTS) {
       expect(text).not.toContain("secrets:");
+      expect(text.match(/secrets\s*\.\s*\w+/g) ?? []).toEqual(
+        file === "release.yml" ? ["secrets.NPM_TOKEN"] : [],
+      );
+      expect(text).not.toMatch(/secrets\s*\[|toJSON\s*\(\s*secrets/i);
     }
+    const holding = STEPS.filter(({ step }) => JSON.stringify(step).includes("secrets"));
+    expect(holding.map(({ file, job, step }) => `${file}:${job}:${step.run ?? ""}`)).toEqual([
+      "release.yml:publish:npm publish --provenance --access public",
+    ]);
   });
 
   it("pin every action to a full commit, with the release it is in a comment", () => {
@@ -177,9 +187,9 @@ describe("the workflows", () => {
     }
   });
 
-  it("cancel a run that a newer one of the same branch replaces", () => {
-    for (const [, { concurrency }] of WORKFLOWS) {
-      expect(concurrency).toMatchObject({ "cancel-in-progress": true });
+  it("cancel a run that a newer one of the same branch replaces, but never a release", () => {
+    for (const [file, { concurrency }] of WORKFLOWS) {
+      expect(concurrency).toMatchObject({ "cancel-in-progress": file !== "release.yml" });
     }
   });
 
@@ -250,14 +260,14 @@ describe("the database of a job", () => {
 
   it("is started by one script, for every job that needs one", () => {
     const starting = STEPS.filter(({ step }) => step.run === START).map(({ file }) => file);
-    expect(starting).toEqual(["ci.yml", "perf.yml", "security.yml"]);
+    expect(starting).toEqual(["ci.yml", "perf.yml", "release.yml", "security.yml"]);
     for (const [, text] of TEXTS) {
       expect(text).not.toMatch(/initdb|pg_ctl|apt-get|brew /);
     }
   });
 
   it("is started before the first step that runs tests", () => {
-    for (const file of ["ci.yml", "perf.yml", "security.yml"]) {
+    for (const file of ["ci.yml", "perf.yml", "release.yml", "security.yml"]) {
       for (const job of Object.values(workflow(file).jobs)) {
         const runs = job.steps.map((step) => step.run ?? "");
         const started = runs.indexOf(START);
@@ -437,5 +447,100 @@ describe("the Windows run", () => {
       "npm run build",
       "npm test",
     ]);
+  });
+});
+
+describe("the release", () => {
+  const release = workflow("release.yml");
+  const runs = (job: string): (string | undefined)[] =>
+    (release.jobs[job]?.steps ?? []).map((step) => step.run);
+  const CHECK = 'node scripts/release.ts "$GITHUB_REF_NAME"';
+
+  it("starts when a version tag is pushed, and from nothing else", () => {
+    expect(release.on).toEqual({ push: { tags: ["v*"] } });
+  });
+
+  it("publishes only what was verified, and announces only what was published", () => {
+    const needs = Object.entries(release.jobs).map(([id, job]) => [
+      id,
+      (job as Job & { needs?: string }).needs,
+    ]);
+    expect(needs).toEqual([
+      ["verify", undefined],
+      ["publish", "verify"],
+      ["github-release", "publish"],
+    ]);
+    for (const job of Object.values(release.jobs)) {
+      expect((job as Job & { if?: string }).if).toBeUndefined();
+      for (const step of job.steps) {
+        expect((step as Step & { if?: string }).if).toBeUndefined();
+      }
+    }
+  });
+
+  it("checks the tag against the versions and the changelog before anything is installed", () => {
+    const verify = runs("verify").filter((run) => run !== undefined);
+    expect(verify[0]).toBe(CHECK);
+    expect(verify.indexOf("npm ci")).toBe(1);
+    expect(read("scripts/release.ts").length).toBeGreaterThan(0);
+  });
+
+  it("runs every step of `npm run check` and the attack suite on the tagged commit", () => {
+    const verify = runs("verify");
+    const check = (SCRIPTS["check"] ?? "").split(" && ");
+    expect(verify.filter((run) => run !== undefined && check.includes(run))).toEqual(check);
+    const suite = (workflow("security.yml").jobs["attack-suite"]?.steps ?? [])
+      .map((step) => step.run)
+      .filter((run) => run?.startsWith("npm run test:security") === true);
+    expect(suite).toHaveLength(1);
+    expect(verify).toContain(suite[0]);
+  });
+
+  it("builds the package before it publishes it, with provenance", () => {
+    expect(runs("publish").filter((run) => run !== undefined)).toEqual([
+      "npm ci",
+      "npm run build",
+      "npm publish --provenance --access public",
+    ]);
+    // Nothing builds the package on `npm publish`, and the package holds only what was built.
+    expect(
+      Object.keys(SCRIPTS).filter((name) => /^(?:pre|post)?(?:pack|publish)/.test(name)),
+    ).toEqual([]);
+    const setup = release.jobs["publish"]?.steps.find(
+      (step) => step.uses?.startsWith("actions/setup-node@") === true,
+    );
+    expect(setup?.with).toEqual({
+      "node-version-file": ".nvmrc",
+      "registry-url": "https://registry.npmjs.org",
+    });
+  });
+
+  it("names the repository the provenance statement will be checked against", () => {
+    const manifest = JSON.parse(read("package.json")) as {
+      name: string;
+      private?: unknown;
+      repository: { type: string; url: string };
+    };
+    expect(manifest.name).toBe("mcp-chaperone");
+    expect(manifest.private).toBeUndefined();
+    expect(manifest.repository).toEqual({
+      type: "git",
+      url: "git+https://github.com/rodrigosuleiman/mcp-chaperone.git",
+    });
+  });
+
+  it("creates the GitHub release from the changelog, in a job that installs and builds nothing", () => {
+    expect(runs("github-release").filter((run) => run !== undefined)).toEqual([
+      `${CHECK} --notes release-notes.md`,
+      'gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file release-notes.md',
+    ]);
+    const create = release.jobs["github-release"]?.steps.at(-1) as Step & {
+      env?: Record<string, string>;
+    };
+    expect(create.env).toEqual({ GH_TOKEN: "${{ github.token }}" });
+  });
+
+  it("restores no cache in a job that publishes", () => {
+    expect(read(".github/workflows/release.yml")).not.toMatch(/cache/);
   });
 });

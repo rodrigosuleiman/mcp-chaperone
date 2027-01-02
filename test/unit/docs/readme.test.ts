@@ -14,6 +14,9 @@ const README = read("README.md");
 /** The text as it reads: quote marks at the start of a line and line breaks are layout. */
 const flat = README.replace(/^> /gm, "").replace(/\s+/g, " ");
 const PACKAGE = JSON.parse(read("package.json")) as {
+  name: string;
+  version: string;
+  private?: unknown;
   engines: { node: string };
   dependencies: Record<string, string>;
   devDependencies: Record<string, string>;
@@ -61,10 +64,12 @@ describe("the README", () => {
     expect(sentence.slice(0, -1)).not.toMatch(/[.!?] /);
   });
 
-  it("does not say that a version was published while the package is private", () => {
-    expect(read("package.json")).toContain('"private": true');
-    expect(flat.includes("no version has been published")).toBe(true);
-    expect(README).not.toMatch(/npm install (-g )?mcp-chaperone|npx (-y )?mcp-chaperone/);
+  it("says which version it describes, the one of a package that can be published", () => {
+    expect(PACKAGE.private).toBeUndefined();
+    expect(flat).toContain(`**Status: ${PACKAGE.version}, the first release.**`);
+    expect(flat).not.toMatch(/not released|no version has been published/i);
+    expect(headingsOf(README).map(({ text }) => text)).toContain("What this project does not do");
+    expect(flat).toContain("[what it does not do](#what-this-project-does-not-do)");
   });
 });
 
@@ -79,12 +84,22 @@ describe("the quick start", () => {
     const lines = own.trim().split("\n");
     expect(lines.length).toBeLessThan(10);
     for (const line of lines) {
-      expect(line).toMatch(/^(git clone|npm ci|cp|\$EDITOR|chaperone) /);
+      expect(line).toMatch(/^(npm install|curl|\$EDITOR|chaperone) /);
     }
   });
 
-  it("copies a policy that exists and asks it a question it answers with a denial", async () => {
-    expect(own).toContain("cp examples/policies/postgres-readonly.yaml policy.yaml\n");
+  it("installs the package by its name, which puts the command it then uses on the PATH", () => {
+    expect(own.startsWith(`npm install --global ${PACKAGE.name} `)).toBe(true);
+    const { bin } = JSON.parse(read("package.json")) as { bin: Record<string, string> };
+    expect(Object.keys(bin)).toContain("chaperone");
+    // The demo is not in the package.
+    expect(quick).toContain("Docker and a clone of this repository");
+  });
+
+  it("fetches a policy that exists, as it is at the tag of this version, and asks it a question it answers with a denial", async () => {
+    const source = `https://raw.githubusercontent.com/rodrigosuleiman/mcp-chaperone/v${PACKAGE.version}/examples/policies/postgres-readonly.yaml`;
+    expect(own).toContain(`curl -fsSLo policy.yaml ${source}\n`);
+    expect(read("examples/policies/postgres-readonly.yaml").length).toBeGreaterThan(0);
     expect(own).toContain(
       `chaperone policy test policy.yaml --tool query --args '{"sql": "DROP TABLE users"}'\n`,
     );

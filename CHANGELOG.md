@@ -7,6 +7,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.0] - 2027-01-02
+
+First release. The entries below were written as the work went in and are in that order:
+where an early entry says that something is not enforced, not used or not recorded yet, a
+later entry adds it.
+
 ### Added
 
 - Project scaffold: strict TypeScript (ESM), ESLint, Prettier, Vitest with fast-check, and
@@ -507,6 +513,12 @@ postgres` it exits with 78, saying to run `chaperone db migrate`, on a schema th
   warning and shows only policies that load; the README's quick start, commented policy,
   compatibility table and list of documents are checked against the repository; each of the
   eight decision records has its four parts.
+- Release workflow: pushing a tag `v<version>` checks that the tag, `package.json`,
+  `package-lock.json`, `src/version.ts` and the changelog agree (`node scripts/release.ts
+<tag>`), runs every test and the attack suite on the tagged commit, publishes the package
+  to npm with a provenance statement and creates the GitHub release with the changelog
+  section of the version as its notes. The package is no longer marked private, and the
+  README's quick start installs it from npm.
 
 ### Changed
 
@@ -546,3 +558,6 @@ postgres` it exits with 78, saying to run `chaperone db migrate`, on a schema th
   and did not exit even on `SIGTERM`. While the gateway is relaying normally nothing changes:
   a client that stops reading still holds the upstream back for as long as it likes. The
   executable also bounds its final flush of stdout and stderr to two seconds.
+
+[Unreleased]: https://github.com/rodrigosuleiman/mcp-chaperone/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/rodrigosuleiman/mcp-chaperone/releases/tag/v0.1.0
