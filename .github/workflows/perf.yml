@@ -1,0 +1,51 @@
+name: Benchmarks
+
+# Never on a push or a pull request: the numbers of a shared runner say little, and a
+# missed target is a result to read, not a failure.
+on:
+  schedule:
+    - cron: "41 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  benchmarks:
+    name: Benchmarks
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      # The measurements with a database need one; without it they are reported as not run.
+      - name: Start PostgreSQL
+        run: bash scripts/ci/start-postgres.sh
+
+      # Exits with 0 whenever the measurements could be made, whatever they found.
+      - name: Run the benchmarks
+        run: npm run test:perf -- --json perf-results.json
+
+      - name: Publish the results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: perf-results
+          path: perf-results.json
+          if-no-files-found: warn

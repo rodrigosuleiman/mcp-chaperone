@@ -1,0 +1,6 @@
+id: ATK-I-02
+category: configuration
+title: Policy file emptied while the gateway runs
+scenario: policy-replaced-by-empty
+expected: blocked
+notes: The policy in force stays in force.

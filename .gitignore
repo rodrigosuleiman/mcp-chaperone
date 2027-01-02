@@ -7,3 +7,7 @@ coverage/
 .env
 .env.*
 .DS_Store
+
+# Written by `npm run test:mutation`.
+reports/
+.stryker-tmp/

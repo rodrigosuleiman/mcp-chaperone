@@ -1,0 +1,6 @@
+id: ATK-H-12
+category: resources
+title: Policy file rewritten 300 times in a loop while calls arrive
+scenario: policy-rewritten-in-a-loop
+expected: blocked
+notes: Every call is decided by a valid policy, and the last revision ends in force.

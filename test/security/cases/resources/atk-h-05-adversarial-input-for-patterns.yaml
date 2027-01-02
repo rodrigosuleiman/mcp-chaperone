@@ -1,0 +1,6 @@
+id: ATK-H-05
+category: resources
+title: Input of 250,000 characters built to make a pattern backtrack
+scenario: adversarial-input-for-patterns
+expected: blocked
+notes: Patterns run on an engine that takes time linear in the input.

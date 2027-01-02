@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { NO_CONFIG_TEXT } from "../../../src/cli/deps.js";
 import { USAGE_ERROR_TEXT } from "../../../src/cli/main.js";
@@ -13,6 +13,11 @@ import { VALID_TEXT } from "../../../src/cli/validate.js";
 import { VERSION } from "../../../src/version.js";
 
 const BIN = fileURLToPath(new URL("../../../dist/cli/bin.js", import.meta.url));
+
+// A test here starts the compiled binary several times, one after the other, and on a slow
+// machine each start takes about half a second: the default of five seconds per test leaves
+// too little room for that. A guard against a test that never ends, never a measurement.
+vi.setConfig({ testTimeout: 60_000 });
 const scratch = mkdtempSync(join(tmpdir(), "bin-test-"));
 let counter = 0;
 

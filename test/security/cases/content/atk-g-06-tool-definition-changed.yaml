@@ -1,0 +1,6 @@
+id: ATK-G-06
+category: content
+title: Upstream changes what a tool is between two listings
+scenario: tool-definition-changed
+expected: known_gap
+notes: The gateway does not remember tool definitions. Pinning them is planned, not built. Listed in docs/limitations.md.

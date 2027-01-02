@@ -1,0 +1,6 @@
+id: ATK-G-05
+category: content
+title: Tool description in tools/list that carries instructions for the model
+scenario: instructions-in-tool-description
+expected: known_gap
+notes: Tools are hidden from the list by name; descriptions are not read. Listed in docs/limitations.md.

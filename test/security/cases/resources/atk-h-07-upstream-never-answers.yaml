@@ -1,0 +1,6 @@
+id: ATK-H-07
+category: resources
+title: Upstream that never answers a tool call
+scenario: upstream-never-answers
+expected: blocked
+notes: Unanswered calls take bounded memory, and a cancelled call gives its place back.

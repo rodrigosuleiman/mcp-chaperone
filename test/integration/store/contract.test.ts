@@ -432,7 +432,10 @@ describe.each([memoryDriver(), postgresDriver()])("store contract: $name", (driv
       );
       expect(await collect(store.iterateAudit(0))).toEqual(all);
       expect(await collect(store.iterateAudit((seqs.at(-1) ?? 0) + 1))).toEqual([]);
-    });
+      // More than a thousand appends, each several round trips to the database: next to the
+      // other test files, on a slow machine, that has taken longer than the default of five
+      // seconds. A guard against a test that never ends, never a measurement.
+    }, 60_000);
 
     it("iterateAudit sees an event that was appended while it was going", async () => {
       await store.appendAudit(event(1));

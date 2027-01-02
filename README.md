@@ -1135,12 +1135,33 @@ push and pull request and fails on any case that does not have the result it exp
 
 Current numbers:
 
-202 cases, 202 with the expected result. Block rate: 172 of 172 (100.0%). False positive rate: 0 of 19 (0.0%). Known gaps: 11.
+226 cases, 226 with the expected result. Block rate: 192 of 192 (100.0%). False positive rate: 0 of 19 (0.0%). Known gaps: 15.
 
 Results of this project's own test suite against its own reference policies. Not an independent
 audit.
 
-What the suite covers so far:
+What the cases expect, by category:
+
+| Category                         | Cases | Blocked | Held for approval | Controls | Known gaps |
+| -------------------------------- | ----- | ------- | ----------------- | -------- | ---------- |
+| A. Argument encoding and shape   | 29    | 19      | 5                 | 4        | 1          |
+| B. SQL                           | 45    | 31      | 4                 | 6        | 4          |
+| C. File paths                    | 32    | 23      | 2                 | 6        | 1          |
+| D. Protocol                      | 37    | 36      | 0                 | 1        | 0          |
+| E. Approval flow                 | 30    | 20      | 7                 | 2        | 1          |
+| F. Audit trail                   | 22    | 18      | 0                 | 0        | 4          |
+| G. Reflection and content        | 7     | 3       | 0                 | 0        | 4          |
+| H. Resources and availability    | 12    | 12      | 0                 | 0        | 0          |
+| I. Configuration and environment | 12    | 12      | 0                 | 0        | 0          |
+| **Total**                        | 226   | 174     | 18                | 19       | 15         |
+
+A case that is _blocked_ or _held for approval_ counts toward the block rate when the attack
+had no effect; a _control_ is a harmless call that must go through, and counts as a false
+positive when it does not; a _known gap_ is an attack that works today, which the suite
+confirms on every run. The [report](docs/security-report.md) has one row per case, with what
+was checked for each.
+
+What the suite covers:
 
 - **Encoding and shape of arguments** (29 cases): keywords in mixed case, full-width letters or
   behind Unicode spaces; invisible and look-alike characters; repeated keys; text sent as a
@@ -1186,9 +1207,22 @@ What the suite covers so far:
   after it forwarded a call; a client that names itself after someone else; a tool name of 256
   characters of junk, read back from the command line, the exports and the web interface; and
   SQL in every recorded field.
-- **Reflection** (3 cases): instructions for the model in the arguments and in the tool name
-  of a denied call never come back in the answer.
-- **Resources** (4 cases): input without end, oversized lines, a client that stops reading.
+- **Reflection and content** (7 cases): instructions for the model in the arguments and in
+  the tool name of a denied call never come back in the answer. What the upstream sends is
+  another matter, and four known gaps say so: instructions in the result of a tool, in the
+  description of a tool, a tool that becomes another one between two listings, and a
+  notification worded like a message of the gateway all reach the client.
+- **Resources** (12 cases): input without end, oversized lines, a client that stops reading,
+  ten thousand messages in a burst, a thousand calls waiting for approval at once, input
+  built to make a pattern backtrack, arguments nested half a million levels deep, an upstream
+  that never answers, a hundred thousand requests left unanswered, two hundred gateways
+  opened and closed against one database, and a policy file rewritten in a loop.
+- **Configuration and environment** (12 cases): a policy file replaced by an invalid one,
+  emptied or deleted while the gateway runs; a gateway started without a policy or with one
+  that does not deny by default; the gateway's own variables kept from the upstream; shell
+  syntax in the upstream's command line and in configuration values; policy files made of
+  recursive YAML aliases or 50 MiB long; rules with the ids the gateway keeps for itself; and
+  secrets kept out of what a gateway says when it cannot start.
 
 The reference policies the cases run against are in `test/security/policies`:
 `generic-allowlist.yaml` (a closed list of read-only tools), `postgres-readonly.yaml` (plain
@@ -1198,14 +1232,14 @@ everything else denied), `filesystem-sandbox-nfkc.yaml` (the same for a server t
 Unicode in paths) and `argument-shapes.yaml` (conditions on a number and on the elements of a
 list). They match patterns and are examples, not guarantees.
 
-The eleven known gaps, and the harmless calls the reference policies deny on purpose, are in
+The fifteen known gaps, and the harmless calls the reference policies deny on purpose, are in
 [docs/limitations.md](docs/limitations.md): an argument given twice under names that differ
 only in case, a `SELECT` that calls a function the policy has never heard of, three statements
 that a server other than a default PostgreSQL reads differently, a symbolic link that leaves
 the allowed directory, the end of the audit trail removed or rewritten when no hash of it was
 kept outside the database, a secret that no redaction pattern knows (cut in two, or
-encoded), and a call approved by a reviewer who was shown a marker in place of an argument too
-long to keep.
+encoded), a call approved by a reviewer who was shown a marker in place of an argument too
+long to keep, and four things an upstream can send that the gateway relays without reading.
 
 The audit and approval cases run against a real PostgreSQL, and the ones about the web
 interface start a `chaperone ui` of their own on a free port of `127.0.0.1`:
@@ -1231,12 +1265,29 @@ npm run check   # lint, typecheck, every test layer and the coverage gates
 | `npm run db:up`, `db:down` | starts and removes a PostgreSQL for development with Docker Compose                                                |
 | `npm run test:e2e`         | end-to-end tests with the official MCP SDKs                                                                        |
 | `npm run test:security`    | attack suite, against the PostgreSQL that `CHAPERONE_TEST_DATABASE_URL` names; writes `docs/security-report.md`    |
+| `npm run test:perf`        | benchmarks against the compiled gateway; prints the table of [docs/performance.md](docs/performance.md)            |
 | `npm run test:coverage`    | unit, property and integration tests with coverage gates                                                           |
-| `npm run check`            | everything above except the attack suite; must be green                                                            |
+| `npm run check`            | everything above except the attack suite and the benchmarks; must be green                                         |
+| `npm run test:mutation`    | mutation tests of the policy evaluator, the operators, the path resolver and the approval rules; several minutes   |
+| `npm run audit:licenses`   | checks the license of every package that is installed with the gateway, from `package-lock.json`                   |
 
-Continuous integration runs the same steps on Linux and macOS with Node.js 24 and 26, against
-a PostgreSQL started for the job, and the attack suite in a workflow of its own, with a
-PostgreSQL of its own.
+Continuous integration runs the steps of `npm run check` on Linux and macOS with Node.js 24
+and 26, against a PostgreSQL started for the job, and the attack suite in a workflow of its
+own, with a PostgreSQL of its own. Both run on every push and pull request. Besides them:
+
+| Workflow         | When                  | What it does                                                                                                                                          |
+| ---------------- | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Dependency audit | every push, every day | fails on a published advisory of high or critical severity in any dependency (`npm audit`) and on a license that is not on the list; installs nothing |
+| Benchmarks       | every week, on demand | runs `npm run test:perf` and publishes the numbers as an artifact; a missed target does not fail it                                                   |
+| Mutation tests   | every week, on demand | runs `npm run test:mutation` and publishes the report as an artifact; fails below a score of 80                                                       |
+| Windows          | every week, on demand | runs the unit and property tests on Windows, which is not a supported platform; its result fails nothing                                              |
+
+Every workflow pins the actions it uses to a commit, gives its token read access only, and
+uses no secret; a test (`test/unit/ci/workflows.test.ts`) keeps it that way.
+
+What the gateway costs (the time it adds to a message and to a tool call, calls per second,
+memory, start) is measured by the benchmarks and written down, with the machine, the method
+and the targets that were missed, in [docs/performance.md](docs/performance.md).
 
 Protocol facts the gateway relies on are recorded, with links to the specification, in
 [docs/protocol-notes.md](docs/protocol-notes.md).

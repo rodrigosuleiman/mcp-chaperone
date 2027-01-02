@@ -545,7 +545,18 @@ describe("max_length and min_length", () => {
     // Mixed, and surrogates that pair with nothing: each counts as one.
     expect(testValue({ operator: "max_length", value: 3 }, "a\u{1F600}b")).toBe(YES);
     expect(testValue({ operator: "min_length", value: 4 }, "a\u{1F600}b")).toBe(NO);
-    for (const lone of ["\uD83D", "\uDE00", "\uDE00\uD83D", "\uD83D\uD83D", "\uD83Dx"]) {
+    for (const lone of [
+      "\uD83D",
+      "\uDE00",
+      "\uDE00\uD83D",
+      "\uD83D\uD83D",
+      "\uD83Dx",
+      // A second half after something that is not a first half, and a first half before
+      // something that is past the second halves: two each, never one.
+      "x\uDE00",
+      "\uE000\uDE00",
+      "\uD83D\uE000",
+    ]) {
       const units = lone.length;
       expect(testValue({ operator: "max_length", value: units }, lone)).toBe(YES);
       expect(testValue({ operator: "min_length", value: units }, lone)).toBe(YES);

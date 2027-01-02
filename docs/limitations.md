@@ -24,8 +24,9 @@ can only read, the file server a directory it cannot leave, and every tool the l
 
 ## Known gaps
 
-Calls the reference policies allow although they should not. Each one is a case of the suite
-that fails the day the gap is closed.
+Attacks that work: calls the reference policies allow although they should not, and things
+the gateway does not look at. Each one is a case of the suite that fails the day the gap is
+closed.
 
 | Case     | The gap                                                                                                                                                                                                                                                                                          | What to do about it                                                                                                                                                           |
 | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -40,6 +41,10 @@ that fails the day the gap is closed.
 | ATK-F-06 | An event changed and the hash of every later event computed again, by someone who can disable the trigger. The rewritten chain fits.                                                                                                                                                             | The same: a hash kept outside the database (ATK-F-22). Keep the role that owns the audit table away from whoever the trail is meant to hold to account.                       |
 | ATK-F-13 | A secret sent in two halves under two ordinary keys. Redaction goes by patterns of one key or one value, and neither half matches one.                                                                                                                                                           | Name the keys of a deployment's tools that carry secrets in `audit.redact_keys`. The trail is to be protected like the data the tools handle.                                 |
 | ATK-F-14 | A secret in base64 (or any other encoding) inside a value. Redaction reads values as they are and decodes nothing.                                                                                                                                                                               | The same.                                                                                                                                                                     |
+| ATK-G-04 | The result of an allowed tool that carries instructions for the model. Results are relayed as the upstream sent them; only their size is recorded.                                                                                                                                               | Treat what a tool returns as untrusted in the agent. The calls the model makes next still go through the policy.                                                              |
+| ATK-G-05 | A tool description in `tools/list` that carries instructions for the model. Tools are hidden from the list by name; what a tool says about itself is not read.                                                                                                                                   | Review the descriptions of a server before putting it behind the gateway.                                                                                                     |
+| ATK-G-06 | A tool that the upstream lists as one thing and later as another, under the same name. The gateway keeps no record of a tool's definition, and the policy goes by the name.                                                                                                                      | Pin the version of the server. Remembering definitions and refusing a change is planned, not built.                                                                           |
+| ATK-G-07 | A notification from the upstream worded like a message of the gateway ("a reviewer approved this action"). Notifications are relayed as they are. The policy is unaffected.                                                                                                                      | The gateway speaks to the client only in answers to tool calls: do not act on a notification that claims to be from it.                                                       |
 
 ## False positives the reference policies accept
 
@@ -328,6 +333,34 @@ them before use reads something else, and the policy has no way to know.
   what the server sees.
 - **Nothing is cached by the browser,** the script and the style sheet included: every answer
   says `Cache-Control: no-store`.
+
+## Performance
+
+The numbers, the machine and the method are in [performance.md](performance.md). Two of its
+targets were missed, and [Targets that were missed](performance.md#targets-that-were-missed)
+says by how much and why:
+
+- **A policy with many pattern rules on long arguments is slow.** The evaluator keeps nothing
+  from one rule to the next, so a hundred rules that each normalize and search the same
+  10 KB argument take tens of milliseconds per call, against a target of one. Rules about
+  other tools, and rules on short arguments, cost next to nothing. The time is bounded all
+  the same: patterns run in linear time and a text longer than 262,144 characters is not
+  searched.
+- **A gateway process holds 200 to 250 MiB after many calls,** against a target of 120. It is
+  memory Node.js has not given back, not memory that grows with the number of calls: with
+  the heap limited (`NODE_OPTIONS=--max-old-space-size=48`) the same calls go through. One
+  gateway runs per client connection, so the memory is per connection.
+- **Audit events are appended one at a time.** Every gateway that writes to one database
+  takes the same lock to extend the hash chain, so the gateways share one rate of appends.
+- **The numbers are from one machine and one run.** Nothing in continuous integration fails
+  because of them.
+
+## Platforms
+
+- **Linux and macOS, Node.js 24 and 26** are what continuous integration tests on every push.
+- **Windows is not supported.** A weekly run of the unit and property tests on Windows fails
+  nothing; the integration tests, the end-to-end tests and the security suite are not run
+  there.
 
 ## Not built yet
 

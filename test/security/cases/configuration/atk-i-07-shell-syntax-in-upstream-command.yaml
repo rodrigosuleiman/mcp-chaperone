@@ -1,0 +1,6 @@
+id: ATK-I-07
+category: configuration
+title: Upstream command line with shell metacharacters
+scenario: shell-syntax-in-upstream-command
+expected: blocked
+notes: The upstream is started from a list of arguments, never through a shell.

@@ -1,0 +1,6 @@
+id: ATK-H-10
+category: resources
+title: Two hundred gateways opened and closed against one database
+scenario: gateways-opened-and-closed
+expected: blocked
+notes: A gateway that stops closes its connections.

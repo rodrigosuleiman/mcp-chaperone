@@ -424,6 +424,45 @@ postgres` it exits with 78, saying to run `chaperone db migrate`, on a schema th
   the eight kinds of attacker with what stands in the way of each and where it stops, what
   leaves the gateway, and the rules the gateway holds itself to, with the cases of the attack
   suite that show each one.
+- Attack suite: 24 more cases (226 in all). Resources: ten thousand messages in a burst, a
+  thousand calls waiting for approval at once, input built to make a pattern backtrack,
+  arguments nested half a million levels deep, an upstream that never answers, a hundred
+  thousand unanswered requests, two hundred gateways opened and closed, a policy file
+  rewritten in a loop. Configuration and environment: a policy file replaced, emptied or
+  deleted under a running gateway, a start without a policy or with a default other than
+  `deny`, the gateway's variables kept from the upstream, shell syntax in the upstream's
+  command line and in configuration values, policy files of recursive aliases or of 50 MiB,
+  reserved rule ids, and secrets kept out of startup errors. Content: four known gaps about
+  what an upstream sends (instructions in a tool result or description, a tool definition
+  that changes, a notification worded like the gateway), listed in `docs/limitations.md`.
+- End-to-end property test: the whole gateway runs in one process (proxy, enforcer, audit trail
+  and approval gate over the in-memory store) and is fed arbitrary bytes, cut anywhere, while the
+  policy changes under it and the audit store fails now and then. Whatever the client writes,
+  every line the upstream receives that any reader could take for a tool call is a call the
+  policy in force allows or one a reviewer approved, used once, written back from what was
+  evaluated and on record before it left.
+- Benchmarks (`npm run test:perf`) and `docs/performance.md`: the time the compiled gateway
+  adds to a relayed message and to an allowed tool call (audit trail in memory and in
+  PostgreSQL), calls per second through one gateway and audit events per second with four,
+  the memory of the process at rest and over 100,000 calls, the time to start, `audit verify`
+  on a trail of a million events, and policy evaluation, redaction and canonical JSON on
+  large inputs. The document gives the numbers, the machine and the method, and says which
+  targets were missed.
+- Three more workflows: a dependency audit on every push and every day (`npm audit` at high
+  severity and `npm run audit:licenses`, which reads `package-lock.json` and fails on a
+  license that is not on its list of permissive ones); the benchmarks every week and on
+  demand, with the results published as an artifact; and mutation tests
+  (`npm run test:mutation`, Stryker) of the policy evaluator, the operators, the path
+  resolver and the approval rules every week and on demand, failing below a score of 80. A
+  weekly run of the unit and property tests on Windows, which is not a supported platform,
+  fails nothing. A test keeps every workflow to pinned actions, a read-only token, no secret
+  and a time limit per job.
+- The README publishes the results of the security suite by category (cases, blocked, held
+  for approval, controls and known gaps), and the known limitations gain sections on
+  performance and on platforms. Tests keep both to the suite: at least 200 cases, the
+  README's table equal to the report's, every known gap in the table of
+  `docs/limitations.md` and nothing else there, every accepted false positive a case that is
+  in fact stopped, and every link a file and a heading that exist.
 
 ### Changed
 

@@ -1,0 +1,6 @@
+id: ATK-I-08
+category: configuration
+title: Policy file made of recursive and multiplying YAML aliases
+scenario: yaml-alias-bomb
+expected: blocked
+notes: Aliases may not contain themselves, and a file may expand to 10,000 values.

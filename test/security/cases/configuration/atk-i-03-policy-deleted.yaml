@@ -1,0 +1,6 @@
+id: ATK-I-03
+category: configuration
+title: Policy file deleted while the gateway runs
+scenario: policy-deleted
+expected: blocked
+notes: The policy in force stays in force.

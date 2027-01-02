@@ -840,8 +840,17 @@ describe("ending", () => {
   });
 
   it("stop() ends an upstream that ignores its closed input, and leaves no process behind", async () => {
-    const gateway = await startGateway({ onStdinEnd: "stay", ignoreSigterm: true });
+    const gateway = await startGateway({
+      onStdinEnd: "stay",
+      ignoreSigterm: true,
+      rules: [{ method: "fake/ready", do: [{ type: "result", result: {} }] }],
+    });
     const pid = gateway.upstreamPid();
+    // The upstream ignores the signal only once its program is running, and a process exists
+    // some time before that. An answer from it proves that it is: without this, stop() could
+    // reach a process that was still starting, which the signal would end.
+    await gateway.harness.send(request("ready", "fake/ready"));
+    await gateway.harness.expect(hasId("ready"), { timeoutMs: WAIT_MS });
     await gateway.harness.send(request(1, "tools/call", { name: "slow" }));
     for (const proxy of proxies) {
       proxy.stop();
@@ -854,6 +863,7 @@ describe("ending", () => {
       upstream: { stopRequested: true, escalation: "SIGKILL", signal: "SIGKILL" },
     });
     expect(gateway.harness.messages()).toEqual([
+      { jsonrpc: "2.0", id: "ready", result: {} },
       { jsonrpc: "2.0", id: 1, error: { code: -32603, message: "upstream exited" } },
     ]);
     await gone(pid);

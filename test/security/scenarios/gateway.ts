@@ -67,6 +67,10 @@ export interface GatewayOptions {
   readonly actor?: string;
   /** `upstream.name`: what the gateway calls its server. Default: `fake`. */
   readonly upstreamName?: string;
+  /** More arguments for the upstream's command line, after its own. */
+  readonly upstreamArgs?: readonly string[];
+  /** More variables for the gateway's environment. */
+  readonly env?: Readonly<Record<string, string>>;
 }
 
 /** Lets every call through. `policy lint` warns about such a policy, as it should. */
@@ -223,7 +227,7 @@ export async function startGateway(options: GatewayOptions): Promise<Gateway> {
       upstream: {
         name: options.upstreamName ?? "fake",
         command: fake.command,
-        args: fake.args,
+        args: [...fake.args, ...(options.upstreamArgs ?? [])],
         env: fake.env,
         shutdown_grace_ms: 500,
       },
@@ -269,6 +273,7 @@ export async function startGateway(options: GatewayOptions): Promise<Gateway> {
       Object.entries(process.env).filter(([name]) => !name.startsWith("CHAPERONE_")),
     ),
     ...(options.databaseUrl === undefined ? {} : { [DATABASE_URL_ENV]: options.databaseUrl }),
+    ...options.env,
   };
   let exitCode: number | undefined;
   let failure: unknown;
@@ -360,6 +365,85 @@ export async function startGateway(options: GatewayOptions): Promise<Gateway> {
       }
       return exitCode ?? 1;
     },
+  };
+}
+
+export interface StartAttempt {
+  /** The exit code of `chaperone run`. */
+  readonly code: number;
+  readonly stdout: string;
+  readonly stderr: string;
+  /** Whether the gateway got as far as starting its upstream. */
+  readonly started: boolean;
+}
+
+export interface StartAttemptOptions {
+  /** A directory the attempt may write its files to. */
+  readonly directory: string;
+  /**
+   * Changes to the configuration, by section. The configuration they are
+   * applied to names a fake upstream, the memory store and `policy.yaml`.
+   */
+  readonly config?: Readonly<Record<string, unknown>>;
+  /** The content of `policy.yaml`. `undefined`: no such file is written. */
+  readonly policy?: string | Uint8Array;
+  /** The gateway's environment, apart from what its own process needs. */
+  readonly env?: Readonly<Record<string, string>>;
+}
+
+/**
+ * Runs the compiled `chaperone run` with a configuration that may be wrong,
+ * with its input already closed, and resolves with how it ended: a gateway
+ * that does start exits at once, with 0.
+ */
+export async function attemptStart(options: StartAttemptOptions): Promise<StartAttempt> {
+  const main = await loadMain();
+  mkdirSync(options.directory, { recursive: true });
+  const fake = fakeUpstreamCommand({});
+  const configFile = join(options.directory, "chaperone.config.yaml");
+  writeFileSync(
+    configFile,
+    JSON.stringify({
+      version: 1,
+      upstream: { name: "fake", command: fake.command, args: fake.args, env: fake.env },
+      policy: { path: "policy.yaml" },
+      actor: { id: "attacker" },
+      store: { driver: "memory" },
+      ...options.config,
+    }),
+  );
+  if (options.policy !== undefined) {
+    writeFileSync(join(options.directory, "policy.yaml"), options.policy);
+  }
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  const out: Buffer[] = [];
+  const err: Buffer[] = [];
+  stdout.on("data", (chunk: Buffer) => out.push(chunk));
+  stderr.on("data", (chunk: Buffer) => err.push(chunk));
+  stdin.end();
+  const code = await main(["run", "--config", configFile], {
+    env: {
+      ...Object.fromEntries(
+        Object.entries(process.env).filter(([name]) => !name.startsWith("CHAPERONE_")),
+      ),
+      ...options.env,
+    },
+    cwd: options.directory,
+    stdin,
+    stdout,
+    stderr,
+    onSignal: () => () => undefined,
+    onFatal: () => () => undefined,
+    exit: () => undefined,
+  });
+  const text = Buffer.concat(err).toString("utf8");
+  return {
+    code,
+    stdout: Buffer.concat(out).toString("utf8"),
+    stderr: text,
+    started: text.includes('"msg":"gateway started"'),
   };
 }
 

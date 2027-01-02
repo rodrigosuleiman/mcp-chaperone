@@ -5,13 +5,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createTestSchema, testDatabaseUrl, until } from "../../fixtures/postgres.js";
 import type { TestSchema } from "../../fixtures/postgres.js";
 
 const DATABASE = testDatabaseUrl();
 const BIN = fileURLToPath(new URL("../../../dist/cli/bin.js", import.meta.url));
+
+// A test here starts the compiled binary several times, one after the other, and on a slow
+// machine each start takes about half a second: the default of five seconds per test leaves
+// too little room for that. A guard against a test that never ends, never a measurement.
+vi.setConfig({ testTimeout: 60_000 });
 const MIGRATIONS = fileURLToPath(new URL("../../../dist/store/migrations", import.meta.url));
 const scratch = mkdtempSync(join(tmpdir(), "db-test-"));
 
