@@ -435,6 +435,12 @@ describe("watching a directory with fs.watch", () => {
   describe("on a real directory", () => {
     const scratch = mkdtempSync(join(tmpdir(), "policy-watch-test-"));
     const WAIT_MS = 10_000;
+    /**
+     * The test waits seven times for the operating system to report a change, each time for
+     * up to `WAIT_MS`. Its own limit has to be above all of them together, or a slow machine
+     * ends the test before a wait can say which change was not seen.
+     */
+    const TEST_TIMEOUT_MS = 8 * WAIT_MS;
 
     afterAll(() => {
       rmSync(scratch, { recursive: true, force: true });
@@ -445,69 +451,75 @@ describe("watching a directory with fs.watch", () => {
       const deadline = Date.now() + WAIT_MS;
       while (count() < target) {
         if (Date.now() > deadline) {
-          throw new Error(`timed out waiting for ${String(target)} checks`);
+          throw new Error(
+            `timed out waiting for ${String(target)} checks, with ${String(count())} made`,
+          );
         }
         await new Promise((resolve) => setTimeout(resolve, 5));
       }
     }
 
-    it("HR-06 HR-08 sees a write, a rename over the file, a removal, a new file and a repointed link, and throws for a directory that is not there", async () => {
-      const file = join(scratch, "policy.yaml");
-      writeFileSync(file, "one");
-      let checks = 0;
-      const watch = watchPolicyFile({
-        path: file,
-        check: () => {
-          checks += 1;
-          return UNCHANGED;
-        },
-        onReload: () => undefined,
-        onWatchFailed: () => undefined,
-        debounceMs: 1,
-        maxDelayMs: 50,
-      });
-      try {
-        await reached(() => checks, 1);
-
-        let seen = checks;
-        writeFileSync(file, "two");
-        await reached(() => checks, seen + 1);
-
-        seen = checks;
-        writeFileSync(join(scratch, "policy.yaml.tmp"), "three");
-        renameSync(join(scratch, "policy.yaml.tmp"), file);
-        await reached(() => checks, seen + 1);
-
-        seen = checks;
-        rmSync(file);
-        await reached(() => checks, seen + 1);
-
-        seen = checks;
-        writeFileSync(file, "four");
-        await reached(() => checks, seen + 1);
-
-        // A symbolic link in the directory that is pointed somewhere else.
-        seen = checks;
-        rmSync(file);
-        symlinkSync("target-a", file);
-        await reached(() => checks, seen + 1);
-
-        seen = checks;
-        symlinkSync("target-b", join(scratch, "policy.yaml.link"));
-        renameSync(join(scratch, "policy.yaml.link"), file);
-        await reached(() => checks, seen + 1);
-      } finally {
-        watch.close();
-      }
-
-      expect(() =>
-        watchPolicyFile({
-          path: join(scratch, "missing", "policy.yaml"),
-          check: () => UNCHANGED,
+    it(
+      "HR-06 HR-08 sees a write, a rename over the file, a removal, a new file and a repointed link, and throws for a directory that is not there",
+      async () => {
+        const file = join(scratch, "policy.yaml");
+        writeFileSync(file, "one");
+        let checks = 0;
+        const watch = watchPolicyFile({
+          path: file,
+          check: () => {
+            checks += 1;
+            return UNCHANGED;
+          },
           onReload: () => undefined,
           onWatchFailed: () => undefined,
-        }),
-      ).toThrow();
-    });
+          debounceMs: 1,
+          maxDelayMs: 50,
+        });
+        try {
+          await reached(() => checks, 1);
+
+          let seen = checks;
+          writeFileSync(file, "two");
+          await reached(() => checks, seen + 1);
+
+          seen = checks;
+          writeFileSync(join(scratch, "policy.yaml.tmp"), "three");
+          renameSync(join(scratch, "policy.yaml.tmp"), file);
+          await reached(() => checks, seen + 1);
+
+          seen = checks;
+          rmSync(file);
+          await reached(() => checks, seen + 1);
+
+          seen = checks;
+          writeFileSync(file, "four");
+          await reached(() => checks, seen + 1);
+
+          // A symbolic link in the directory that is pointed somewhere else.
+          seen = checks;
+          rmSync(file);
+          symlinkSync("target-a", file);
+          await reached(() => checks, seen + 1);
+
+          seen = checks;
+          symlinkSync("target-b", join(scratch, "policy.yaml.link"));
+          renameSync(join(scratch, "policy.yaml.link"), file);
+          await reached(() => checks, seen + 1);
+        } finally {
+          watch.close();
+        }
+
+        expect(() =>
+          watchPolicyFile({
+            path: join(scratch, "missing", "policy.yaml"),
+            check: () => UNCHANGED,
+            onReload: () => undefined,
+            onWatchFailed: () => undefined,
+          }),
+        ).toThrow();
+      },
+      TEST_TIMEOUT_MS,
+    );
   });
 });
