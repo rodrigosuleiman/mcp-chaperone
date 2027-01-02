@@ -1,0 +1,79 @@
+# The demo: a made-up shop database, an MCP server that runs SQL on it, the gateway in front
+# of that server, the web interface approvers decide on, and an agent that plays the script.
+#
+#   docker compose up --build        play it once and leave the web interface running
+#   docker compose down              stop everything and throw the data away
+#
+# Not for production: the passwords below are public, the data lives in memory and the web
+# interface is served without TLS. Nothing is reachable from outside this machine.
+name: mcp-chaperone-demo
+
+x-gateway: &gateway
+  image: mcp-chaperone-demo
+  build:
+    context: ../..
+    dockerfile: examples/demo/Dockerfile
+  environment: &gateway-environment # The gateway's own database: the audit trail and the approvals.
+    CHAPERONE_DATABASE_URL: postgres://demo:demo@postgres:5432/chaperone
+    # The database the agent works on, reached through the shop-db server only.
+    SHOP_DATABASE_URL: postgres://demo:demo@postgres:5432/shop
+
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: demo
+      POSTGRES_PASSWORD: demo
+      POSTGRES_DB: shop
+    volumes:
+      # Run once, in order, when the server first starts: the gateway's database, then the
+      # shop's tables and rows.
+      - ./initdb:/docker-entrypoint-initdb.d:ro
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      # Over TCP: while the init scripts run, the server only listens on its socket.
+      test: ["CMD-SHELL", "pg_isready --host 127.0.0.1 --username demo --dbname shop"]
+      interval: 1s
+      timeout: 3s
+      retries: 60
+
+  # The web interface, after the one command that creates the gateway's tables.
+  ui:
+    <<: *gateway
+    init: true
+    # It listens on every address of its container, which is why it has to be told that
+    # there is no TLS; the port is published on this machine's loopback interface only.
+    command:
+      - sh
+      - -c
+      - >-
+        chaperone db migrate &&
+        exec chaperone ui --host 0.0.0.0 --port 8787 --i-understand-no-tls
+    ports:
+      - "127.0.0.1:${DEMO_UI_PORT:-8787}:8787"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - --eval
+        - 'fetch("http://127.0.0.1:8787/healthz").then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))'
+      interval: 1s
+      timeout: 3s
+      retries: 60
+
+  # The agent. It starts the gateway, which starts the shop-db server, and plays the script.
+  demo:
+    <<: *gateway
+    init: true
+    command: ["node", "examples/demo/demo.ts"]
+    environment:
+      <<: *gateway-environment
+      DEMO_UI_URL: http://ui:8787
+      DEMO_UI_PUBLIC_URL: http://127.0.0.1:${DEMO_UI_PORT:-8787}
+    depends_on:
+      ui:
+        condition: service_healthy

@@ -298,7 +298,10 @@ client and never recorded; only its size is.
    the security suite on every push, with every GitHub action pinned to a commit, a token
    that can only read and no secret. The dependencies are audited on every push and every
    day: a published advisory of high or critical severity, or a license that is not on the
-   list, fails the run.
+   list, fails the run. A version is published by a workflow that starts from its tag,
+   runs all of the above on the tagged commit first, and publishes to npm with a provenance
+   statement that ties the package to that commit and that run (`npm audit signatures`
+   checks it); only the step that publishes can read the npm token.
 
 ## Not covered
 

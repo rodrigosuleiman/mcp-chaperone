@@ -1,0 +1,12 @@
+# What `docker build` never needs to be sent: the image installs and builds for itself.
+.git/
+node_modules/
+dist/
+coverage/
+reports/
+.stryker-tmp/
+.vitest/
+*.tgz
+*.log
+.env
+.env.*

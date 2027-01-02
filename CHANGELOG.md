@@ -7,6 +7,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.0] - 2027-01-02
+
+First release. The entries below were written as the work went in and are in that order:
+where an early entry says that something is not enforced, not used or not recorded yet, a
+later entry adds it.
+
 ### Added
 
 - Project scaffold: strict TypeScript (ESM), ESLint, Prettier, Vitest with fast-check, and
@@ -463,9 +469,63 @@ postgres` it exits with 78, saying to run `chaperone db migrate`, on a schema th
   README's table equal to the report's, every known gap in the table of
   `docs/limitations.md` and nothing else there, every accepted false positive a case that is
   in fact stopped, and every link a file and a heading that exist.
+- A demo that runs with one command (`examples/demo`, Docker Compose): a made-up shop
+  database, an MCP server that runs SQL on it, the gateway in front of that server, the web
+  interface and an agent that plays a script. A read goes through, a `DELETE` is held until
+  a reviewer approves it on the web interface, a `DROP TABLE` is denied, and
+  `chaperone audit verify` confirms the trail. The script checks every step against the
+  gateway's answer and against the database and exits with 0 only when all of them held;
+  with `--manual` it waits for a person to decide in a browser. A workflow plays the demo
+  with Docker Compose on every push and pull request.
+- End-to-end tests of whole sessions against a real PostgreSQL, with the official SDK client
+  and server of each protocol era: after a session with every kind of outcome (allowed,
+  failed in the tool, denied by a rule, denied by default, held, approved and used, denied)
+  `chaperone audit verify` passes, and fails when anchored to another hash; two gateways at
+  once on one database, one in each era, write one intact trail, and an approval given to
+  one actor lets nothing through for the other; a thousand allowed calls in a row, 64 KiB
+  each way, are all answered and all recorded by a gateway whose heap is capped below what
+  they carry; a tool result with structured content and one with a mebibyte of binary
+  content in base64 reach the client as the server made them.
+- An end-to-end test of the package itself: `npm pack`, `npm install` of the tarball in an
+  empty directory, and from there `npx mcp-chaperone --help`, `validate`, `db migrate`, a
+  session between an SDK client and server, and `audit verify`. It checks that the tarball
+  holds the built gateway, its migrations and nothing from the source tree, and that the
+  installation works without any development dependency.
+- Documentation for a first version. The README is one page: what the gateway is, a quick
+  start, how it works, a commented policy, approval and audit in a paragraph each, the
+  results of the security suite, what the project does not do and when to use something
+  else, compatibility, and a self-assessed table of how it relates to the OWASP MCP Top 10.
+  The reference material it used to carry is in four documents: `docs/policy-reference.md`
+  (the policy file, every operator and normalizer, advice on writing rules that hold, the
+  list of tools, reload, `policy lint` and `policy test`), `docs/configuration.md` (a file
+  with every setting at its default, what is redacted, the database, notifications),
+  `docs/commands.md` (every command and exit code, the web interface and its API) and
+  `docs/tool-calls.md` (every answer a client can get, approvals, the audit trail).
+  `docs/roadmap.md` says what comes next and what is not planned, and `test/security/README.md`
+  describes what the attack cases send.
+- Example policies in `examples/policies`: `postgres-readonly.yaml` and
+  `filesystem-sandbox.yaml`, which are the reference policies of the security suite byte for
+  byte, and `github.yaml`, which goes by tool names and was not tried against a real server.
+- Tests that hold the documents to the code: every link between documents leads to a file
+  and a heading that exist; the configuration reference shows exactly the settings the
+  schema takes, each at its default; the command reference names every command and every
+  option the executable has; the policy reference names every operator, normalizer and lint
+  warning and shows only policies that load; the README's quick start, commented policy,
+  compatibility table and list of documents are checked against the repository; each of the
+  eight decision records has its four parts.
+- Release workflow: pushing a tag `v<version>` checks that the tag, `package.json`,
+  `package-lock.json`, `src/version.ts` and the changelog agree (`node scripts/release.ts
+<tag>`), runs every test and the attack suite on the tagged commit, publishes the package
+  to npm with a provenance statement and creates the GitHub release with the changelog
+  section of the version as its notes. The package is no longer marked private, and the
+  README's quick start installs it from npm.
 
 ### Changed
 
+- `SECURITY.md` asks reporters to read the known limitations and the threat model first:
+  what they list is documented behavior, and anything that contradicts them is a
+  vulnerability. `CONTRIBUTING.md` carries the table of scripts and of workflows that was in
+  the README, and says how the documents are kept true.
 - `approval.notify.webhook_url` and `approval.notify.ui_base_url` are checked when the
   configuration is loaded: both must be `http` or `https` addresses, the second without a
   query or a fragment. Before, any text that was not empty was accepted.
@@ -498,3 +558,6 @@ postgres` it exits with 78, saying to run `chaperone db migrate`, on a schema th
   and did not exit even on `SIGTERM`. While the gateway is relaying normally nothing changes:
   a client that stops reading still holds the upstream back for as long as it likes. The
   executable also bounds its final flush of stdout and stderr to two seconds.
+
+[Unreleased]: https://github.com/rodrigosuleiman/mcp-chaperone/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/rodrigosuleiman/mcp-chaperone/releases/tag/v0.1.0

@@ -1,0 +1,42 @@
+# Example policy for a GitHub MCP server: reading is allowed, changes inside
+# one organization need a human decision, and everything else is denied.
+#
+# It goes by the names of the tools, so read it next to what your server
+# lists (`tools/list`): servers and versions name their tools differently,
+# and a tool that no rule names is denied. It was written from the usual
+# naming of such servers (verb first, `owner` and `repo` as arguments) and
+# was not tried against a real one. The real defense is a token that can
+# only do what the agent is meant to do.
+version: 1
+default: deny
+
+rules:
+  - id: nothing-that-cannot-be-undone
+    description: >-
+      Deleting and merging come first, so that no later rule can allow them
+      by a wider glob.
+    tool: ["delete_*", "merge_*"]
+    action: deny
+    message: Deleting and merging are not available through the agent.
+
+  - id: reading
+    description: >-
+      Tools that only read. The rule has no condition on purpose, which
+      `chaperone policy lint` points out: what the token can read, the agent
+      can read.
+    tool: ["get_*", "list_*", "search_*"]
+    action: allow
+
+  - id: changes-in-our-organization
+    description: >-
+      Issues, comments, branches, files and pull requests in one organization
+      go to a human. `owner` is compared as it is: another spelling, a missing
+      owner or an owner that is not text does not match, and the call is
+      denied by default.
+    tool: ["create_*", "update_*", "add_*", "push_*"]
+    when:
+      arg: owner
+      equals: example-org
+    action: require_approval
+    approval:
+      reason: Changes on GitHub are visible to others and need sign-off.

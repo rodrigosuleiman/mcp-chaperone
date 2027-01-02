@@ -34,7 +34,7 @@ import type { Approval, NewApproval, Store, StoreSelection } from "../../../src/
 import { CONFIG_TEXT, fakeProcess, NOW, workspace } from "./support.js";
 
 const files = workspace();
-const README = readFileSync(new URL("../../../README.md", import.meta.url), "utf8");
+const COMMANDS = readFileSync(new URL("../../../docs/commands.md", import.meta.url), "utf8");
 
 afterAll(() => {
   files.remove();
@@ -443,8 +443,8 @@ arguments (secrets redacted):
   }
 `,
     });
-    // It is what the README shows.
-    expect(README).toContain("```text\n" + outcome.stdout + "```");
+    // It is what the command reference shows.
+    expect(COMMANDS).toContain("```text\n" + outcome.stdout + "```");
     expect(db.calls).toEqual(["getApproval"]);
   });
 
@@ -1256,8 +1256,8 @@ describe("approvals: what the commands share", () => {
   });
 });
 
-describe("approvals: the README", () => {
-  const flat = README.replace(/\s+/g, " ");
+describe("approvals: the command reference", () => {
+  const flat = COMMANDS.replace(/\s+/g, " ");
 
   it("quotes what a decision without a usable token is told", () => {
     expect(NO_TOKEN_TEXT).toContain("CHAPERONE_APPROVER_TOKEN is not set");

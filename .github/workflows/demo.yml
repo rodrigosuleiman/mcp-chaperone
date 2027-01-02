@@ -1,0 +1,36 @@
+name: Demo
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  demo:
+    name: Demo with Docker Compose
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # What the example's README tells a person to run, on a machine that has nothing but
+      # Docker. The run ends when the script does, with the script's exit code.
+      - name: Play the demo
+        run: docker compose --file examples/demo/docker-compose.yml up --build --exit-code-from demo
+
+      - name: Show what every container logged
+        if: failure()
+        run: docker compose --file examples/demo/docker-compose.yml logs --no-color
+
+      - name: Stop the containers
+        if: always()
+        run: docker compose --file examples/demo/docker-compose.yml down --volumes

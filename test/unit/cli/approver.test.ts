@@ -189,14 +189,14 @@ describe("approver add", () => {
     );
   });
 
-  it("prints what the README shows", async () => {
+  it("prints what the command reference shows", async () => {
     const example = Buffer.alloc(32);
     example.writeUInt32BE(0xdeadbeef);
     const outcome = await run(["approver", "add", "maria"], registry(), {
       newToken: () => example.toString("base64url"),
     });
-    const readme = readFileSync(new URL("../../../README.md", import.meta.url), "utf8");
-    expect(readme).toContain("```text\n" + outcome.stdout + "```");
+    const commands = readFileSync(new URL("../../../docs/commands.md", import.meta.url), "utf8");
+    expect(commands).toContain("```text\n" + outcome.stdout + "```");
   });
 
   it("says that the token will not be shown again and what holding it means", () => {

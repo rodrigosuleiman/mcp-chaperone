@@ -19,6 +19,7 @@ import {
   announceProcess,
   echoResult,
   failResult,
+  inventoryResult,
   promptText,
   queryResult,
   runSlow,
@@ -29,6 +30,7 @@ import {
   SDK_RESOURCE_TEXT,
   SDK_RESOURCE_URI,
   SDK_SERVER_VERSION,
+  snapshotResult,
   writeFileResult,
 } from "./sdk-server-shared.ts";
 
@@ -77,6 +79,33 @@ function createServer(): McpServer {
       }),
   );
   server.registerTool("fail", { description: "Always reports a tool error." }, () => failResult());
+
+  server.registerTool(
+    "inventory",
+    {
+      description: "Reports the stock of a warehouse as structured content.",
+      inputSchema: { warehouse: z.string() },
+      outputSchema: {
+        warehouse: z.string(),
+        total: z.number(),
+        ratio: z.number(),
+        audited: z.boolean(),
+        note: z.string().nullable(),
+        items: z.array(
+          z.object({ sku: z.string(), quantity: z.number(), tags: z.array(z.string()) }),
+        ),
+      },
+    },
+    (args) => inventoryResult(args),
+  );
+  server.registerTool(
+    "snapshot",
+    {
+      description: "Returns a picture of one mebibyte.",
+      inputSchema: { seed: z.number().int().min(0).max(4_294_967_295) },
+    },
+    (args) => snapshotResult(args),
+  );
 
   server.registerResource(
     SDK_RESOURCE_NAME,

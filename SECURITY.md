@@ -2,8 +2,7 @@
 
 ## Supported versions
 
-The project is in early development and has no released version yet. Once releases exist, only
-the latest release receives security fixes.
+Only the latest release receives security fixes.
 
 ## Reporting a vulnerability
 
@@ -21,6 +20,14 @@ Include, as far as you can:
 
 You should get an acknowledgement within 7 days. Please allow time for a fix before disclosing
 publicly; credit is given in the release notes unless you prefer otherwise.
+
+## Before you report
+
+Read [docs/limitations.md](docs/limitations.md) and the
+[threat model](docs/threat-model.md). What is listed there as a known gap or as out of reach
+of the gateway is documented behavior, not a vulnerability: an idea for closing one is
+welcome as an ordinary issue. Anything that contradicts those documents is a vulnerability,
+and so is a way past one of the example policies that they do not list.
 
 ## Scope
 

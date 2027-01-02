@@ -16,6 +16,7 @@ import type { UpstreamExit } from "../../../src/upstream/index.js";
 import { createMemoryStore, StoreError } from "../../../src/store/index.js";
 import type { Approval, Store, StoreSelection } from "../../../src/store/index.js";
 import { UpstreamStartError } from "../../../src/upstream/index.js";
+import { VERSION } from "../../../src/version.js";
 import {
   CONFIG_TEXT,
   fakePolicyWatch,
@@ -2093,7 +2094,7 @@ describe("run: the audit trail", () => {
         seq: 1,
         id: "00000000-0000-4000-8000-000000000011",
         event_type: "gateway_start",
-        detail: { version: "0.0.0", store: "memory", on_failure: "deny", policy_watch: true },
+        detail: { version: VERSION, store: "memory", on_failure: "deny", policy_watch: true },
         prev_hash: null,
         hash: expect.stringMatching(/^[0-9a-f]{64}$/) as string,
       },

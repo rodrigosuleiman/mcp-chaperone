@@ -1,0 +1,30 @@
+# The gateway of the demo: it stands between the agent (demo.ts) and the shop database
+# server (server.ts), decides every tool call with policy.yaml and keeps its audit trail and
+# its approvals in PostgreSQL.
+#
+# Two variables must be set: CHAPERONE_DATABASE_URL, the gateway's own database, and
+# SHOP_DATABASE_URL, the database the server runs statements on.
+version: 1
+
+upstream:
+  name: shop-db
+  command: node
+  args: ["server.ts"]
+  cwd: . # this directory
+  env:
+    # The server gets the shop database and nothing else: variables whose name starts with
+    # CHAPERONE_ never reach it.
+    DATABASE_URL: ${SHOP_DATABASE_URL}
+
+policy:
+  path: ./policy.yaml
+
+actor:
+  id: demo-agent
+
+store:
+  driver: postgres
+  url: ${CHAPERONE_DATABASE_URL}
+
+logging:
+  level: warn

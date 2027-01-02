@@ -7,6 +7,7 @@
  * to over stdio, and the gateway starts the server. Nothing here looks at bytes: a test passes
  * when the SDK client, with all its own validation, gets what the SDK server sent.
  */
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -23,6 +24,7 @@ import { UPSTREAM_STDERR_PREFIX } from "../../src/upstream/index.js";
 import { sdkLegacyServerCommand } from "../fixtures/sdk-server-legacy.js";
 import { sdkModernServerCommand } from "../fixtures/sdk-server-modern.js";
 import {
+  inventoryOf,
   promptText,
   SDK_FAIL_TEXT,
   SDK_LEGACY_SERVER_NAME,
@@ -36,8 +38,11 @@ import {
   SDK_SERVER_PID_DIR_ENV,
   SDK_SERVER_VERSION,
   SDK_SLOW_CANCELLED_TEXT,
+  SDK_SNAPSHOT_BYTES,
+  SDK_SNAPSHOT_MIME_TYPE,
   SDK_TOOL_NAMES,
   slowFinishedText,
+  snapshotDigest,
 } from "../fixtures/sdk-server-shared.js";
 
 const BIN = fileURLToPath(new URL("../../dist/cli/bin.js", import.meta.url));
@@ -528,15 +533,17 @@ function connectionTests(scenario: Scenario, id: string): void {
     const session = await openSession(scenario, NARROW_POLICY);
     const { client } = session;
 
-    // The server has five tools. `slow` is denied by a rule without a condition and no rule
-    // is about `fail`; the other three may get through, depending on the call.
+    // The server has seven tools. `slow` is denied by a rule without a condition and no rule
+    // is about `fail`, `inventory` or `snapshot`; the other three may get through, depending
+    // on the call.
+    const shown = ["echo", "query", "write_file"];
     const { tools } = await client.listTools();
-    expect(tools.map((tool) => tool.name)).toEqual(["echo", "query", "write_file"]);
+    expect(tools.map((tool) => tool.name)).toEqual(shown);
     const full = (await openSession(scenario)).client;
     const everything = await full.listTools();
     expect(everything.tools.map((tool) => tool.name)).toEqual([...SDK_TOOL_NAMES]);
     // What is left of each tool is what the server said about it.
-    expect(tools).toEqual(everything.tools.filter((tool) => !["slow", "fail"].includes(tool.name)));
+    expect(tools).toEqual(everything.tools.filter((tool) => shown.includes(tool.name)));
 
     // Hiding a tool is not what protects it: calling it anyway is denied.
     const slow = await client.callTool("slow", { steps: 1 });
@@ -663,6 +670,64 @@ function relayTests(scenario: Scenario): void {
     expect(textOf(await session.client.callTool("echo", { text: "still here" }))).toBe(
       "still here",
     );
+    expect(session.errors).toEqual([]);
+  });
+
+  it("E2E-18: a tool result with structured content crosses the gateway intact", async () => {
+    const session = await openSession(scenario);
+    const { client } = session;
+
+    // The client checks structured content against the schema the tool declared, which it
+    // learns from the list: that must cross the gateway too.
+    const { tools } = await client.listTools();
+    const declared = tools.find((tool) => tool.name === "inventory") as
+      { outputSchema?: { type?: unknown; required?: unknown } } | undefined;
+    expect(declared?.outputSchema?.type).toBe("object");
+    expect(declared?.outputSchema?.required).toEqual(
+      expect.arrayContaining(["warehouse", "total", "ratio", "audited", "note", "items"]),
+    );
+
+    const warehouse = 'north "annex" \u00e9\u{1f680}';
+    const result = await client.callTool("inventory", { warehouse });
+    expect(result["isError"]).not.toBe(true);
+    // Value for value and type for type: null stays null, 0.125 stays a fraction, an empty
+    // array stays an array, and no member is added, dropped or reordered into something else.
+    expect(result["structuredContent"]).toStrictEqual(inventoryOf(warehouse));
+    expect(JSON.stringify(result["structuredContent"])).toBe(
+      JSON.stringify(inventoryOf(warehouse)),
+    );
+    // The text next to it is the server's as well.
+    expect(textOf(result)).toBe(JSON.stringify(inventoryOf(warehouse)));
+
+    expect(session.logs().filter((record) => record["level"] === "error")).toEqual([]);
+    expect(session.errors).toEqual([]);
+  });
+
+  it("E2E-19: a tool result with one mebibyte of binary content in base64 crosses the gateway intact", async () => {
+    const session = await openSession(scenario);
+    const { client } = session;
+
+    for (const seed of [1, 4_294_967_295]) {
+      const result = await client.callTool("snapshot", { seed });
+      expect(result["isError"]).not.toBe(true);
+      expect(result["content"]).toHaveLength(1);
+      const [block] = result["content"] as { type: string; data: string; mimeType: string }[];
+      expect(block?.type).toBe("image");
+      expect(block?.mimeType).toBe(SDK_SNAPSHOT_MIME_TYPE);
+      const data = block?.data ?? "";
+      // Canonical base64 of exactly the bytes the server made: decoding and encoding again
+      // gives the same text, so nothing was cut, padded or re-encoded on the way.
+      const bytes = Buffer.from(data, "base64");
+      expect(bytes.toString("base64") === data).toBe(true);
+      expect(bytes).toHaveLength(SDK_SNAPSHOT_BYTES);
+      expect(createHash("sha256").update(bytes).digest("hex")).toBe(snapshotDigest(seed));
+    }
+    // The two pictures differ, so the second answer was not the first one again.
+    expect(snapshotDigest(1)).not.toBe(snapshotDigest(4_294_967_295));
+
+    // A result of this size did not cost the connection anything.
+    expect(textOf(await client.callTool("echo", { text: "still here" }))).toBe("still here");
+    expect(session.logs().filter((record) => record["level"] === "error")).toEqual([]);
     expect(session.errors).toEqual([]);
   });
 
