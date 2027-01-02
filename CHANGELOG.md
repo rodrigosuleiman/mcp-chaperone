@@ -471,6 +471,20 @@ postgres` it exits with 78, saying to run `chaperone db migrate`, on a schema th
   gateway's answer and against the database and exits with 0 only when all of them held;
   with `--manual` it waits for a person to decide in a browser. A workflow plays the demo
   with Docker Compose on every push and pull request.
+- End-to-end tests of whole sessions against a real PostgreSQL, with the official SDK client
+  and server of each protocol era: after a session with every kind of outcome (allowed,
+  failed in the tool, denied by a rule, denied by default, held, approved and used, denied)
+  `chaperone audit verify` passes, and fails when anchored to another hash; two gateways at
+  once on one database, one in each era, write one intact trail, and an approval given to
+  one actor lets nothing through for the other; a thousand allowed calls in a row, 64 KiB
+  each way, are all answered and all recorded by a gateway whose heap is capped below what
+  they carry; a tool result with structured content and one with a mebibyte of binary
+  content in base64 reach the client as the server made them.
+- An end-to-end test of the package itself: `npm pack`, `npm install` of the tarball in an
+  empty directory, and from there `npx mcp-chaperone --help`, `validate`, `db migrate`, a
+  session between an SDK client and server, and `audit verify`. It checks that the tarball
+  holds the built gateway, its migrations and nothing from the source tree, and that the
+  installation works without any development dependency.
 
 ### Changed
 

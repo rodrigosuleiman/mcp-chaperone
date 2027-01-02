@@ -67,6 +67,10 @@ Tests must be deterministic: inject the clock and ids, wait for conditions inste
 and never depend on test order or on external network access. A flaky test is fixed or removed,
 never retried.
 
+One end-to-end test is the exception about the network: `test/e2e/package.test.ts` installs the
+package from its tarball into an empty directory, as a user would, so `npm` has to find the
+gateway's runtime dependencies in its cache or in the registry.
+
 Tests that need a server or a running program use the fixtures in `test/fixtures`:
 
 - `fake-upstream.ts` is a stand-in MCP server that follows a JSON script: fixed answers, an echo
